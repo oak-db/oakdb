@@ -76,7 +76,7 @@ cargo run -- -h 127.0.0.1 -p 7878
 
 The CLI reads statements until each one ends with `;`. It prints `TIME` values as dates in UTC; with `--epoch` it prints them as numbers.
 
-https://github.com/user-attachments/assets/099d7d21-740a-4c75-95dc-4e36b24b44d3
+![OakDB in a terminal](assets/demo.webp)
 
 ## The language
 
