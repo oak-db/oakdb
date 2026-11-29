@@ -1,0 +1,9 @@
+# Paths are relative to the build context (the repo root), not to this file.
+# Deny-all, so a new top-level directory stays out until it is named here.
+*
+!api/
+!language/
+!engine/
+
+**/target/
+**/.git/
