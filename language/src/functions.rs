@@ -314,3 +314,16 @@ pub struct Parameter {
     /// Whether its argument must be the same for every row (e.g. `quantile`'s `q`).
     pub constant: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Functions;
+
+    /// The standard library loads: each file parses, and each declaration's body types.
+    #[test]
+    fn standard_library_loads() {
+        if let Err(error) = Functions::load(&[]) {
+            panic!("{error}");
+        }
+    }
+}

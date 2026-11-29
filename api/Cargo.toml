@@ -6,7 +6,6 @@ rust-version = "1.96"
 description = "The gRPC API of the OakDB engine, generated from its protobuf definitions"
 repository = "https://github.com/oak-db/oakdb"
 license = "MIT"
-readme = "README.md"
 publish = false
 
 [dependencies]

@@ -47,8 +47,7 @@ struct Arguments {
     #[arg(long)]
     s3_bucket: String,
 
-    /// Directory of `.oak` function libraries, loaded at startup in name order. CREATE OR REPLACE
-    /// FUNCTION can't replace their functions.
+    /// Directory of `.oak` function libraries, loaded at startup in name order.
     #[arg(long)]
     functions: Option<PathBuf>,
 

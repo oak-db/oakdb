@@ -113,9 +113,7 @@ async fn repl(mut client: EngineServiceClient<Channel>, editor: &mut DefaultEdit
             }
             // Only comments so far, as a doc's lines are before the statement they're of.
             Ok(statements) if statements.is_empty() => continue,
-            Ok(statements) => {
-                statements.iter().map(|statement| statement.text.end()).collect()
-            }
+            Ok(statements) => statements.iter().map(|statement| statement.text.end()).collect(),
         };
         let text = std::mem::take(&mut buffer);
         // A failure only leaves the input out of the history, which isn't worth ending the
