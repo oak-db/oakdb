@@ -1,0 +1,37 @@
+// Arithmetic: a + b and the other operators of numbers and TIMEs.
+//
+// Integer overflow and integer division by 0 fail the query. Float arithmetic is IEEE: it never
+// fails, and gives an infinity or NaN instead.
+
+/// a + b: the sum of two numbers.
+FUNCTION add<N: number>(a N, b N) -> N;
+
+/// t + n: t moved n of its units later.
+FUNCTION add<T: time>(t T, n i64) -> T;
+
+/// n + t: t moved n of its units later.
+FUNCTION add<T: time>(n i64, t T) -> T { add(t, n) };
+
+/// a - b: the difference of two numbers.
+FUNCTION subtract<N: number>(a N, b N) -> N;
+
+/// t - n: t moved n of its units earlier.
+FUNCTION subtract<T: time>(t T, n i64) -> T;
+
+/// a - b: how many units a is after b, negative if before.
+FUNCTION subtract<T: time>(a T, b T) -> i64;
+
+/// a * b: the product of two numbers.
+FUNCTION multiply<N: number>(a N, b N) -> N;
+
+/// a / b: a number divided by another; for integers, rounded toward 0.
+FUNCTION divide<N: number>(a N, b N) -> N;
+
+/// a % b: the remainder of a / b, with a's sign.
+FUNCTION remainder<N: number>(a N, b N) -> N;
+
+/// -x: a number negated.
+FUNCTION negate<N: signed | float>(x N) -> N;
+
+/// a ^ b: a raised to the power b.
+FUNCTION pow<F: float>(a F, b F) -> F;

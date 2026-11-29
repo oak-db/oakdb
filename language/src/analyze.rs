@@ -1,0 +1,196 @@
+//! Analysing a statement: checking it follows the language's rules (see `check`), then typing its
+//! values (see `typing`), into the `typed::Statement` the engine runs.
+
+use crate::check;
+use crate::error::{Error, ErrorKind};
+use crate::functions::Functions;
+use crate::schema::{ColumnSchema, TableSchema};
+use crate::syntax::{self, Query, Text};
+use crate::typed::{self, Expr, Item, ValueInput, WrittenExpr};
+use crate::types::DataType;
+use crate::typing::{self, LeafLookup};
+
+/// The context a statement is analysed and executed in, which the engine must provide.
+pub trait Context {
+    /// The schema of the table `name`, if there's one.
+    fn table(&self, name: &str) -> Option<&TableSchema>;
+
+    /// Every function a statement can call.
+    fn functions(&self) -> &Functions;
+}
+
+/// Checks and types `statement` in `context`.
+///
+/// # Errors
+/// At the first rule it breaks (see `check`), or the first value of a type its use doesn't take.
+pub fn statement<'t, C: Context>(
+    statement: &syntax::Statement<'t>,
+    context: &C,
+) -> Result<typed::Statement, Error<'t>> {
+    let functions = context.functions();
+    Ok(match &statement.kind {
+        syntax::StatementKind::Select(query) => typed::Statement::Select(select(query, context)?),
+        syntax::StatementKind::Explain(query) => typed::Statement::Explain(select(query, context)?),
+        syntax::StatementKind::ExplainAnalyze(query) => {
+            typed::Statement::ExplainAnalyze(select(query, context)?)
+        }
+        syntax::StatementKind::Insert { table, columns, rows } => {
+            let schema = check::table(context, table)?;
+            let value_of = check::insert(table, schema, columns.as_deref(), rows, functions)?;
+            // Types each row's values, in the table's column order: `value_of[i]` is where column
+            // `i`'s value is in the row as written, which may list the columns in another order.
+            let rows = rows
+                .iter()
+                .map(|row| {
+                    schema
+                        .columns()
+                        .iter()
+                        .zip(&value_of)
+                        .map(|(column, &value)| {
+                            // An error points at the column's name in the INSERT, or at the table.
+                            let named =
+                                columns.iter().flatten().find(|name| name.name == column.name);
+                            let at = named.map_or(table.text, |name| name.text);
+                            constant_of(&row[value], column, at, functions)
+                        })
+                        .collect()
+                })
+                .collect::<Result<_, _>>()?;
+            typed::Statement::Insert { table: table.name.clone(), rows }
+        }
+        syntax::StatementKind::Delete { table, key } => {
+            let schema = check::table(context, table)?;
+            check::constant(key, functions)?;
+            let key_column = &schema.columns()[schema.key_index()];
+            let key = constant_of(key, key_column, table.text, functions)?;
+            typed::Statement::Delete { table: table.name.clone(), key }
+        }
+        syntax::StatementKind::CreateTable { table, columns, key, storage } => {
+            check::no_table(context, table)?;
+            let schema = check::schema(table, columns, key, *storage)?;
+            typed::Statement::CreateTable { table: table.name.clone(), schema }
+        }
+        syntax::StatementKind::Flush { table } => {
+            check::table(context, table)?;
+            typed::Statement::Flush { table: table.name.clone() }
+        }
+        syntax::StatementKind::DropTable { table } => {
+            check::table(context, table)?;
+            typed::Statement::DropTable { table: table.name.clone() }
+        }
+        syntax::StatementKind::DescribeTable { table } => {
+            check::table(context, table)?;
+            typed::Statement::DescribeTable { table: table.name.clone() }
+        }
+        syntax::StatementKind::ShowTables => typed::Statement::ShowTables,
+        syntax::StatementKind::ShowFunctions => {
+            let mut functions: Vec<_> = functions
+                .iter()
+                .map(|(name, overloads)| (name.to_string(), overloads.clone()))
+                .collect();
+            functions.sort_by(|(a, _), (b, _)| a.cmp(b));
+            typed::Statement::ShowFunctions { functions }
+        }
+        syntax::StatementKind::DescribeFunction { function } => {
+            let Some(overloads) = functions.overloads(&function.name) else {
+                return Err(Error::new(
+                    ErrorKind::FunctionNotFound,
+                    function.text,
+                    format!("no such function '{}'", function.name),
+                ));
+            };
+            typed::Statement::DescribeFunction { overloads: overloads.clone() }
+        }
+        syntax::StatementKind::CreateFunction { declaration } => typed::Statement::CreateFunction {
+            name: declaration.name.name.clone(),
+            overloads: functions.created(declaration)?,
+        },
+    })
+}
+
+/// Checks and types `query`, a `SELECT` from one of `context`'s tables.
+///
+/// # Errors
+/// At the first rule it breaks, or the first value of a type its use doesn't take.
+fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Select, Error<'t>> {
+    let functions = context.functions();
+    let columns = check::table(context, &query.table)?.columns();
+    let checked = check::query(query, columns, functions)?;
+
+    // A row's value reads its columns.
+    let names: Vec<(&str, DataType)> =
+        columns.iter().map(|column| (column.name.as_str(), column.data_type())).collect();
+    let row = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, ValueInput> {
+        Ok(typing::named(expr, &names, ValueInput::Column))
+    };
+    let keys = if checked.grouped {
+        let keys = query.group_by.iter().map(|key| typing::value(key, functions, &row));
+        keys.collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    // A group's value reads its keys, written as in the `GROUP BY`, and aggregates over it.
+    let group = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, ValueInput> {
+        if let Some(i) = query.group_by.iter().position(|key| key == expr) {
+            return Ok(Some((Expr::Input(ValueInput::Key(i)), keys[i].1)));
+        }
+        let aggregate = typing::aggregate(expr, functions, &row)?;
+        Ok(aggregate
+            .map(|(aggregate, t)| (Expr::Input(ValueInput::Aggregate(Box::new(aggregate))), t)))
+    };
+    let of_result: &dyn Fn(&syntax::Expr<'t>) -> LeafLookup<'t, ValueInput> =
+        if checked.grouped { &group } else { &row };
+
+    let mut items = Vec::with_capacity(checked.items.len());
+    for item in &checked.items {
+        let (value, column_type) = typing::value(&item.expr, functions, of_result)?;
+        let name =
+            item.alias.as_ref().map_or_else(|| item.expr.to_string(), |alias| alias.name.clone());
+        items.push(Item { value, name, column_type });
+    }
+    let mut order_by = Vec::with_capacity(query.order_by.len());
+    for order in &query.order_by {
+        let (value, _) = typing::value(&order.expr, functions, of_result)?;
+        order_by.push(typed::OrderItem { value, descending: order.descending });
+    }
+
+    let filter = match &query.filter {
+        Some(filter) => Some(typing::condition(filter, functions, &row)?),
+        None => None,
+    };
+
+    let limit = match &query.limit {
+        Some(limit) => {
+            let expr = typing::value_of(limit, DataType::U64, functions, &|_| Ok(None))?;
+            Some(WrittenExpr { expr, written: limit.to_string() })
+        }
+        None => None,
+    };
+
+    let table = query.table.name.clone();
+    let group_by = checked.grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
+    Ok(typed::Select { table, filter, group_by, items, order_by, limit })
+}
+
+/// Types `expr`, a constant, as a value of `column`: `date('2024-01-15')` as its `TIME`, and `2 * 3`
+/// in a `U8` column as a `U8`. An error labels `at`, where the column is written, with its
+/// type.
+///
+/// # Errors
+/// If it isn't of the column's type, or it's a string the column can't hold.
+fn constant_of<'t>(
+    expr: &syntax::Expr<'t>,
+    column: &ColumnSchema,
+    at: Text<'t>,
+    functions: &Functions,
+) -> Result<WrittenExpr, Error<'t>> {
+    let of_column =
+        |error: Error<'t>| error.add_label(at, format!("{}: {}", column.name, column.column_type));
+    let typed =
+        typing::value_of(expr, column.data_type(), functions, &|_| Ok(None)).map_err(of_column)?;
+    // Check a literal now, so an error can point at it. A computed value is checked when it runs.
+    if let typed::Expr::Constant(value) = &typed {
+        column.check(value, Some(expr.text)).map_err(of_column)?;
+    }
+    Ok(WrittenExpr { expr: typed, written: expr.to_string() })
+}

@@ -1,0 +1,10 @@
+// Casts: a value as another type of its kind. (T) x is cast::<T>(x).
+// - An integer that doesn't fit fails.
+// - A float to an integer drops the fraction, as in C; a number to a float rounds to nearest.
+// - A TIME to a finer unit fails past the last TIME; to a coarser one it truncates.
+
+/// (T) x: a number as a T.
+FUNCTION cast<T: number, N: number>(x N) -> T;
+
+/// (U) t: a TIME in U's unit.
+FUNCTION cast<U: time, T: time>(t T) -> U;

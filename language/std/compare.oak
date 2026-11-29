@@ -1,0 +1,28 @@
+// Comparisons: ordering and equality.
+//
+// A string is ordered by its bytes. A float is ordered by IEEE's total order: -0.0 before 0.0, and
+// a NaN equal to itself.
+
+/// The least of one value or more.
+FUNCTION least<T: number | time>(x T...) -> T;
+
+/// The greatest of one value or more.
+FUNCTION greatest<T: number | time>(x T...) -> T;
+
+/// a = b: whether two values are equal.
+FUNCTION equal<T: ordered>(a T, b T) -> bool;
+
+/// a != b: whether two values differ.
+FUNCTION not_equal<T: ordered>(a T, b T) -> bool;
+
+/// a < b: whether a comes before b.
+FUNCTION less_than<T: ordered>(a T, b T) -> bool;
+
+/// a <= b: whether a comes before b, or is equal to it.
+FUNCTION less_or_equal<T: ordered>(a T, b T) -> bool;
+
+/// a > b: whether a comes after b.
+FUNCTION greater_than<T: ordered>(a T, b T) -> bool;
+
+/// a >= b: whether a comes after b, or is equal to it.
+FUNCTION greater_or_equal<T: ordered>(a T, b T) -> bool;

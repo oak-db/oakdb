@@ -1,0 +1,128 @@
+// Aggregates: one value per group of rows, or of the whole table without a GROUP BY. Over no rows,
+// every aggregate but count, any and all is NULL.
+//
+// One declared with START and STEP keeps its own value: START is its value after the group's first
+// row, and STEP after each later one, where every aggregate it names has its value before the row.
+// A group keeps each aggregate once for the same arguments, however many calls read it. MERGE
+// combines two groups, LEFT's rows before RIGHT's; nothing runs it yet.
+
+/// How many rows the group has.
+AGGREGATE count() -> i64 {
+    START 1
+    STEP count + 1
+    MERGE LEFT.count + RIGHT.count
+    EMPTY 0
+};
+
+/// How many rows the group has, as in count().
+AGGREGATE count<T: any>(x T) -> i64 { count() };
+
+/// The sum of x over the group's rows, as an i64. Fails the query on overflow.
+AGGREGATE sum<S: signed>(x S) -> i64 {
+    START (i64) x
+    STEP sum + (i64) x
+    MERGE LEFT.sum + RIGHT.sum
+};
+
+/// The sum of x over the group's rows, as a u64. Fails the query on overflow.
+AGGREGATE sum<U: unsigned>(x U) -> u64 {
+    START (u64) x
+    STEP sum + (u64) x
+    MERGE LEFT.sum + RIGHT.sum
+};
+
+/// The sum of x over the group's rows.
+AGGREGATE sum<F: float>(x F) -> f64 {
+    START (f64) x
+    STEP sum + (f64) x
+    MERGE LEFT.sum + RIGHT.sum
+};
+
+/// The least x of the group's rows.
+AGGREGATE min<T: number | time>(x T) -> T {
+    START x
+    STEP least(min, x)
+    MERGE least(LEFT.min, RIGHT.min)
+};
+
+/// The greatest x of the group's rows.
+AGGREGATE max<T: number | time>(x T) -> T {
+    START x
+    STEP greatest(max, x)
+    MERGE greatest(LEFT.max, RIGHT.max)
+};
+
+/// The x of the group's first row, in the table's key order.
+AGGREGATE first<T: number | bool | time>(x T) -> T {
+    START x
+    STEP first
+    MERGE LEFT.first
+};
+
+/// The x of the group's last row, in the table's key order.
+AGGREGATE last<T: number | bool | time>(x T) -> T {
+    START x
+    STEP x
+    MERGE RIGHT.last
+};
+
+/// Whether x holds for at least one of the group's rows. FALSE over no rows.
+AGGREGATE any(x bool) -> bool {
+    START x
+    STEP any OR x
+    MERGE LEFT.any OR RIGHT.any
+    EMPTY FALSE
+};
+
+/// Whether x holds for every row of the group. TRUE over no rows.
+AGGREGATE all(x bool) -> bool {
+    START x
+    STEP all AND x
+    MERGE LEFT.all AND RIGHT.all
+    EMPTY TRUE
+};
+
+// Welford's method: it keeps its precision when the values are large and close together.
+/// The mean of x over the group's rows.
+AGGREGATE avg<N: number>(x N) -> f64 {
+    START (f64) x
+    STEP avg + ((f64) x - avg) / ((f64) count() + 1)
+    MERGE LEFT.avg + (RIGHT.avg - LEFT.avg) * (f64) RIGHT.count()
+        / (f64) (LEFT.count() + RIGHT.count())
+};
+
+/// The sum of the products of a's and b's differences from their means.
+AGGREGATE comoment<A: number, B: number>(a A, b B) -> f64 {
+    START 0
+    STEP comoment
+        + ((f64) a - avg(a)) * ((f64) b - avg(b)) * (f64) count() / ((f64) count() + 1)
+    MERGE LEFT.comoment + RIGHT.comoment
+        + (RIGHT.avg(a) - LEFT.avg(a)) * (RIGHT.avg(b) - LEFT.avg(b))
+        * (f64) LEFT.count() * (f64) RIGHT.count() / (f64) (LEFT.count() + RIGHT.count())
+};
+
+/// The sample covariance of a and b (dividing by n - 1). NULL for a single row.
+AGGREGATE covariance<A: number, B: number>(a A, b B) -> f64 {
+    comoment(a, b) / (f64) (count() - 1) WHEN count() > 1
+};
+
+/// The sample variance of x (dividing by n - 1). NULL for a single row.
+AGGREGATE variance<N: number>(x N) -> f64 { covariance(x, x) };
+
+/// The sample standard deviation of x: the square root of its variance. NULL for a group of a
+/// single row.
+AGGREGATE stddev<N: number>(x N) -> f64 { sqrt(variance(x)) };
+
+/// The Pearson correlation of a and b, from -1 to 1: their covariance over the product of their
+/// standard deviations. NaN if either is the same in every row.
+AGGREGATE correlation<A: number, B: number>(a A, b B) -> f64 {
+    covariance(a, b) / (stddev(a) * stddev(b))
+};
+
+// Native, as it keeps every x.
+/// The q quantile of x, interpolated between the two nearest rows like Postgres's
+/// percentile_cont; NULL unless q is from 0 to 1. Keeps every x of the group in memory.
+AGGREGATE quantile<N: number>(x N, q CONST f64) -> f64;
+
+/// The median of x: its 0.5 quantile.
+AGGREGATE median<N: number>(x N) -> f64 { quantile(x, 0.5) };

@@ -1,0 +1,404 @@
+//! The grammar of a statement, which a client sends, or a declaration of a function, which a file
+//! the engine loads as it starts has, which the parse table is built from.
+//!
+//! It's the grammar of one: a text of many is parsed one after another, each ending where the next
+//! token can't go on with it (see `parser::parse`).
+//!
+//! `[ x ]` is an optional `x`, and `a | b` is either `a` or `b`.
+//!
+//! ```text
+//! Start                ::= Statement | Declaration
+//! Statement            ::= SelectStatement | ExplainStatement | InsertStatement
+//!                        | DeleteStatement | FlushStatement | CreateTableStatement
+//!                        | DropTableStatement | ShowTablesStatement | DescribeTableStatement
+//!                        | ShowFunctionsStatement | DescribeFunctionStatement
+//!                        | CreateFunctionStatement
+//!
+//! SelectStatement      ::= SELECT Projection FROM Identifier WhereClause GroupByClause OrderByClause LimitClause ;
+//! ExplainStatement     ::= EXPLAIN [ ANALYZE ] SelectStatement
+//! Projection           ::= * | SelectList
+//! SelectList           ::= SelectItem | SelectList , SelectItem
+//! SelectItem           ::= Expr [ AS Identifier ]
+//!
+//! WhereClause          ::= [ WHERE Expr ]
+//! GroupByClause        ::= [ GROUP BY ExprList ]
+//! OrderByClause        ::= [ ORDER BY OrderList ]
+//! LimitClause          ::= [ LIMIT Expr ]
+//! OrderList            ::= OrderItem | OrderList , OrderItem
+//! OrderItem            ::= Expr [ ASC | DESC ]
+//!
+//! InsertStatement      ::= INSERT INTO Identifier [ ( ColumnList ) ] VALUES TupleList ;
+//! ColumnList           ::= Identifier | ColumnList , Identifier
+//! TupleList            ::= Tuple | TupleList , Tuple
+//! Tuple                ::= ( ExprList )
+//! DeleteStatement      ::= DELETE Expr FROM Identifier ;
+//! FlushStatement       ::= FLUSH Identifier ;
+//!
+//! CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList ) KEY Identifier StorageClause ;
+//! StorageClause        ::= [ TABULAR | COLUMNAR ]
+//! ColumnDefList        ::= ColumnDef | ColumnDefList , ColumnDef
+//! ColumnDef            ::= Identifier ColumnType [ DELTA ]
+//! ColumnType           ::= DataType
+//!                        | TEXT ( NumberLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
+//! DataType             ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT
+//!                        | TIME ( TimeUnitName )
+//! TimeUnitName         ::= D | H | M | S | MS | US | NS
+//!
+//! DropTableStatement   ::= DROP TABLE Identifier ;
+//! ShowTablesStatement  ::= SHOW TABLES ;
+//! DescribeTableStatement    ::= DESCRIBE TABLE Identifier ;
+//! ShowFunctionsStatement    ::= SHOW FUNCTIONS ;
+//! DescribeFunctionStatement ::= DESCRIBE FUNCTION Identifier ;
+//! CreateFunctionStatement   ::= CREATE Declaration
+//!
+//! -- A function's declaration (see `src/functions.rs`), of a file the engine loads as it starts:
+//! -- a scalar function's, or an aggregate's. One with no body is of a function the engine
+//! -- computes, which only the standard library declares.
+//! Declaration          ::= DeclarationKind FunctionSignature ;
+//!                        | DeclarationKind FunctionSignature { Body } ;
+//! DeclarationKind      ::= FUNCTION | AGGREGATE
+//! Body                 ::= Expr [ WHEN Expr ]   -- computed from its parameters, or other aggregates
+//!                        | START Expr STEP Expr MergeClause EmptyClause   -- an aggregate's own value
+//! MergeClause          ::= [ MERGE Expr ]
+//! EmptyClause          ::= [ EMPTY Expr ]
+//! FunctionSignature    ::= Identifier Generics ( Parameters ) -> TypeExpr
+//! Generics             ::= [ < GenericList > ]
+//! GenericList          ::= Generic | GenericList , Generic
+//! Generic              ::= Identifier : TypeSet   -- a type variable, as T
+//! TypeSet              ::= TypeSetItem | TypeSet '|' TypeSetItem
+//! TypeSetItem          ::= DataType | TypeSetName   -- a type, or a named set of them
+//! TypeSetName          ::= SIGNED | UNSIGNED | INTEGER | FLOAT | NUMBER | TIME | STRING
+//!                        | ORDERED | ANY
+//! Parameters           ::= [ ParameterList [ ... ] ]   -- `...`: the last one repeats
+//! ParameterList        ::= Parameter | ParameterList , Parameter
+//! Parameter            ::= Identifier [ CONST ] TypeExpr
+//! TypeExpr             ::= DataType | Identifier   -- a type, or a type variable
+//!
+//! ExprList             ::= Expr | ExprList , Expr
+//! -- Operators lower down are applied first: a + b * c is a + (b * c).
+//! Expr                 ::= Conjunction | Expr OR Conjunction
+//! Conjunction          ::= Negation | Conjunction AND Negation
+//! Negation             ::= Comparison | NOT Negation
+//! Comparison           ::= Bitwise | Bitwise CompareOp Bitwise
+//! CompareOp            ::= < | <= | > | >= | = | !=
+//! Bitwise              ::= Sum | Bitwise & Sum | Bitwise '|' Sum | Bitwise # Sum
+//!                        | Bitwise << Sum | Bitwise >> Sum
+//! Sum                  ::= Product | Sum + Product | Sum - Product
+//! Product              ::= Unary | Product * Unary | Product / Unary | Product % Unary
+//! Unary                ::= Power | - Unary   -- -2 ^ 2 is -(2 ^ 2), as in math
+//! Power                ::= Factor | Factor ^ Unary
+//! Factor               ::= NumberLiteral | StringLiteral | TRUE | FALSE
+//!                        | Identifier                    -- a column
+//!                        | Identifier ( Arguments )      -- a function
+//!                        | Identifier :: < TypeList > ( Arguments )
+//!                                                        -- a function, of these types
+//!                        | ( Expr )
+//!                        | ( DataType ) Factor           -- a cast
+//!                        | Side . Identifier             -- an aggregate in a MERGE
+//!                        | Side . Identifier ( Arguments )
+//! Side                 ::= LEFT | RIGHT
+//! TypeList             ::= DataType | TypeList , DataType
+//! Arguments            ::= [ ExprList ]
+//!
+//! NumberLiteral        ::= [0-9]+(\.[0-9]+)?
+//! StringLiteral        ::= '[^']*'
+//! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
+//! Identifier           ::= Word
+//!                        | D | H | M | S | MS | US | NS
+//!                        | KEY | DELTA | INLINE | ASC | DESC
+//!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
+//!                        | STEP | MERGE | EMPTY | WHEN | LEFT | RIGHT
+//!                        | SIGNED | UNSIGNED | INTEGER | FLOAT | NUMBER | STRING | ORDERED | ANY
+//! ```
+
+use crate::symbols::{NAME_KEYWORDS, NonTerminal, Token};
+
+pub(super) type Terminal = Token;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Symbol {
+    Terminal(Terminal),
+    NonTerminal(NonTerminal),
+}
+
+/// One grammar rule, `lhs ::= rhs` (e.g. `Sum ::= Sum + Product`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Production {
+    pub lhs: NonTerminal,
+    pub rhs: Vec<Symbol>,
+}
+
+/// `lhs ::= rhs`.
+fn rule<const N: usize>(lhs: NonTerminal, rhs: [Symbol; N]) -> Production {
+    Production { lhs, rhs: rhs.into() }
+}
+
+/// Every production of the grammar.
+#[allow(clippy::too_many_lines)]
+pub(super) fn productions() -> Vec<Production> {
+    // The grammar names nearly every variant of both enums.
+    #[allow(clippy::enum_glob_use)]
+    use NonTerminal::*;
+    use Symbol::{NonTerminal as NT, Terminal as T};
+    #[allow(clippy::enum_glob_use)]
+    use Token::*;
+
+    let mut productions = vec![
+        rule(NonTerminal::Start, [NT(Statement)]),
+        rule(NonTerminal::Start, [NT(Declaration)]),
+        rule(Statement, [NT(SelectStatement)]),
+        rule(Statement, [NT(ExplainStatement)]),
+        rule(Statement, [NT(InsertStatement)]),
+        rule(Statement, [NT(DeleteStatement)]),
+        rule(Statement, [NT(FlushStatement)]),
+        rule(Statement, [NT(CreateTableStatement)]),
+        rule(Statement, [NT(DropTableStatement)]),
+        rule(Statement, [NT(ShowTablesStatement)]),
+        rule(Statement, [NT(DescribeTableStatement)]),
+        rule(Statement, [NT(ShowFunctionsStatement)]),
+        rule(Statement, [NT(DescribeFunctionStatement)]),
+        rule(Statement, [NT(CreateFunctionStatement)]),
+        rule(
+            SelectStatement,
+            [
+                T(Select),
+                NT(Projection),
+                T(From),
+                NT(Identifier),
+                NT(WhereClause),
+                NT(GroupByClause),
+                NT(OrderByClause),
+                NT(LimitClause),
+                T(Semicolon),
+            ],
+        ),
+        rule(ExplainStatement, [T(Explain), NT(SelectStatement)]),
+        rule(ExplainStatement, [T(Explain), T(Analyze), NT(SelectStatement)]),
+        rule(Projection, [T(Star)]),
+        rule(Projection, [NT(SelectList)]),
+        rule(SelectList, [NT(SelectItem)]),
+        rule(SelectList, [NT(SelectList), T(Comma), NT(SelectItem)]),
+        rule(SelectItem, [NT(Expr)]),
+        rule(SelectItem, [NT(Expr), T(As), NT(Identifier)]),
+        rule(WhereClause, []),
+        rule(WhereClause, [T(Where), NT(Expr)]),
+        rule(GroupByClause, []),
+        rule(GroupByClause, [T(Group), T(By), NT(ExprList)]),
+        rule(OrderByClause, []),
+        rule(OrderByClause, [T(Order), T(By), NT(OrderList)]),
+        rule(LimitClause, []),
+        rule(LimitClause, [T(Limit), NT(Expr)]),
+        rule(OrderList, [NT(OrderItem)]),
+        rule(OrderList, [NT(OrderList), T(Comma), NT(OrderItem)]),
+        rule(OrderItem, [NT(Expr)]),
+        rule(OrderItem, [NT(Expr), T(Asc)]),
+        rule(OrderItem, [NT(Expr), T(Desc)]),
+        rule(
+            InsertStatement,
+            [T(Insert), T(Into), NT(Identifier), T(Values), NT(TupleList), T(Semicolon)],
+        ),
+        rule(
+            InsertStatement,
+            [
+                T(Insert),
+                T(Into),
+                NT(Identifier),
+                T(LParen),
+                NT(ColumnList),
+                T(RParen),
+                T(Values),
+                NT(TupleList),
+                T(Semicolon),
+            ],
+        ),
+        rule(ColumnList, [NT(Identifier)]),
+        rule(ColumnList, [NT(ColumnList), T(Comma), NT(Identifier)]),
+        rule(TupleList, [NT(Tuple)]),
+        rule(TupleList, [NT(TupleList), T(Comma), NT(Tuple)]),
+        rule(Tuple, [T(LParen), NT(ExprList), T(RParen)]),
+        rule(DeleteStatement, [T(Delete), NT(Expr), T(From), NT(Identifier), T(Semicolon)]),
+        rule(FlushStatement, [T(Flush), NT(Identifier), T(Semicolon)]),
+        rule(
+            CreateTableStatement,
+            [
+                T(Create),
+                T(Table),
+                NT(Identifier),
+                T(LParen),
+                NT(ColumnDefList),
+                T(RParen),
+                T(Key),
+                NT(Identifier),
+                NT(StorageClause),
+                T(Semicolon),
+            ],
+        ),
+        rule(StorageClause, []),
+        rule(StorageClause, [T(Tabular)]),
+        rule(StorageClause, [T(Columnar)]),
+        rule(ColumnDefList, [NT(ColumnDef)]),
+        rule(ColumnDefList, [NT(ColumnDefList), T(Comma), NT(ColumnDef)]),
+        rule(ColumnDef, [NT(Identifier), NT(ColumnType)]),
+        rule(ColumnDef, [NT(Identifier), NT(ColumnType), T(Delta)]),
+        rule(ColumnType, [NT(DataType)]),
+        rule(ColumnType, [T(TypeText), T(LParen), T(NumberLiteral), T(RParen)]),
+        rule(ColumnType, [T(TypeText), T(LParen), T(NumberLiteral), T(RParen), T(Inline)]),
+        rule(DataType, [T(TypeI8)]),
+        rule(DataType, [T(TypeI16)]),
+        rule(DataType, [T(TypeI32)]),
+        rule(DataType, [T(TypeI64)]),
+        rule(DataType, [T(TypeU8)]),
+        rule(DataType, [T(TypeU16)]),
+        rule(DataType, [T(TypeU32)]),
+        rule(DataType, [T(TypeU64)]),
+        rule(DataType, [T(TypeF32)]),
+        rule(DataType, [T(TypeF64)]),
+        rule(DataType, [T(TypeBool)]),
+        rule(DataType, [T(TypeTime), T(LParen), NT(TimeUnitName), T(RParen)]),
+        rule(DataType, [T(TypeText)]),
+        rule(TimeUnitName, [T(UnitDays)]),
+        rule(TimeUnitName, [T(UnitHours)]),
+        rule(TimeUnitName, [T(UnitMinutes)]),
+        rule(TimeUnitName, [T(UnitSeconds)]),
+        rule(TimeUnitName, [T(UnitMilliseconds)]),
+        rule(TimeUnitName, [T(UnitMicroseconds)]),
+        rule(TimeUnitName, [T(UnitNanoseconds)]),
+        rule(DropTableStatement, [T(Drop), T(Table), NT(Identifier), T(Semicolon)]),
+        rule(ShowTablesStatement, [T(Show), T(Tables), T(Semicolon)]),
+        rule(DescribeTableStatement, [T(Describe), T(Table), NT(Identifier), T(Semicolon)]),
+        rule(ShowFunctionsStatement, [T(Show), T(Functions), T(Semicolon)]),
+        rule(DescribeFunctionStatement, [T(Describe), T(Function), NT(Identifier), T(Semicolon)]),
+        rule(CreateFunctionStatement, [T(Create), NT(Declaration)]),
+        rule(Declaration, [NT(DeclarationKind), NT(FunctionSignature), T(Semicolon)]),
+        rule(
+            Declaration,
+            [
+                NT(DeclarationKind),
+                NT(FunctionSignature),
+                T(LBrace),
+                NT(Body),
+                T(RBrace),
+                T(Semicolon),
+            ],
+        ),
+        rule(DeclarationKind, [T(Function)]),
+        rule(DeclarationKind, [T(Aggregate)]),
+        rule(Body, [NT(Expr)]),
+        rule(Body, [NT(Expr), T(When), NT(Expr)]),
+        rule(
+            Body,
+            [T(Token::Start), NT(Expr), T(Step), NT(Expr), NT(MergeClause), NT(EmptyClause)],
+        ),
+        rule(MergeClause, []),
+        rule(MergeClause, [T(Merge), NT(Expr)]),
+        rule(EmptyClause, []),
+        rule(EmptyClause, [T(Empty), NT(Expr)]),
+        rule(
+            FunctionSignature,
+            [
+                NT(Identifier),
+                NT(Generics),
+                T(LParen),
+                NT(Parameters),
+                T(RParen),
+                T(Arrow),
+                NT(TypeExpr),
+            ],
+        ),
+        rule(Generics, []),
+        rule(Generics, [T(Less), NT(GenericList), T(Greater)]),
+        rule(GenericList, [NT(Generic)]),
+        rule(GenericList, [NT(GenericList), T(Comma), NT(Generic)]),
+        rule(Generic, [NT(Identifier), T(Colon), NT(TypeSet)]),
+        rule(TypeSet, [NT(TypeSetItem)]),
+        rule(TypeSet, [NT(TypeSet), T(Pipe), NT(TypeSetItem)]),
+        rule(TypeSetItem, [NT(DataType)]),
+        rule(TypeSetItem, [NT(TypeSetName)]),
+        rule(TypeSetName, [T(TypeTime)]),
+        rule(TypeSetName, [T(SetSigned)]),
+        rule(TypeSetName, [T(SetUnsigned)]),
+        rule(TypeSetName, [T(SetInteger)]),
+        rule(TypeSetName, [T(SetFloat)]),
+        rule(TypeSetName, [T(SetNumber)]),
+        rule(TypeSetName, [T(SetString)]),
+        rule(TypeSetName, [T(SetOrdered)]),
+        rule(TypeSetName, [T(SetAny)]),
+        rule(Parameters, []),
+        rule(Parameters, [NT(ParameterList)]),
+        rule(Parameters, [NT(ParameterList), T(Ellipsis)]),
+        rule(ParameterList, [NT(Parameter)]),
+        rule(ParameterList, [NT(ParameterList), T(Comma), NT(Parameter)]),
+        rule(Parameter, [NT(Identifier), NT(TypeExpr)]),
+        rule(Parameter, [NT(Identifier), T(Const), NT(TypeExpr)]),
+        rule(TypeExpr, [NT(DataType)]),
+        rule(TypeExpr, [NT(Identifier)]),
+        rule(ExprList, [NT(Expr)]),
+        rule(ExprList, [NT(ExprList), T(Comma), NT(Expr)]),
+        rule(Expr, [NT(Conjunction)]),
+        rule(Expr, [NT(Expr), T(Or), NT(Conjunction)]),
+        rule(Conjunction, [NT(Negation)]),
+        rule(Conjunction, [NT(Conjunction), T(And), NT(Negation)]),
+        rule(Negation, [NT(Comparison)]),
+        rule(Negation, [T(Not), NT(Negation)]),
+        rule(Comparison, [NT(Bitwise)]),
+        rule(Comparison, [NT(Bitwise), NT(CompareOp), NT(Bitwise)]),
+        rule(CompareOp, [T(Less)]),
+        rule(CompareOp, [T(LessEqual)]),
+        rule(CompareOp, [T(Greater)]),
+        rule(CompareOp, [T(GreaterEqual)]),
+        rule(CompareOp, [T(Equal)]),
+        rule(CompareOp, [T(NotEqual)]),
+        rule(Bitwise, [NT(Sum)]),
+        rule(Bitwise, [NT(Bitwise), T(Ampersand), NT(Sum)]),
+        rule(Bitwise, [NT(Bitwise), T(Pipe), NT(Sum)]),
+        rule(Bitwise, [NT(Bitwise), T(Hash), NT(Sum)]),
+        rule(Bitwise, [NT(Bitwise), T(LessLess), NT(Sum)]),
+        rule(Bitwise, [NT(Bitwise), T(GreaterGreater), NT(Sum)]),
+        rule(Sum, [NT(Product)]),
+        rule(Sum, [NT(Sum), T(Plus), NT(Product)]),
+        rule(Sum, [NT(Sum), T(Minus), NT(Product)]),
+        rule(Product, [NT(Unary)]),
+        rule(Product, [NT(Product), T(Star), NT(Unary)]),
+        rule(Product, [NT(Product), T(Slash), NT(Unary)]),
+        rule(Product, [NT(Product), T(Percent), NT(Unary)]),
+        rule(Unary, [NT(Power)]),
+        rule(Unary, [T(Minus), NT(Unary)]),
+        rule(Power, [NT(Factor)]),
+        rule(Power, [NT(Factor), T(Caret), NT(Unary)]),
+        rule(Factor, [T(NumberLiteral)]),
+        rule(Factor, [T(StringLiteral)]),
+        rule(Factor, [T(True)]),
+        rule(Factor, [T(False)]),
+        rule(Factor, [NT(Identifier)]),
+        rule(Factor, [NT(Identifier), T(LParen), NT(Arguments), T(RParen)]),
+        rule(
+            Factor,
+            [
+                NT(Identifier),
+                T(ColonColon),
+                T(Less),
+                NT(TypeList),
+                T(Greater),
+                T(LParen),
+                NT(Arguments),
+                T(RParen),
+            ],
+        ),
+        rule(Factor, [T(LParen), NT(Expr), T(RParen)]),
+        rule(Factor, [T(LParen), NT(DataType), T(RParen), NT(Factor)]),
+        rule(Factor, [NT(Side), T(Dot), NT(Identifier)]),
+        rule(Factor, [NT(Side), T(Dot), NT(Identifier), T(LParen), NT(Arguments), T(RParen)]),
+        rule(Side, [T(Left)]),
+        rule(Side, [T(Right)]),
+        rule(TypeList, [NT(DataType)]),
+        rule(TypeList, [NT(TypeList), T(Comma), NT(DataType)]),
+        rule(Arguments, []),
+        rule(Arguments, [NT(ExprList)]),
+        rule(Identifier, [T(Word)]),
+    ];
+    // And an `Identifier` of each keyword that can be a name.
+    for &keyword in NAME_KEYWORDS {
+        productions.push(rule(Identifier, [T(keyword)]));
+    }
+    productions
+}

@@ -1,0 +1,242 @@
+syntax = "proto3";
+
+package engine.v1;
+
+service EngineService {
+  // Runs one statement and returns its result in a single message.
+  rpc ExecuteStatement(ExecuteStatementRequest) returns (ExecuteStatementResponse);
+  // As ExecuteStatement, but the result comes in batches as the scan finds them, so
+  // no single message passes gRPC's size limit, whatever the result's size.
+  rpc ExecuteStatementStreaming(ExecuteStatementStreamingRequest) returns (stream ExecuteStatementStreamingResponse);
+  // Adds rows to a table as INSERT does, but with no statement to parse.
+  // All of a request's rows are added, or none.
+  rpc DirectInsert(DirectInsertRequest) returns (DirectInsertResponse);
+}
+
+message ExecuteStatementRequest {
+  // One statement's text, ending in `;`.
+  string statement = 1;
+}
+
+message ExecuteStatementResponse {
+  oneof outcome {
+    Error error = 1;
+    StatementResult result = 2;
+  }
+}
+
+message ExecuteStatementStreamingRequest {
+  // One statement's text, ending in `;`.
+  string statement = 1;
+}
+
+// One message of a streamed reply: some of the result, or an error.
+//
+// The first message has the result set's schema. Any message may have rows.
+// The last message has the statistics. A result that fits in one message is
+// sent as one.
+//
+// An Error can come at any point, and is always the last message: the stream
+// ends there, with no statistics. Rows already sent are then not a result
+// and are to be dropped.
+message ExecuteStatementStreamingResponse {
+  oneof outcome {
+    Error error = 1;
+    StatementResult result = 2;
+  }
+}
+
+// Rows for DirectInsert, as columns.
+//
+// The schema must list every column of the table exactly once, in any
+// order, with the same type the table has. Columns are matched by name.
+//
+// NULLs are not accepted yet, so null_rows must be empty. A value too large
+// for its column (e.g. 300 for an I8) fails with ERROR_CODE_OUT_OF_RANGE.
+message DirectInsertRequest {
+  // The table to add the rows to.
+  string table = 1;
+  RowSet rows = 2;
+}
+
+message DirectInsertResponse {
+  oneof outcome {
+    Error error = 1;
+    Statistics statistics = 2;
+  }
+}
+
+message StatementResult {
+  // Unset for a statement with no body.
+  oneof body {
+    // For a SELECT, DESCRIBE TABLE, SHOW TABLES, SHOW FUNCTIONS or DESCRIBE
+    // FUNCTION.
+    RowSet rows = 1;
+    // For an EXPLAIN or EXPLAIN ANALYZE.
+    string text = 2;
+  }
+  // Always set; when streamed, only in the last message.
+  Statistics statistics = 3;
+}
+
+// Statistics about how a statement that ran went.
+message Statistics {
+  // How many rows were inserted or deleted.
+  uint64 rows_affected = 1;
+  // How many rows the result has.
+  uint64 rows_returned = 2;
+  // How long the engine took to run it, in nanoseconds.
+  uint64 elapsed_nanos = 3;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+// A failure has a code of its own only if a client would act on it
+// differently from any other failure. Any other failure is INVALID.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  // The statement isn't valid syntax.
+  ERROR_CODE_SYNTAX = 1;
+  // The request can't run as given, for a reason no other code names.
+  ERROR_CODE_INVALID = 2;
+  // The statement names a table that doesn't exist.
+  ERROR_CODE_TABLE_NOT_FOUND = 3;
+  // A CREATE TABLE statement names a table that already exists.
+  ERROR_CODE_TABLE_ALREADY_EXISTS = 4;
+  // The result is too large for ExecuteStatement; stream it instead.
+  ERROR_CODE_RESULT_TOO_LARGE = 5;
+  // The engine itself failed, e.g. reading storage.
+  ERROR_CODE_INTERNAL = 6;
+  // A name that isn't one of the table's columns.
+  ERROR_CODE_COLUMN_NOT_FOUND = 7;
+  // A value of the wrong type, e.g. 'a' + 1, or a DirectInsert column whose
+  // type isn't the table's.
+  ERROR_CODE_TYPE_MISMATCH = 8;
+  // The columns given don't match the table's: one is left out or given
+  // twice, or a row has more or fewer values than there are columns.
+  ERROR_CODE_COLUMN_MISMATCH = 9;
+  // A NULL for a column that isn't nullable (no column is, yet).
+  ERROR_CODE_COLUMN_NOT_NULLABLE = 10;
+  // A value or result outside its type's range, e.g. 300 for an I8, or an
+  // argument outside its parameter's range (e.g. a quantile's q of 2).
+  ERROR_CODE_OUT_OF_RANGE = 11;
+  // The statement names a function that doesn't exist.
+  ERROR_CODE_FUNCTION_NOT_FOUND = 12;
+  // The function already exists, or is a library's function that
+  // CREATE OR REPLACE can't replace.
+  ERROR_CODE_FUNCTION_ALREADY_EXISTS = 13;
+}
+
+// A schema and the batch of rows it describes. When streamed, only the
+// first message's has the schema, and each has some of the rows.
+message RowSet {
+  Schema schema = 1;
+  Batch batch = 2;
+}
+
+// The columns' names and types of a Batch, in order.
+message Schema {
+  repeated ColumnSchema columns = 1;
+}
+
+message ColumnSchema {
+  string name = 1;
+  ColumnType type = 2;
+  // A TIME's granularity; unset for any other type.
+  optional TimeUnit time_unit = 3;
+}
+
+enum ColumnType {
+  COLUMN_TYPE_UNSPECIFIED = 0;
+  COLUMN_TYPE_I8 = 1;
+  COLUMN_TYPE_I16 = 2;
+  COLUMN_TYPE_I32 = 3;
+  COLUMN_TYPE_I64 = 4;
+  COLUMN_TYPE_U8 = 5;
+  COLUMN_TYPE_U16 = 6;
+  COLUMN_TYPE_U32 = 7;
+  COLUMN_TYPE_U64 = 8;
+  COLUMN_TYPE_F32 = 9;
+  COLUMN_TYPE_F64 = 10;
+  COLUMN_TYPE_BOOL = 11;
+  COLUMN_TYPE_TIME = 12;
+  COLUMN_TYPE_TEXT = 13;
+}
+
+// A TIME's granularity: it counts units of it since 1970-01-01 00:00:00 UTC.
+enum TimeUnit {
+  TIME_UNIT_UNSPECIFIED = 0;
+  TIME_UNIT_DAYS = 1;
+  TIME_UNIT_HOURS = 2;
+  TIME_UNIT_MINUTES = 3;
+  TIME_UNIT_SECONDS = 4;
+  TIME_UNIT_MILLISECONDS = 5;
+  TIME_UNIT_MICROSECONDS = 6;
+  TIME_UNIT_NANOSECONDS = 7;
+}
+
+// Some rows, as columns, which all hold the same number of rows.
+message Batch {
+  repeated Column columns = 1;
+}
+
+// One column's values.
+//
+// The values field only says how the values are encoded. The column's
+// type is in its ColumnSchema. Several types share one encoding.
+message Column {
+  oneof values {
+    // For an I8, I16 or I32 column.
+    I32Column i32s = 1;
+    I64Column i64s = 2;
+    // For a U8, U16 or U32 column.
+    U32Column u32s = 3;
+    // For a U64 or TIME column.
+    U64Column u64s = 4;
+    F32Column f32s = 5;
+    F64Column f64s = 6;
+    BoolColumn bools = 7;
+    // For a TEXT column.
+    StringColumn strings = 8;
+  }
+  // The indexes of the rows whose value is NULL, ascending, with no index
+  // repeated. Such a row still has a value in values, which is ignored.
+  repeated uint32 null_rows = 10;
+}
+
+// The values of a I8, I16 or I32 column, each in its column type's range.
+message I32Column {
+  repeated sint32 values = 1;
+}
+
+message I64Column {
+  repeated sint64 values = 1;
+}
+
+// The values of a U8, U16 or U32 column, each in its column type's range.
+message U32Column {
+  repeated uint32 values = 1;
+}
+
+message U64Column {
+  repeated uint64 values = 1;
+}
+
+message F32Column {
+  repeated float values = 1;
+}
+
+message F64Column {
+  repeated double values = 1;
+}
+
+message BoolColumn {
+  repeated bool values = 1;
+}
+
+message StringColumn {
+  repeated string values = 1;
+}

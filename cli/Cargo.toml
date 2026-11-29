@@ -1,0 +1,22 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "An interactive REPL for the OakDB engine"
+repository = "https://github.com/oak-db/oakdb"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+api = { path = "../api" }
+language = { path = "../language" }
+rustyline = "18.0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tonic = "0.14"
+unicode-width = "0.2.2"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

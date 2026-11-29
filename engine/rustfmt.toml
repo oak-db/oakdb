@@ -1,0 +1,3 @@
+# Comments are wrapped by hand at the same width, since rustfmt only rewraps them on nightly.
+max_width = 100
+use_small_heuristics = "Max"

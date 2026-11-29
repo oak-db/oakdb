@@ -1,0 +1,387 @@
+//! Merging a table's sstables and memtables into one ascending-key stream of rows, a batch at a
+//! time: as pointers into their blocks, or as a run of a columnar block's rows.
+
+use super::block::Block;
+use super::table::{SSTableEntry, TableStore};
+use super::{Memtable, Storage};
+use crate::jit::Batch;
+use crate::row::{Value, ValueRef};
+use std::cmp::Ordering;
+use std::io;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One source in a merge: an sstable or a memtable.
+struct Source {
+    recency: usize,
+    min_key: Value,
+    /// The sstable to fetch when the scan reaches `min_key`; `None` once fetched, and always for a
+    /// memtable.
+    sstable: Option<SSTableEntry>,
+    /// The rows, once fetched.
+    block: Option<Block>,
+    /// The block's next row.
+    next_row: usize,
+}
+
+impl Source {
+    fn has_rows(&self) -> bool {
+        self.block.as_ref().is_some_and(|block| self.next_row < block.len())
+    }
+
+    /// The next row's key. Only called on a source that still has rows.
+    fn front_key(&self) -> ValueRef<'_> {
+        self.block.as_ref().expect("a source with rows has a block").key(self.next_row)
+    }
+}
+
+/// What the compiled loop reads a batch from: pointers into a scan's blocks.
+#[derive(Debug, Default)]
+struct Pointers(Vec<*const u8>);
+
+// SAFETY: what they point to is never written once loaded, and they're only read on whichever
+// thread holds the scan they point into.
+unsafe impl Send for Pointers {}
+// SAFETY: as above; sharing them shares nothing that's written.
+unsafe impl Sync for Pointers {}
+
+/// A run of a columnar block's rows this long or longer is handed to the compiled loop where it is.
+/// A shorter one, as sources that interleave make, is copied out instead, to share a batch with its
+/// neighbours rather than cost a call of the loop each.
+const MIN_COLUMN_RUN: usize = 64;
+
+/// What a scan spent reading sstables.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Reads {
+    pub sstables: usize,
+    /// Compressed bytes fetched from S3.
+    pub fetched: usize,
+    /// The same bytes, decompressed.
+    pub decompressed: usize,
+    pub fetch: Duration,
+    pub decompress: Duration,
+    /// Checking each block and pointing its strings at their text.
+    pub load: Duration,
+}
+
+impl Reads {
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.fetch + self.decompress + self.load
+    }
+}
+
+/// An in-progress scan from `TableStore::scan_merged`. Rows come out of `next_batch` a batch at a
+/// time, in ascending key order: as pointers to rows laid out as `TableStore::layout`, or, for a
+/// columnar table, as runs of columns.
+pub struct MergedScan<'a> {
+    store: &'a TableStore,
+    /// Every source, sorted by `min_key`. The window `first_open..next_to_open` holds the open
+    /// ones: those before it have run out and those after it haven't been reached yet.
+    sources: Vec<Source>,
+    first_open: usize,
+    next_to_open: usize,
+    /// Blocks that ran out during the last batch. It may still point into them, so they're freed
+    /// when the next batch starts.
+    finished: Vec<Block>,
+    /// Whether batches are runs of columns: the table is columnar.
+    columnar: bool,
+    /// The last batch: pointers to its rows, or to the columns of a run of `run_len` rows, as
+    /// `jit::Batch` lists them.
+    pointers: Pointers,
+    run_len: usize,
+    /// How many rows the last batch has, less a run's tombstones.
+    live: usize,
+    /// The short runs copied out for a batch of columns: each column's fields, and as many deleted
+    /// flags, all unset.
+    gathered: Vec<Vec<u8>>,
+    gathered_deleted: Vec<u8>,
+    /// The columns to read from each sstable: those asked for, and the key.
+    needed: Vec<bool>,
+    reads: Reads,
+}
+
+impl<'a> MergedScan<'a> {
+    /// A scan over `sstables`, listed in flush order, and `memtables`, oldest first, reading the
+    /// columns `needed` marks.
+    /// A source's recency is its position in that order; the memtables come after every sstable.
+    pub(super) fn new(
+        store: &'a TableStore,
+        sstables: Vec<SSTableEntry>,
+        memtables: &[Arc<Memtable>],
+        needed: &[bool],
+    ) -> Self {
+        let schema = store.schema();
+        let columnar = schema.storage() == Storage::Columnar;
+        let mut sources = Vec::with_capacity(sstables.len() + 1);
+        for (recency, entry) in sstables.into_iter().enumerate() {
+            sources.push(Source {
+                recency,
+                min_key: entry.min_key.clone(),
+                sstable: Some(entry),
+                block: None,
+                next_row: 0,
+            });
+        }
+        for memtable in memtables {
+            let memtable = memtable.snapshot();
+            if let Some(min_key) = memtable.first().map(|(key, _)| key.clone()) {
+                let block = Block::from_memtable(memtable, store.layout(), schema);
+                let recency = sources.len();
+                sources.push(Source {
+                    recency,
+                    min_key,
+                    sstable: None,
+                    block: Some(block),
+                    next_row: 0,
+                });
+            }
+        }
+        sources.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        // The merge itself reads the key.
+        let mut needed = needed.to_vec();
+        needed[schema.key_index()] = true;
+
+        MergedScan {
+            store,
+            sources,
+            first_open: 0,
+            next_to_open: 0,
+            finished: Vec::new(),
+            columnar,
+            pointers: Pointers::default(),
+            run_len: 0,
+            live: 0,
+            gathered: vec![Vec::new(); schema.columns().len()],
+            gathered_deleted: Vec::new(),
+            needed,
+            reads: Reads::default(),
+        }
+    }
+
+    /// What the scan has spent reading sstables so far.
+    #[must_use]
+    pub fn reads(&self) -> Reads {
+        self.reads
+    }
+
+    /// Scans the next batch, of at most `max` rows, for `batch` to return. Returns `false` once the
+    /// scan has run out. A batch stays valid, and so does any string in it, until the next call or
+    /// the scan's end.
+    ///
+    /// Rows are taken a run at a time: once a source holds the smallest key, every row of its that
+    /// comes before any other source's next key is taken without looking at the other sources
+    /// again. Sources that barely overlap, as flushes of ever later times do, are then merged in a
+    /// few runs rather than row by row.
+    ///
+    /// For a columnar table, a long run of a block held as columns is a batch by itself, read where
+    /// it is; shorter runs are copied out into a batch together.
+    ///
+    /// # Errors
+    /// If an sstable can't be fetched or loaded.
+    ///
+    /// # Panics
+    /// Never: the source it takes rows from has a block.
+    pub async fn next_batch(&mut self, max: usize) -> io::Result<bool> {
+        self.finished.clear();
+        self.pointers.0.clear();
+        self.gathered.iter_mut().for_each(Vec::clear);
+        self.live = 0;
+        while self.live < max {
+            let (mut smallest, mut runner_up) = self.smallest_newest();
+            self.open_reached(&mut smallest, &mut runner_up).await?;
+            let Some(newest) = smallest else {
+                break;
+            };
+            let run = self.run(newest, runner_up, max - self.live);
+            let block =
+                self.sources[newest].block.as_ref().expect("a source with rows has a block");
+            if !self.columnar {
+                block.push_row_pointers(run.clone(), &mut self.pointers.0);
+                self.live = self.pointers.0.len();
+            } else if run.len() < MIN_COLUMN_RUN {
+                self.live += block.gather(run.clone(), &self.needed, &mut self.gathered);
+            } else if self.live == 0 {
+                block.column_run(run.clone(), &mut self.pointers.0);
+                self.run_len = run.len();
+                self.live = run.len() - block.tombstones_in(run.clone());
+                self.advance(newest, run.end);
+                return Ok(true);
+            } else {
+                // The rows gathered so far go first; the run is found again next time.
+                break;
+            }
+            self.advance(newest, run.end);
+        }
+        if self.columnar {
+            // The gathered columns won't move now, so they can be pointed to.
+            self.run_len = self.live;
+            self.gathered_deleted.resize(self.live, 0);
+            self.pointers.0.push(self.gathered_deleted.as_ptr());
+            self.pointers.0.extend(self.gathered.iter().map(Vec::as_ptr));
+        }
+        Ok(self.live > 0)
+    }
+
+    /// The batch the last `next_batch` scanned, and how many rows it has that aren't tombstones.
+    #[must_use]
+    pub fn batch(&self) -> (Batch<'_>, usize) {
+        let batch = if self.columnar {
+            Batch::Columns { pointers: &self.pointers.0, len: self.run_len }
+        } else {
+            Batch::Rows(&self.pointers.0)
+        };
+        (batch, self.live)
+    }
+
+    /// In a single pass over the window, finds the most recent source holding the smallest key,
+    /// dropping the older versions of that key. Also returns the runner-up: the source holding the
+    /// next key after it.
+    fn smallest_newest(&mut self) -> (Option<usize>, Option<usize>) {
+        let (mut smallest, mut runner_up) = (None, None);
+        for i in self.first_open..self.next_to_open {
+            if self.sources[i].has_rows() {
+                self.consider(i, &mut smallest, &mut runner_up);
+            }
+        }
+        (smallest, runner_up)
+    }
+
+    /// Takes source `i`, which has rows, into the `smallest` and `runner_up` so far. Of two with the
+    /// same key, the newer is the smallest, and the older's key is dropped.
+    fn consider(&mut self, i: usize, smallest: &mut Option<usize>, runner_up: &mut Option<usize>) {
+        let Some(s) = *smallest else {
+            *smallest = Some(i);
+            return;
+        };
+        match self.sources[i].front_key().cmp(&self.sources[s].front_key()) {
+            Ordering::Greater => *runner_up = self.nearer(*runner_up, i),
+            Ordering::Equal => {
+                let (newer, older) = self.keep_newer(i, s);
+                *smallest = Some(newer);
+                *runner_up = self.nearer(*runner_up, older);
+            }
+            // The smallest so far came before every other source seen.
+            Ordering::Less => {
+                *smallest = Some(i);
+                *runner_up = Some(s);
+            }
+        }
+    }
+
+    /// Opens each sstable whose range has started by `smallest`'s key, widening the window. A newly
+    /// opened source's first key is its `min_key`, so it may beat `smallest` or tie with it.
+    async fn open_reached(
+        &mut self,
+        smallest: &mut Option<usize>,
+        runner_up: &mut Option<usize>,
+    ) -> io::Result<()> {
+        while let Some(source) = self.sources.get(self.next_to_open)
+            && smallest.is_none_or(|s| source.min_key.as_ref() <= self.sources[s].front_key())
+        {
+            let i = self.next_to_open;
+            self.next_to_open += 1;
+            if let Some(entry) = self.sources[i].sstable.take() {
+                self.sources[i].block =
+                    Some(self.store.read_sstable(&entry, &self.needed, &mut self.reads).await?);
+            }
+            if self.sources[i].has_rows() {
+                self.consider(i, smallest, runner_up);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whichever of the runner-up so far and source `i` holds the smaller front key; `i` may have
+    /// run out.
+    fn nearer(&self, runner_up: Option<usize>, i: usize) -> Option<usize> {
+        if !self.sources[i].has_rows() {
+            return runner_up;
+        }
+        match runner_up {
+            Some(r) if self.sources[r].front_key() <= self.sources[i].front_key() => Some(r),
+            _ => Some(i),
+        }
+    }
+
+    /// Heads `a` and `b` hold the same front key. Drops the older version, and returns the source
+    /// holding the newer one, then the other.
+    fn keep_newer(&mut self, a: usize, b: usize) -> (usize, usize) {
+        let (older, newer) =
+            if self.sources[a].recency < self.sources[b].recency { (a, b) } else { (b, a) };
+        let next = self.sources[older].next_row + 1;
+        self.advance(older, next);
+        (newer, older)
+    }
+
+    /// Source `i`'s run, at most `max` rows of it. Source `i` holds the smallest key, alone. Its
+    /// run is its rows before the nearest key of any other source: the runner-up's front key, or
+    /// the next unopened sstable's `min_key`.
+    fn run(&self, i: usize, runner_up: Option<usize>, max: usize) -> Range<usize> {
+        let source = &self.sources[i];
+        let block = source.block.as_ref().expect("a source with rows has a block");
+        let bound = [
+            runner_up.map(|r| self.sources[r].front_key()),
+            self.sources.get(self.next_to_open).map(|unopened| unopened.min_key.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        let limit = block.len().min(source.next_row + max);
+        let end = match bound {
+            // The front row is in the run: its key is the smallest.
+            Some(bound) => run_end(block, source.next_row + 1, limit, bound),
+            None => limit,
+        };
+        source.next_row..end
+    }
+
+    /// Moves source `i` on to its row `next`. A source that runs out retires its block, and the
+    /// window closes past any run-out sources at its start.
+    fn advance(&mut self, i: usize, next: usize) {
+        let source = &mut self.sources[i];
+        source.next_row = next;
+        if !source.has_rows() {
+            self.finished.extend(source.block.take());
+        }
+        while self.first_open < self.next_to_open && !self.sources[self.first_open].has_rows() {
+            self.first_open += 1;
+        }
+    }
+}
+
+/// The first of `block`'s rows `from..to` whose key isn't before `bound`, or `to` if they all are.
+/// The keys ascend.
+///
+/// It looks 1, 2, 4... rows ahead until it passes `bound`, then halves back to it, so a short run
+/// costs a comparison or two and a long one far fewer than its rows. A run that takes all the rows,
+/// the usual case for sources that don't overlap, costs one.
+fn run_end(block: &Block, from: usize, to: usize, bound: ValueRef) -> usize {
+    let is_before = |row| block.key(row) < bound;
+    if from == to || is_before(to - 1) {
+        return to;
+    }
+    // Every row before `low` is before `bound`, and row `high` isn't.
+    let (mut low, mut high) = (from, to - 1);
+    let mut step = 1;
+    while low + step - 1 < high {
+        let probe = low + step - 1;
+        if is_before(probe) {
+            low = probe + 1;
+            step *= 2;
+        } else {
+            high = probe;
+        }
+    }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if is_before(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}

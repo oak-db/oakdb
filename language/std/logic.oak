@@ -1,0 +1,12 @@
+// Logic: AND, OR and NOT.
+//
+// AND and OR always compute both sides: there's no short-circuit.
+
+/// a AND b: whether both are true.
+FUNCTION logical_and(a bool, b bool) -> bool;
+
+/// a OR b: whether either is true.
+FUNCTION logical_or(a bool, b bool) -> bool;
+
+/// NOT a: whether a is false.
+FUNCTION logical_not(a bool) -> bool;

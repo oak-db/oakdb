@@ -1,0 +1,42 @@
+// Maths: the functions of a float, and abs.
+//
+// On floats, these never fail: they give an infinity or NaN instead.
+
+/// The absolute value of x. Fails for the most negative integer of its type, which has none.
+FUNCTION abs<N: number>(x N) -> N;
+
+/// The square root of x.
+FUNCTION sqrt<F: float>(x F) -> F;
+
+/// e raised to the power x.
+FUNCTION exp<F: float>(x F) -> F;
+
+/// The natural logarithm of x.
+FUNCTION ln<F: float>(x F) -> F;
+
+/// The base-2 logarithm of x.
+FUNCTION log2<F: float>(x F) -> F;
+
+/// The base-10 logarithm of x.
+FUNCTION log10<F: float>(x F) -> F;
+
+/// The sine of x radians.
+FUNCTION sin<F: float>(x F) -> F;
+
+/// The cosine of x radians.
+FUNCTION cos<F: float>(x F) -> F;
+
+/// The tangent of x radians.
+FUNCTION tan<F: float>(x F) -> F;
+
+/// The greatest whole number not above x.
+FUNCTION floor<F: float>(x F) -> F;
+
+/// The least whole number not below x.
+FUNCTION ceil<F: float>(x F) -> F;
+
+/// The whole number nearest x; a half goes away from 0.
+FUNCTION round<F: float>(x F) -> F;
+
+/// x with its fraction dropped, toward 0.
+FUNCTION trunc<F: float>(x F) -> F;

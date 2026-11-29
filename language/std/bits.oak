@@ -1,0 +1,19 @@
+// Bits: the operators of an integer's bits.
+//
+// A shift by n needs 0 <= n < the type's bits, or it fails. Bits shifted out are dropped, and a
+// signed right shift keeps the sign.
+
+/// a & b: the bits set in both integers.
+FUNCTION bitwise_and<I: integer>(a I, b I) -> I;
+
+/// a | b: the bits set in either integer.
+FUNCTION bitwise_or<I: integer>(a I, b I) -> I;
+
+/// a # b: the bits set in one integer but not the other.
+FUNCTION bitwise_xor<I: integer>(a I, b I) -> I;
+
+/// a << n: an integer's bits moved n places up.
+FUNCTION shift_left<I: integer>(a I, n I) -> I;
+
+/// a >> n: an integer's bits moved n places down.
+FUNCTION shift_right<I: integer>(a I, n I) -> I;

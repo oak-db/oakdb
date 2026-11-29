@@ -1,0 +1,28 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "The OakDB engine: time series stored on S3, queried with LLVM-compiled code, served over gRPC"
+repository = "https://github.com/oak-db/oakdb"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[dependencies]
+aws-config = { version = "1.11.0", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1.143.0"
+clap = { version = "4", features = ["derive"] }
+api = { path = "../api" }
+futures-util = "0.3"
+language = { path = "../language" }
+llvm-sys = "191"
+num-traits = "0.2.19"
+prost = "0.14"
+rand = "0.10.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tonic = "0.14"
+zstd = "0.13.3"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

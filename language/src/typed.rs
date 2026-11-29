@@ -1,0 +1,219 @@
+//! A statement once analysed (see `analyze`): checked, and its values typed, resolved against the
+//! table's columns, each operation checked to take values of its types. The engine runs it, and
+//! computes or compiles its values.
+
+use crate::functions::{Overloads, Signature};
+use crate::schema::TableSchema;
+use crate::syntax::Side;
+use crate::types::DataType;
+use crate::value::Value;
+
+/// A statement, analysed, which the engine runs.
+#[derive(Debug)]
+pub enum Statement {
+    /// Rows to add, each with its values in the table's column order.
+    Insert {
+        table: String,
+        rows: Vec<Vec<WrittenExpr>>,
+    },
+    /// A row to delete, by the value of its key.
+    Delete {
+        table: String,
+        key: WrittenExpr,
+    },
+    Flush {
+        table: String,
+    },
+    Select(Select),
+    /// The machine code a `SELECT` compiles to, instead of its rows.
+    Explain(Select),
+    /// Runs a `SELECT`, but returns where its time went instead of its rows.
+    ExplainAnalyze(Select),
+    CreateTable {
+        table: String,
+        schema: TableSchema,
+    },
+    DropTable {
+        table: String,
+    },
+    ShowTables,
+    DescribeTable {
+        table: String,
+    },
+    /// Every function, by name, sorted.
+    ShowFunctions {
+        functions: Vec<(String, Overloads)>,
+    },
+    /// A function.
+    DescribeFunction {
+        overloads: Overloads,
+    },
+    /// The function `name` with the versions a `CREATE FUNCTION` adds, checked and typed. The
+    /// engine adds it with `Functions::insert`.
+    CreateFunction {
+        name: String,
+        overloads: Overloads,
+    },
+}
+
+/// A `SELECT`, analysed.
+#[derive(Debug)]
+pub struct Select {
+    pub table: String,
+    /// The `WHERE`'s test, of a row.
+    pub filter: Option<Expr<ValueInput>>,
+    /// The `GROUP BY`'s values, of a row, if its rows are grouped; none for a `SELECT` of
+    /// aggregates without one, which makes one group of every row. Its items and `ORDER BY` are
+    /// then computed from a group: they read its keys and aggregates, not a row's columns.
+    pub group_by: Option<Vec<Expr<ValueInput>>>,
+    /// The result's columns.
+    pub items: Vec<Item>,
+    /// What to sort the result's rows by: the first, then the next where that ties, and so on.
+    pub order_by: Vec<OrderItem>,
+    /// The most rows the result may have, a `U64`.
+    pub limit: Option<WrittenExpr>,
+}
+
+/// A column of a `SELECT`'s result.
+#[derive(Debug)]
+pub struct Item {
+    pub value: Expr<ValueInput>,
+    /// As written, or as `AS` says.
+    pub name: String,
+    pub column_type: DataType,
+}
+
+/// A value a `SELECT`'s result's rows are sorted by.
+#[derive(Debug)]
+pub struct OrderItem {
+    pub value: Expr<ValueInput>,
+    pub descending: bool,
+}
+
+/// A value that's the same for every row, as an `INSERT`'s, a `DELETE`'s or a `LIMIT`'s, and how
+/// it was written: to name it where computing it fails.
+#[derive(Debug, Clone)]
+pub struct WrittenExpr {
+    pub expr: Expr<ValueInput>,
+    pub written: String,
+}
+
+/// A value, checked and typed, that reads `R`: a `ValueInput`, or in an aggregate's body, what
+/// that part of it reads (see `Body`).
+#[derive(Debug, Clone)]
+pub enum Expr<R> {
+    /// A value that's the same for every row.
+    Constant(Value),
+    /// `function(arguments)`, of the arguments of `signature`, one of the function's: a native, or
+    /// one with a body, which the engine compiles once per query.
+    Call { function: String, arguments: Vec<Expr<R>>, signature: Signature },
+    /// What it reads.
+    Input(R),
+}
+
+/// What a value reads, outside an aggregate's body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValueInput {
+    /// The row's `i`-th column.
+    Column(usize),
+    /// In a group's values, the group's `i`-th key.
+    Key(usize),
+    /// In a group's values, an aggregate's value over the group.
+    Aggregate(Box<Aggregate>),
+    /// In a function's body, its `i`-th parameter.
+    Parameter(usize),
+}
+
+/// What a `STEP` reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepInput {
+    /// The `i`-th parameter, of the row.
+    Parameter(usize),
+    /// A kept aggregate's value before the row, this one's included.
+    Aggregate(Aggregate),
+}
+
+/// What a `MERGE` reads: an aggregate's value over one of the two groups.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeInput {
+    pub side: Side,
+    pub aggregate: Aggregate,
+}
+
+/// What a constant reads: nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoInput {}
+
+/// Equal if they're the same tree. Constants are equal only if they're of the same type and have
+/// the same bits, so `0.0` isn't `-0.0`.
+impl<R: PartialEq> PartialEq for Expr<R> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Expr::Constant(a), Expr::Constant(b)) => a.data_type() == b.data_type() && a == b,
+            (
+                Expr::Call { function, arguments, signature },
+                Expr::Call { function: f, arguments: a, signature: s },
+            ) => function == f && arguments == a && signature == s,
+            (Expr::Input(a), Expr::Input(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<R> Expr<R> {
+    /// Whether it's the same for every row: it reads nothing.
+    #[must_use]
+    pub fn is_constant(&self) -> bool {
+        match self {
+            Expr::Constant(_) => true,
+            Expr::Call { arguments, .. } => arguments.iter().all(Expr::is_constant),
+            Expr::Input(_) => false,
+        }
+    }
+
+    /// It, with `map(r)` in place of each `Input(r)`.
+    pub fn map_inputs<S>(&self, map: &mut impl FnMut(&R) -> Expr<S>) -> Expr<S> {
+        match self {
+            Expr::Constant(value) => Expr::Constant(value.clone()),
+            Expr::Call { function, arguments, signature } => Expr::Call {
+                function: function.clone(),
+                arguments: arguments.iter().map(|argument| argument.map_inputs(map)).collect(),
+                signature: signature.clone(),
+            },
+            Expr::Input(input) => map(input),
+        }
+    }
+}
+
+impl Expr<ValueInput> {
+    /// It, with `arguments[i]` in place of each `Parameter(i)`.
+    #[must_use]
+    pub fn with_arguments(&self, arguments: &[Expr<ValueInput>]) -> Expr<ValueInput> {
+        self.map_inputs(&mut |input| match input {
+            ValueInput::Parameter(i) => arguments[*i].clone(),
+            _ => Expr::Input(input.clone()),
+        })
+    }
+}
+
+/// A call of the aggregate `function`, of `signature`, over the values `arguments` of each row.
+/// `covariance(a, b)` has two arguments, and `count()`, which counts rows, has none. A constant
+/// parameter's argument, as `quantile`'s `q`, reads no column (see `Parameter::constant`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregate {
+    pub function: String,
+    pub arguments: Vec<Expr<ValueInput>>,
+    pub signature: Signature,
+}
+
+impl Aggregate {
+    /// It, with `arguments[i]` in place of each `Parameter(i)` of its arguments.
+    #[must_use]
+    pub fn with_arguments(&self, arguments: &[Expr<ValueInput>]) -> Aggregate {
+        Aggregate {
+            function: self.function.clone(),
+            arguments: self.arguments.iter().map(|value| value.with_arguments(arguments)).collect(),
+            signature: self.signature.clone(),
+        }
+    }
+}

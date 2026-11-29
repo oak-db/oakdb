@@ -1,0 +1,145 @@
+//! How values are written into an sstable and checked when it's read back, for both formats: rows
+//! (`rows`) and columns (`columns`).
+
+use super::{Entry, Record};
+use crate::jit::layout::{self, Field, Place};
+use crate::row::{DataType, Value};
+use std::io;
+use std::mem::size_of;
+
+/// Why a file can't be read as an sstable: `what` is wrong with it.
+pub(super) fn corrupt(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("corrupt sstable: {what}"))
+}
+
+/// Checks that each of `entries`' rows has one value per column, of `columns`.
+///
+/// # Errors
+/// If a row doesn't.
+pub(super) fn check_row_widths(entries: &[Entry], columns: usize) -> io::Result<()> {
+    for (_, record) in entries {
+        if let Record::Present(values) = record
+            && values.len() != columns
+        {
+            return Err(io::Error::other(format!(
+                "row has {} values, but the table has {columns} columns",
+                values.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Calls `write(row, column, value)` for every value. A tombstone writes only its key, and is
+/// marked in `deleted`.
+pub(super) fn write_entries(
+    entries: &[Entry],
+    key_index: usize,
+    deleted: &mut [u8],
+    mut write: impl FnMut(usize, usize, &Value),
+) {
+    for (i, (key, value)) in entries.iter().enumerate() {
+        match value {
+            Record::Present(values) => {
+                for (c, value) in values.0.iter().enumerate() {
+                    write(i, c, value);
+                }
+            }
+            Record::Tombstone => {
+                deleted[i] = 1;
+                write(i, key_index, key);
+            }
+        }
+    }
+}
+
+/// Whether `check_field` has anything to check in `field`: a referenced field, or an inline `TEXT`.
+pub(super) fn needs_check(field: Field) -> bool {
+    field.place == Place::Referenced || field.data_type == DataType::Text
+}
+
+/// Checks a field read from disk, at the start of `bytes`, if `needs_check`. On disk, a referenced
+/// field is two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's
+/// pointed at its bytes instead (see `jit::layout`). A `TEXT`'s bytes must be UTF-8.
+pub(super) fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
+    let is_text = field.data_type == DataType::Text;
+    match field.place {
+        Place::Inline(n) if is_text => {
+            let bytes = &bytes[..n];
+            let inline = layout::inline_text(bytes);
+            if bytes[inline.len()..].iter().any(|&b| b != 0) {
+                return Err(corrupt("an inline TEXT has bytes after its padding"));
+            }
+            std::str::from_utf8(inline).map_err(|_| corrupt("an inline TEXT isn't UTF-8"))?;
+        }
+        Place::Inline(_) => {}
+        Place::Referenced => {
+            let start = u64::from_le_bytes(bytes[..8].try_into().expect("a u64"));
+            let len = u64::from_le_bytes(bytes[8..16].try_into().expect("a u64"));
+            let end = start.checked_add(len).filter(|&end| end <= referenced.len() as u64);
+            let Some(end) = end else {
+                return Err(corrupt("a referenced value is out of bounds"));
+            };
+            #[allow(clippy::cast_possible_truncation)] // `end` is within `referenced.len()`
+            let (start, end) = (start as usize, end as usize);
+            if is_text {
+                std::str::from_utf8(&referenced[start..end])
+                    .map_err(|_| corrupt("a string isn't UTF-8"))?;
+            }
+            let pointer = (referenced.as_ptr() as usize + start).to_le_bytes();
+            bytes[..pointer.len()].copy_from_slice(&pointer);
+        }
+    }
+    Ok(())
+}
+
+/// Writes `value` for disk, at the start of `bytes`, its `field`. A referenced value becomes the
+/// offset of its bytes in `strings`, where the bytes are appended, and how many they are.
+pub(super) fn encode_field(value: &Value, field: Field, bytes: &mut [u8], strings: &mut Vec<u8>) {
+    match (value, field.place) {
+        (Value::Text(text), Place::Referenced) => {
+            bytes[..size_of::<u64>()].copy_from_slice(&(strings.len() as u64).to_le_bytes());
+            bytes[size_of::<u64>()..2 * size_of::<u64>()]
+                .copy_from_slice(&(text.len() as u64).to_le_bytes());
+            strings.extend_from_slice(text.as_bytes());
+        }
+        _ => layout::write(value, field, bytes),
+    }
+}
+
+/// Replaces each of `numbers` (offset, width) in `rows` (structs of `size` bytes) with its
+/// difference from the previous row's. The first row keeps its value.
+pub(super) fn to_differences(rows: &mut [u8], size: usize, numbers: &[(usize, usize)]) {
+    each_number(rows, size, numbers, |value, before| (value.wrapping_sub(before), value));
+}
+
+/// Undoes `to_differences`.
+pub(super) fn from_differences(rows: &mut [u8], size: usize, numbers: &[(usize, usize)]) {
+    each_number(rows, size, numbers, |difference, before| {
+        let value = difference.wrapping_add(before);
+        (value, value)
+    });
+}
+
+/// For each of `numbers` (offset, width) of every row of `rows` (structs of `size` bytes), calls
+/// `replace(value, previous)`, which returns the number's new bits and the `previous` for the next
+/// row; the first row's `previous` is 0. Numbers are unsigned little-endian, so arithmetic wraps,
+/// cut to the width. One pass over all rows, for the cache.
+fn each_number(
+    rows: &mut [u8],
+    size: usize,
+    numbers: &[(usize, usize)],
+    replace: impl Fn(u64, u64) -> (u64, u64),
+) {
+    let mut before = vec![0; numbers.len()];
+    for row in rows.chunks_exact_mut(size) {
+        for (before, &(offset, width)) in before.iter_mut().zip(numbers) {
+            let number = &mut row[offset..offset + width];
+            let mut bytes = [0; 8];
+            bytes[..width].copy_from_slice(number);
+            let (replacement, value) = replace(u64::from_le_bytes(bytes), *before);
+            number.copy_from_slice(&replacement.to_le_bytes()[..width]);
+            *before = value;
+        }
+    }
+}

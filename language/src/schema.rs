@@ -1,0 +1,201 @@
+//! A table's schema: its columns, which one is the key, and how its rows are stored.
+
+use crate::error::{Error, ErrorKind};
+use crate::syntax::Text;
+use crate::types::DataType;
+use crate::value::Value;
+use std::collections::HashSet;
+use std::fmt;
+use std::num::NonZeroU32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSchema {
+    columns: Vec<ColumnSchema>,
+    /// The key's index in `columns`.
+    key_index: usize,
+    storage: Storage,
+}
+
+impl TableSchema {
+    /// The schema of `columns`, keyed by the column named `key`.
+    ///
+    /// # Errors
+    /// If there are no columns, a column name repeats, `key` isn't a column, or a column that isn't
+    /// a number or `TIME` is stored as differences.
+    pub fn new(columns: Vec<ColumnSchema>, key: &str, storage: Storage) -> Result<Self, String> {
+        if columns.is_empty() {
+            return Err("a table must have at least one column".to_string());
+        }
+        let mut names = HashSet::new();
+        if let Some(duplicate) = columns.iter().find(|c| !names.insert(&c.name)) {
+            return Err(format!("duplicate column '{}'", duplicate.name));
+        }
+        let Some(key_index) = columns.iter().position(|c| c.name == key) else {
+            return Err(format!("key '{key}' is not a column"));
+        };
+        if let Some(column) = columns
+            .iter()
+            .find(|c| c.delta && !c.data_type().is_number() && !c.data_type().is_time())
+        {
+            return Err(format!(
+                "column '{}' is {}: only a number or TIME column can be DELTA",
+                column.name, column.column_type
+            ));
+        }
+        Ok(TableSchema { columns, key_index, storage })
+    }
+
+    #[must_use]
+    pub fn columns(&self) -> &[ColumnSchema] {
+        &self.columns
+    }
+
+    #[must_use]
+    pub fn key_index(&self) -> usize {
+        self.key_index
+    }
+
+    #[must_use]
+    pub fn storage(&self) -> Storage {
+        self.storage
+    }
+
+    #[must_use]
+    pub fn column_types(&self) -> Vec<DataType> {
+        self.columns.iter().map(ColumnSchema::data_type).collect()
+    }
+
+    /// The indices of the columns stored as differences.
+    #[must_use]
+    pub fn delta_columns(&self) -> Vec<usize> {
+        (0..self.columns.len()).filter(|&c| self.columns[c].delta).collect()
+    }
+
+    /// The index of the column each of `names` names. `names` must cover every column of `table`
+    /// exactly once.
+    ///
+    /// # Errors
+    /// `ColumnNotFound` for a name of no column, or `ColumnMismatch` for a column named twice, at
+    /// the name; or for one not named at all, at `missing`.
+    pub fn positions<'n, 't>(
+        &self,
+        table: &str,
+        names: impl IntoIterator<Item = (&'n str, Option<Text<'t>>)>,
+        missing: Option<Text<'t>>,
+    ) -> Result<Vec<usize>, Error<'t>> {
+        let mut given = vec![false; self.columns.len()];
+        let mut positions = Vec::with_capacity(self.columns.len());
+        for (name, at) in names {
+            let Some(c) = self.columns.iter().position(|column| column.name == name) else {
+                return Err(Error::new(
+                    ErrorKind::ColumnNotFound,
+                    at,
+                    format!("no such column '{name}' in table '{table}'"),
+                ));
+            };
+            if given[c] {
+                return Err(Error::new(
+                    ErrorKind::ColumnMismatch,
+                    at,
+                    format!("column '{name}' is given twice"),
+                ));
+            }
+            given[c] = true;
+            positions.push(c);
+        }
+        if let Some(c) = given.iter().position(|&given| !given) {
+            return Err(Error::new(
+                ErrorKind::ColumnMismatch,
+                missing,
+                format!("column '{}' of table '{table}' isn't given", self.columns[c].name),
+            ));
+        }
+        Ok(positions)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSchema {
+    pub name: String,
+    pub column_type: ColumnType,
+    /// Whether values are stored as differences from the previous row's (see `storage::block`).
+    pub delta: bool,
+}
+
+impl ColumnSchema {
+    #[must_use]
+    pub fn data_type(&self) -> DataType {
+        self.column_type.data_type()
+    }
+
+    /// Checks that `value`, written at `at`, fits the column's limit.
+    ///
+    /// # Errors
+    /// `OutOfRange` if `value` is a string longer than the limit.
+    pub fn check<'t>(&self, value: &Value, at: Option<Text<'t>>) -> Result<(), Error<'t>> {
+        if let (ColumnType::LimitedText { limit, .. }, Value::Text(text)) =
+            (self.column_type, value)
+            && text.len() > limit.get() as usize
+        {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                at,
+                format!(
+                    "'{text}' is {} bytes, but column '{}' holds at most {limit}",
+                    text.len(),
+                    self.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A column's type: its `DataType`, and how the column stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    /// A `DataType` as is, as `i64`, `time(ms)` or `text`.
+    Normal(DataType),
+    /// A `TEXT` of at most `limit` bytes. An inline one is kept in the row, `limit` bytes wide;
+    /// otherwise the row points to it.
+    LimitedText { limit: NonZeroU32, inline: bool },
+}
+
+impl ColumnType {
+    #[must_use]
+    pub fn data_type(self) -> DataType {
+        match self {
+            ColumnType::Normal(data_type) => data_type,
+            ColumnType::LimitedText { .. } => DataType::Text,
+        }
+    }
+}
+
+/// As `CREATE TABLE` writes it, as `text(4) inline`.
+impl fmt::Display for ColumnType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ColumnType::Normal(data_type) => write!(f, "{data_type}"),
+            ColumnType::LimitedText { limit, inline: false } => write!(f, "text({limit})"),
+            ColumnType::LimitedText { limit, inline: true } => write!(f, "text({limit}) inline"),
+        }
+    }
+}
+
+/// How a table's sstables lay out its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// Row by row.
+    Tabular,
+    /// Column by column.
+    Columnar,
+}
+
+impl fmt::Display for Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Storage::Tabular => "tabular",
+            Storage::Columnar => "columnar",
+        })
+    }
+}

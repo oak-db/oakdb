@@ -1,0 +1,37 @@
+// Calendar: the parts of a TIME (in UTC), buckets, now and date.
+
+/// The year of a TIME.
+FUNCTION year<T: time>(t T) -> i64;
+
+/// The month of a TIME, from 1 to 12.
+FUNCTION month<T: time>(t T) -> i64;
+
+/// The day of a TIME's month, from 1 to 31.
+FUNCTION day<T: time>(t T) -> i64;
+
+/// The hour of a TIME, from 0 to 23.
+FUNCTION hour<T: time>(t T) -> i64;
+
+/// The minute of a TIME's hour, from 0 to 59.
+FUNCTION minute<T: time>(t T) -> i64;
+
+/// The second of a TIME's minute, from 0 to 59.
+FUNCTION second<T: time>(t T) -> i64;
+
+/// The day of a TIME's week, from 0 for Sunday to 6 for Saturday.
+FUNCTION day_of_week<T: time>(t T) -> i64;
+
+/// The day of a TIME's year, from 1 to 366.
+FUNCTION day_of_year<T: time>(t T) -> i64;
+
+/// t rounded down to a multiple of width units: for a TIME(s), bucket(ts, 60) is its minute. Fails
+/// for a width of 0.
+FUNCTION bucket<T: time>(t T, width u64) -> T;
+
+/// The time the statement runs, the same for every row. Its unit comes from its use, as in
+/// ts > now(), or is given: now::<time(s)>().
+FUNCTION now<U: time>() -> U;
+
+/// The UTC TIME written, as in date('2024-01-15') or date('2024-01-15 10:30:00.5'). Its unit is
+/// chosen as for now(). Fails if that unit can't hold it exactly.
+FUNCTION date<U: time>(written CONST text) -> U;

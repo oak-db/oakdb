@@ -1,0 +1,23 @@
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "The gRPC API of the OakDB engine, generated from its protobuf definitions"
+repository = "https://github.com/oak-db/oakdb"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[dependencies]
+language = { path = "../language" }
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

@@ -1,0 +1,304 @@
+//! Builds the AST from the parse tree, roughly in the order of `build/grammar.rs`: statements here,
+//! values in `expr`, function declarations in `declaration`.
+
+mod declaration;
+mod expr;
+
+use crate::error::{Error, ErrorKind};
+use crate::parser::SyntaxTree;
+use crate::schema::{ColumnSchema, ColumnType, Storage};
+use crate::symbols::{NonTerminal, Token};
+use crate::syntax::{self, Declaration, Name, Projection, Query, SelectItem};
+use crate::tokenizer::LocatedToken;
+use crate::types::{DataType, TimeUnit};
+use expr::{build_expr, build_expr_list};
+use std::num::NonZeroU32;
+
+/// A parsed statement or declaration.
+pub(crate) enum Parsed<'t> {
+    Statement(syntax::Statement<'t>),
+    Declaration(Declaration<'t>),
+}
+
+/// Builds the statement or declaration in `tree`.
+///
+/// `Start ::= Statement | Declaration`
+///
+/// # Errors
+/// If a literal in it is out of range.
+pub(crate) fn build<'t>(tree: &SyntaxTree<'t>) -> Result<Parsed<'t>, Error<'t>> {
+    Ok(match tree {
+        SyntaxTree::Node(NonTerminal::Declaration, _) => {
+            Parsed::Declaration(declaration::build_declaration(tree)?)
+        }
+        _ => Parsed::Statement(build_statement(tree)?),
+    })
+}
+
+/// `Statement ::= SelectStatement | ExplainStatement | InsertStatement | ...`
+fn build_statement<'t>(tree: &SyntaxTree<'t>) -> Result<syntax::Statement<'t>, Error<'t>> {
+    use syntax::StatementKind;
+    let [statement] = children(tree, NonTerminal::Statement) else {
+        malformed(NonTerminal::Statement);
+    };
+    let SyntaxTree::Node(kind, parts) = statement else {
+        malformed(NonTerminal::Statement);
+    };
+    let kind = match (kind, parts.as_slice()) {
+        (NonTerminal::SelectStatement, _) => StatementKind::Select(build_select(statement)?),
+        (NonTerminal::ExplainStatement, [_explain, select]) => {
+            StatementKind::Explain(build_select(select)?)
+        }
+        (NonTerminal::ExplainStatement, [_explain, _analyze, select]) => {
+            StatementKind::ExplainAnalyze(build_select(select)?)
+        }
+        (NonTerminal::InsertStatement, _) => build_insert(statement)?,
+        (NonTerminal::DeleteStatement, [_delete, key, _from, table, _semicolon]) => {
+            StatementKind::Delete { table: identifier(table), key: build_expr(key)? }
+        }
+        (NonTerminal::FlushStatement, [_flush, table, _semicolon]) => {
+            StatementKind::Flush { table: identifier(table) }
+        }
+        (NonTerminal::CreateTableStatement, _) => build_create_table(statement)?,
+        (NonTerminal::DropTableStatement, [_drop, _table, table, _semicolon]) => {
+            StatementKind::DropTable { table: identifier(table) }
+        }
+        (NonTerminal::ShowTablesStatement, _) => StatementKind::ShowTables,
+        (NonTerminal::DescribeTableStatement, [_describe, _table, table, _semicolon]) => {
+            StatementKind::DescribeTable { table: identifier(table) }
+        }
+        (NonTerminal::ShowFunctionsStatement, _) => StatementKind::ShowFunctions,
+        (NonTerminal::DescribeFunctionStatement, [_describe, _function, function, _semicolon]) => {
+            StatementKind::DescribeFunction { function: function_name(function) }
+        }
+        (NonTerminal::CreateFunctionStatement, _) => declaration::build_create_function(statement)?,
+        (kind, _) => malformed(*kind),
+    };
+    Ok(syntax::Statement { kind, text: tree.text().expect("a statement has tokens") })
+}
+
+/// `SelectStatement ::= SELECT Projection FROM Identifier`
+/// `                    WhereClause GroupByClause OrderByClause LimitClause ;`
+fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
+    let [_select, projection, _from, table, filter, group_by, order_by, limit, _semicolon] =
+        children(node, NonTerminal::SelectStatement)
+    else {
+        malformed(NonTerminal::SelectStatement);
+    };
+    Ok(Query {
+        table: identifier(table),
+        projection: build_projection(projection)?,
+        filter: optional(filter, NonTerminal::WhereClause, build_expr)?,
+        group_by: optional(group_by, NonTerminal::GroupByClause, build_expr_list)?
+            .unwrap_or_default(),
+        order_by: optional(order_by, NonTerminal::OrderByClause, |items| {
+            list(items, NonTerminal::OrderList, build_order_item)
+        })?
+        .unwrap_or_default(),
+        limit: optional(limit, NonTerminal::LimitClause, build_expr)?,
+    })
+}
+
+/// `Projection ::= * | SelectList`
+fn build_projection<'t>(node: &SyntaxTree<'t>) -> Result<Projection<'t>, Error<'t>> {
+    match children(node, NonTerminal::Projection) {
+        [SyntaxTree::Leaf(star)] => Ok(Projection::All(star.text)),
+        [items] => Ok(Projection::Named(list(items, NonTerminal::SelectList, |item| {
+            build_select_item(item)
+        })?)),
+        _ => malformed(NonTerminal::Projection),
+    }
+}
+
+/// `SelectItem ::= Expr [ AS Identifier ]`
+fn build_select_item<'t>(node: &SyntaxTree<'t>) -> Result<SelectItem<'t>, Error<'t>> {
+    let (expr, alias) = match children(node, NonTerminal::SelectItem) {
+        [expr] => (expr, None),
+        [expr, _as, alias] => (expr, Some(identifier(alias))),
+        _ => malformed(NonTerminal::SelectItem),
+    };
+    Ok(SelectItem { expr: build_expr(expr)?, alias })
+}
+
+/// `OrderItem ::= Expr [ ASC | DESC ]`
+fn build_order_item<'t>(node: &SyntaxTree<'t>) -> Result<syntax::OrderItem<'t>, Error<'t>> {
+    let (expr, descending) = match children(node, NonTerminal::OrderItem) {
+        [expr] => (expr, false),
+        [expr, SyntaxTree::Leaf(direction)] => (expr, direction.token == Token::Desc),
+        _ => malformed(NonTerminal::OrderItem),
+    };
+    Ok(syntax::OrderItem { expr: build_expr(expr)?, descending })
+}
+
+/// `InsertStatement ::= INSERT INTO Identifier [ ( ColumnList ) ] VALUES TupleList ;`
+fn build_insert<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind<'t>, Error<'t>> {
+    let (table, columns, tuples) = match children(node, NonTerminal::InsertStatement) {
+        [_insert, _into, table, _values, tuples, _semicolon] => (table, None, tuples),
+        [_insert, _into, table, _lparen, columns, _rparen, _values, tuples, _semicolon] => {
+            let columns = list(columns, NonTerminal::ColumnList, |c| Ok(identifier(c)))?;
+            (table, Some(columns), tuples)
+        }
+        _ => malformed(NonTerminal::InsertStatement),
+    };
+    // `Tuple ::= ( ExprList )`
+    let rows = list(tuples, NonTerminal::TupleList, |tuple| {
+        let [_lparen, values, _rparen] = children(tuple, NonTerminal::Tuple) else {
+            malformed(NonTerminal::Tuple);
+        };
+        build_expr_list(values)
+    })?;
+    Ok(syntax::StatementKind::Insert { table: identifier(table), columns, rows })
+}
+
+/// `CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList )`
+/// `                         KEY Identifier StorageClause ;`
+fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind<'t>, Error<'t>> {
+    let [_create, _table, table, _lparen, column_defs, _rparen, _key, key, storage, _semicolon] =
+        children(node, NonTerminal::CreateTableStatement)
+    else {
+        malformed(NonTerminal::CreateTableStatement);
+    };
+    // `StorageClause ::= [ TABULAR | COLUMNAR ]`; the default is TABULAR.
+    let storage = match children(storage, NonTerminal::StorageClause) {
+        [SyntaxTree::Leaf(token)] if token.token == Token::Columnar => Storage::Columnar,
+        _ => Storage::Tabular,
+    };
+    Ok(syntax::StatementKind::CreateTable {
+        table: identifier(table),
+        columns: list(column_defs, NonTerminal::ColumnDefList, build_column_def)?,
+        key: identifier(key),
+        storage,
+    })
+}
+
+/// `ColumnDef ::= Identifier ColumnType [ DELTA ]`
+fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>> {
+    let (name, column_type, delta) = match children(node, NonTerminal::ColumnDef) {
+        [name, column_type] => (name, column_type, false),
+        [name, column_type, _delta] => (name, column_type, true),
+        _ => malformed(NonTerminal::ColumnDef),
+    };
+    // `ColumnType ::= DataType | TEXT ( NumberLiteral ) [ INLINE ]`
+    let column_type = match children(column_type, NonTerminal::ColumnType) {
+        [data_type] => ColumnType::Normal(build_data_type(data_type)),
+        [_text, _lparen, SyntaxTree::Leaf(limit), _rparen, inline @ ..] => {
+            ColumnType::LimitedText { limit: text_limit(limit)?, inline: !inline.is_empty() }
+        }
+        _ => malformed(NonTerminal::ColumnType),
+    };
+    Ok(ColumnSchema { name: identifier(name).name, column_type, delta })
+}
+
+/// `DataType ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT`
+/// `           | TIME ( TimeUnitName )`
+fn build_data_type(node: &SyntaxTree) -> DataType {
+    match children(node, NonTerminal::DataType) {
+        [SyntaxTree::Leaf(keyword)] => match keyword.token {
+            Token::TypeI8 => DataType::I8,
+            Token::TypeI16 => DataType::I16,
+            Token::TypeI32 => DataType::I32,
+            Token::TypeI64 => DataType::I64,
+            Token::TypeU8 => DataType::U8,
+            Token::TypeU16 => DataType::U16,
+            Token::TypeU32 => DataType::U32,
+            Token::TypeU64 => DataType::U64,
+            Token::TypeF32 => DataType::F32,
+            Token::TypeF64 => DataType::F64,
+            Token::TypeBool => DataType::Bool,
+            Token::TypeText => DataType::Text,
+            _ => malformed(NonTerminal::DataType),
+        },
+        [_time, _lparen, unit, _rparen] => DataType::Time(time_unit_name(unit)),
+        _ => malformed(NonTerminal::DataType),
+    }
+}
+
+/// The limit of a `TEXT(n)` column, in bytes.
+///
+/// # Errors
+/// If it isn't a whole number from 1 that fits in a `u32`.
+fn text_limit<'t>(limit: &LocatedToken<'t>) -> Result<NonZeroU32, Error<'t>> {
+    limit.text.as_str().parse().map_err(|_| {
+        Error::new(
+            ErrorKind::Syntax,
+            limit.text,
+            format!(
+                "TEXT({}): the limit must be a whole number of bytes, from 1 to {}",
+                limit.text,
+                u32::MAX
+            ),
+        )
+    })
+}
+
+/// `TimeUnitName ::= D | H | M | S | MS | US | NS`
+fn time_unit_name(node: &SyntaxTree) -> TimeUnit {
+    match token(node, NonTerminal::TimeUnitName).token {
+        Token::UnitDays => TimeUnit::Days,
+        Token::UnitHours => TimeUnit::Hours,
+        Token::UnitMinutes => TimeUnit::Minutes,
+        Token::UnitSeconds => TimeUnit::Seconds,
+        Token::UnitMilliseconds => TimeUnit::Milliseconds,
+        Token::UnitMicroseconds => TimeUnit::Microseconds,
+        Token::UnitNanoseconds => TimeUnit::Nanoseconds,
+        _ => malformed(NonTerminal::TimeUnitName),
+    }
+}
+
+/// The name in `node`, an `Identifier`: a word, or a keyword in `NAME_KEYWORDS`.
+fn identifier<'t>(node: &SyntaxTree<'t>) -> Name<'t> {
+    name(token(node, NonTerminal::Identifier))
+}
+
+/// A function's name, an `Identifier`, lowercased as calls are.
+fn function_name<'t>(node: &SyntaxTree<'t>) -> Name<'t> {
+    let mut name = identifier(node);
+    name.name.make_ascii_lowercase();
+    name
+}
+
+/// `token` as a name, written where it is.
+fn name<'t>(token: &LocatedToken<'t>) -> Name<'t> {
+    Name { name: token.text.as_str().to_string(), text: token.text }
+}
+
+/// The children of `node`, which must be a `kind`.
+fn children<'n, 't>(node: &'n SyntaxTree<'t>, kind: NonTerminal) -> &'n [SyntaxTree<'t>] {
+    match node {
+        SyntaxTree::Node(node_kind, children) if *node_kind == kind => children,
+        _ => malformed(kind),
+    }
+}
+
+/// The one token of `node`, which must be a `kind` of one token.
+fn token<'n, 't>(node: &'n SyntaxTree<'t>, kind: NonTerminal) -> &'n LocatedToken<'t> {
+    match children(node, kind) {
+        [SyntaxTree::Leaf(token)] => token,
+        _ => malformed(kind),
+    }
+}
+
+/// Builds each item of a list `kind`. The parser keeps lists flat (`a , b , c`), so the items are
+/// every other child.
+fn list<'t, T>(
+    node: &SyntaxTree<'t>,
+    kind: NonTerminal,
+    build: impl FnMut(&SyntaxTree<'t>) -> Result<T, Error<'t>>,
+) -> Result<Vec<T>, Error<'t>> {
+    children(node, kind).iter().step_by(2).map(build).collect()
+}
+
+/// Builds the last child of an optional clause `kind`, as the `Expr` of `[ WHERE Expr ]`; `None`
+/// if it's empty.
+fn optional<'t, T>(
+    node: &SyntaxTree<'t>,
+    kind: NonTerminal,
+    build: impl FnOnce(&SyntaxTree<'t>) -> Result<T, Error<'t>>,
+) -> Result<Option<T>, Error<'t>> {
+    children(node, kind).last().map(build).transpose()
+}
+
+/// Panics on a `kind` node that breaks its rule. Only a parser bug can cause it.
+fn malformed(kind: NonTerminal) -> ! {
+    panic!("a malformed {kind:?}, which the parser never builds")
+}

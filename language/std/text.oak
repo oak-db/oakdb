@@ -1,0 +1,4 @@
+// Text: the functions of strings.
+
+/// The length of a string, in bytes.
+FUNCTION strlen(s text) -> i64;

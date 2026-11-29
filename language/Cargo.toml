@@ -1,0 +1,21 @@
+[package]
+name = "language"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "The SQL-like language of OakDB: tokenizer, LR(1) parser, and analysis into typed statements"
+repository = "https://github.com/oak-db/oakdb"
+license = "MIT"
+publish = false
+build = "build/main.rs"
+
+[dependencies]
+regex-automata = { version = "0.4.18", default-features = false, features = ["std", "dfa-search"] }
+strum = { version = "0.28.0", features = ["derive"] }
+
+[build-dependencies]
+regex-automata = { version = "0.4.18", features = ["dfa-build", "syntax"] }
+strum = { version = "0.28.0", features = ["derive"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
