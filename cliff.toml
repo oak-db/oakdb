@@ -1,0 +1,32 @@
+# How the Release workflow (.github/workflows/release.yml) turns Conventional Commits into a
+# version and release notes, with git-cliff.
+
+[changelog]
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}{{ commit.scope }}: {% endif %}{{ commit.message | upper_first }}
+{%- endfor %}
+{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+# The first parser that matches a commit picks its group. Only these types reach the notes.
+commit_parsers = [
+    { message = "^feat", group = "<!-- 0 -->Features" },
+    { message = "^fix", group = "<!-- 1 -->Fixes" },
+    { message = "^perf", group = "<!-- 2 -->Performance" },
+    { message = "^revert", group = "<!-- 3 -->Reverts" },
+    { message = ".*", skip = true },
+]
+tag_pattern = "v[0-9]+\\.[0-9]+\\.[0-9]+"
+
+# Versions are MAJOR.MINOR.PATCH, tagged with a `v`, as in `v1.2.3`. A feature bumps MINOR, and a
+# fix or a speedup PATCH. MAJOR only changes by hand, when the Release workflow is given a version.
+[bump]
+features_always_bump_minor = true
+initial_tag = "v0.1.0"

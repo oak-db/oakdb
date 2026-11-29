@@ -1,0 +1,33 @@
+# The crates that build without LLVM: format, lint and test each one.
+name: Crates
+
+on:
+  push:
+    branches: [master]
+    paths: [language/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
+  pull_request:
+    paths: [language/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
+
+jobs:
+  check:
+    name: ${{ matrix.crate }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [language, api, cli, lsp]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.crate }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

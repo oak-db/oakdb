@@ -1,0 +1,16 @@
+#!/bin/sh
+# Checks that a commit message follows Conventional Commits (see CONTRIBUTING.md).
+# Used by git before each commit, and by CI on every push.
+
+subject=$(head -n 1 "$1")
+case $subject in
+    # Git writes these itself, when pulling or merging.
+    "Merge "*) exit 0 ;;
+esac
+
+types='feat|fix|perf|refactor|docs|test|build|ci|chore|revert'
+if ! printf '%s\n' "$subject" | grep -Eq "^($types)(\([a-z0-9-]+\))?: [^ ].*"; then
+    echo "error: '$subject' isn't a Conventional Commit, such as 'fix(engine): ...'" >&2
+    echo "The types are: $types. See CONTRIBUTING.md." >&2
+    exit 1
+fi
