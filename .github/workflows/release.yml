@@ -1,6 +1,6 @@
 # Run by hand: tags the next version, and publishes a GitHub release with the notes of the commits
 # since the last one. The commits decide the version (see cliff.toml), unless one is given, as for
-# a new major version.
+# a new major version. The release then gets the engine's image, on ghcr.io, and the CLI's binaries.
 name: Release
 
 on:
@@ -13,10 +13,15 @@ on:
 permissions:
   contents: write
 
+env:
+  IMAGE: ghcr.io/oak-db/oakdb
+
 jobs:
   release:
     name: release
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -25,6 +30,7 @@ jobs:
         with:
           tool: git-cliff
       - name: Tag and publish
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
           GIVEN: ${{ inputs.version }}
@@ -39,3 +45,103 @@ jobs:
           git cliff --unreleased --tag "$version" --strip all > "$RUNNER_TEMP/notes.md"
           gh release create "$version" --target "$GITHUB_SHA" --title "$version" \
             --notes-file "$RUNNER_TEMP/notes.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # The engine's image, built for each platform on a runner of its own, as LLVM is slow to build
+  # under emulation.
+  image:
+    name: image (${{ matrix.arch }})
+    needs: release
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.release.outputs.version }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          docker buildx build . -f engine/Dockerfile --push \
+            --platform "linux/${{ matrix.arch }}" \
+            --build-arg "VERSION=${VERSION#v}" \
+            --build-arg "REVISION=$(git rev-parse HEAD)" \
+            --build-arg "CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --tag "$IMAGE:$VERSION-${{ matrix.arch }}"
+
+  # One tag for both platforms, so `docker pull` picks the right one.
+  manifest:
+    name: manifest
+    needs: [release, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Merge
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          docker buildx imagetools create \
+            --tag "$IMAGE:${VERSION#v}" --tag "$IMAGE:latest" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+
+  # The CLI, as one archive per platform, attached to the release.
+  cli:
+    name: cli (${{ matrix.target }})
+    needs: release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+    defaults:
+      run:
+        shell: bash
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.release.outputs.version }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96"
+      - run: cargo build --release --locked
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          name="oakdb-cli-$VERSION-${{ matrix.target }}"
+          mkdir "$RUNNER_TEMP/$name"
+          cp ../LICENSE "$RUNNER_TEMP/$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/cli.exe "$RUNNER_TEMP/$name/oakdb.exe"
+            (cd "$RUNNER_TEMP" && 7z a "$name.zip" "$name")
+            archive="$RUNNER_TEMP/$name.zip"
+          else
+            cp target/release/cli "$RUNNER_TEMP/$name/oakdb"
+            tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$name.tar.gz" "$name"
+            archive="$RUNNER_TEMP/$name.tar.gz"
+          fi
+          gh release upload "$VERSION" "$archive"

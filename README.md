@@ -24,6 +24,7 @@
   <a href="#run-the-engine">Run the engine</a> |
   <a href="#connect-with-the-cli">CLI</a> |
   <a href="#the-language">The language</a> |
+  <a href="#use-the-api">API</a> |
   <a href="#build-from-source">Build from source</a>
 </p>
 
@@ -43,16 +44,14 @@ OakDB is a database focused on time series data. Tables live in S3 or any S3-com
 
 ## Run the engine
 
-Build the image from the repository root, then run it with a bucket to store tables in:
+Run the engine's image with a bucket to store tables in:
 
 ```sh
-docker build -f engine/Dockerfile -t oakdb-engine .
-
 docker run -p 7878:7878 \
     -e AWS_REGION=us-east-1 \
     -e AWS_ACCESS_KEY_ID=... \
     -e AWS_SECRET_ACCESS_KEY=... \
-    oakdb-engine --s3-bucket my-bucket
+    ghcr.io/oak-db/oakdb --s3-bucket my-bucket
 ```
 
 The engine takes these options:
@@ -69,12 +68,13 @@ The engine takes these options:
 
 ## Connect with the CLI
 
+Download the CLI from the [latest release](https://github.com/oak-db/oakdb/releases/latest) and run it:
+
 ```sh
-cd cli
-cargo run -- -h 127.0.0.1 -p 7878
+oakdb
 ```
 
-The CLI reads statements until each one ends with `;`. It prints `TIME` values as dates in UTC; with `--epoch` it prints them as numbers.
+It connects to `127.0.0.1:7878` unless given `-h <host>` and `-p <port>`. It reads statements until each one ends with `;`. It prints `TIME` values as dates in UTC; with `--epoch` it prints them as numbers.
 
 ![OakDB in a terminal](assets/demo.webp)
 
@@ -117,6 +117,27 @@ AGGREGATE range<N: number>(x N) -> N { max(x) - min(x) };
 
 A `///` comment on the line above a declaration becomes its documentation, which `DESCRIBE FUNCTION` shows.
 
+## Use the API
+
+The engine serves a gRPC API, defined in [`engine.proto`](api/proto/engine/v1/engine.proto). Generate a client from it in any language, with `protoc` or [Buf](https://buf.build).
+
+In Rust, the `api` crate has the client already:
+
+```toml
+[dependencies]
+oakdb = { git = "https://github.com/oak-db/oakdb", package = "api" }
+```
+
+```rust
+use oakdb::engine::v1::{ExecuteStatementRequest, engine_service_client::EngineServiceClient};
+
+let mut client = EngineServiceClient::connect("http://127.0.0.1:7878").await?;
+let request = ExecuteStatementRequest { statement: "SHOW TABLES;".into() };
+let response = client.execute_statement(request).await?.into_inner();
+```
+
 ## Build from source
 
 Each crate is its own Cargo project: `language`, `api`, `cli`, `lsp` and `engine`. Build one with `cargo build` in its folder. They need Rust 1.96 or later. The engine also needs LLVM 19, for example `llvm-19-dev` and `libpolly-19-dev` on Debian or Ubuntu.
+
+To build the engine's image instead, run `docker build -f engine/Dockerfile .` from the repository root.
