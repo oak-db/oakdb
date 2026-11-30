@@ -22,20 +22,18 @@ Commit messages follow [Conventional Commits](https://www.conventionalcommits.or
 
 The scope is optional.
 
-| Type | For | Version |
-|---|---|---|
-| `feat` | A new feature | Minor |
-| `fix` | A bug fix | Patch |
-| `perf` | A speedup | Patch |
-| `refactor` | A change that neither adds a feature nor fixes a bug | None |
-| `docs` | Documentation only | None |
-| `test` | Tests only | None |
-| `build` | The build or dependencies | None |
-| `ci` | The CI workflows | None |
-| `chore` | Anything else | None |
-| `revert` | Undoing an earlier commit | As the commit it undoes |
-
-The major version only changes by hand, when a release is given its version.
+| Type | For |
+|---|---|
+| `feat` | A new feature |
+| `fix` | A bug fix |
+| `perf` | A speedup |
+| `refactor` | A change that neither adds a feature nor fixes a bug |
+| `docs` | Documentation only |
+| `test` | Tests only |
+| `build` | The build or dependencies |
+| `ci` | The CI workflows |
+| `chore` | Anything else |
+| `revert` | Undoing an earlier commit |
 
 Keep each commit message to its subject line, with no body: explanations belong in the pull request's description. Don't add `Co-Authored-By` trailers for AI tools.
 
@@ -45,4 +43,4 @@ Open pull requests against `master`. Keep each one to a single change, and make 
 
 ## Releases
 
-The Release workflow runs by hand. It picks the next version from the commits since the last release, then tags it and publishes a GitHub release with notes on the features, fixes and speedups.
+The Release workflow runs by hand, given the version to release, such as `v1.2.0`. It tags that version and publishes a GitHub release with notes on the features, fixes and speedups since the last one.

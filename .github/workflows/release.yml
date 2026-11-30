@@ -1,14 +1,14 @@
-# Run by hand: tags the next version, and publishes a GitHub release with the notes of the commits
-# since the last one. The commits decide the version (see cliff.toml), unless one is given, as for
-# a new major version. The release then gets the engine's image, on ghcr.io, and the CLI's binaries.
+# Run by hand with the version to release: tags it, and publishes a GitHub release with the notes of
+# the commits since the last one (see cliff.toml). The release then gets the engine's image, on
+# ghcr.io, and the CLI's binaries.
 name: Release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "The version, such as v1.0.0. Leave it empty for the commits to decide."
-        required: false
+        description: "The version, such as v1.0.0."
+        required: true
 
 permissions:
   contents: write
@@ -35,11 +35,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GIVEN: ${{ inputs.version }}
         run: |
-          version=${GIVEN:-$(git cliff --bumped-version)}
-          version=v${version#v}
-          latest=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          if [ "$version" = "$latest" ]; then
-            echo "No feat, fix or perf commit since $latest: nothing to release."
+          version=v${GIVEN#v}
+          if ! printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "'$GIVEN' isn't a version such as v1.0.0."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$version" > /dev/null; then
+            echo "$version is already released."
             exit 1
           fi
           git cliff --unreleased --tag "$version" --strip all > "$RUNNER_TEMP/notes.md"
