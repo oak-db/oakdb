@@ -106,8 +106,10 @@ async fn repl(mut client: EngineServiceClient<Channel>, editor: &mut DefaultEdit
         let ends: Vec<usize> = match language::parse_statements(Source::Input(&buffer)) {
             // What's typed so far ends before its last statement does, so the next line goes on.
             Err(e) if e.kind == ErrorKind::Incomplete => continue,
+            // Kept in the history too, to be fixed rather than typed again.
             Err(e) => {
                 eprintln!("error: {e}");
+                let _ = editor.add_history_entry(buffer.trim());
                 buffer.clear();
                 continue;
             }
