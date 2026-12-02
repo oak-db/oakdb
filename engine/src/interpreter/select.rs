@@ -2,6 +2,7 @@
 
 use super::eval::{self, Inputs};
 use super::group;
+use super::key_range;
 use super::order::Sorter;
 use super::output::{self, Batches, MAX_RESULT_BYTES, ResultStream};
 use super::profile::{self, Profile};
@@ -12,7 +13,7 @@ use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Output};
 use crate::jit::{Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::MergedScan;
+use crate::storage::{KeyRange, MergedScan};
 use api::engine::v1 as proto;
 use language::functions::Functions;
 use language::typed;
@@ -135,8 +136,10 @@ impl<'a> RowScan<'a> {
         profile.compile = compiling.elapsed();
 
         let starting = Instant::now();
-        let scan =
-            table_state.scan(&needed).await.map_err(|e| ExecuteError::internal("select", e))?;
+        let scan = table_state
+            .scan(&needed, &plan.key_range)
+            .await
+            .map_err(|e| ExecuteError::internal("select", e))?;
         profile.start = starting.elapsed();
         let sorter = (!plan.descending.is_empty())
             .then(|| Sorter::new(plan.descending, plan.limit, &plan.columns));
@@ -256,6 +259,8 @@ struct Plan {
     /// The table's row fields.
     fields: Vec<Field>,
     filter: Option<jit::Expr>,
+    /// The keys `filter` can let through, which the scan reads.
+    key_range: KeyRange,
     output: Output,
     /// For aggregates, the row to compute from them.
     summary: Option<Summary>,
@@ -338,13 +343,17 @@ impl Plan {
             }
             None => usize::MAX,
         };
+        let filter =
+            filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
+        let schema = table_state.schema();
+        let types = schema.column_types();
+        let key = schema.key_index();
+        let key_range = key_range::extract(filter.as_ref(), key, types[key]);
         Ok(Plan {
-            types: table_state.schema().column_types(),
-            fields: layout::fields(table_state.schema()),
-            filter: filter
-                .as_ref()
-                .map(|filter| eval::fold(filter, "WHERE", &bodies))
-                .transpose()?,
+            fields: layout::fields(schema),
+            types,
+            filter,
+            key_range,
             output,
             summary,
             bodies,

@@ -4,6 +4,7 @@ mod columns;
 mod compression;
 mod encoding;
 mod format;
+mod key_range;
 mod object_store;
 mod rows;
 mod scan;
@@ -13,6 +14,7 @@ mod table;
 use crate::row::{Row, Value};
 
 pub use catalog::CatalogStore;
+pub use key_range::KeyRange;
 pub use language::schema::{ColumnSchema, ColumnType, Storage, TableSchema};
 pub use object_store::ObjectStore;
 pub use scan::{MergedScan, Reads};

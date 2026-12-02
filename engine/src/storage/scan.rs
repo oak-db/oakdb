@@ -3,7 +3,7 @@
 
 use super::block::Block;
 use super::table::{SSTableEntry, TableStore};
-use super::{Memtable, Storage};
+use super::{KeyRange, Memtable, Storage};
 use crate::jit::Batch;
 use crate::row::{Value, ValueRef};
 use std::cmp::Ordering;
@@ -23,11 +23,13 @@ struct Source {
     block: Option<Block>,
     /// The block's next row.
     next_row: usize,
+    /// The row after the block's last row in the scan's range.
+    end: usize,
 }
 
 impl Source {
     fn has_rows(&self) -> bool {
-        self.block.as_ref().is_some_and(|block| self.next_row < block.len())
+        self.block.is_some() && self.next_row < self.end
     }
 
     /// The next row's key. Only called on a source that still has rows.
@@ -55,6 +57,8 @@ const MIN_COLUMN_RUN: usize = 64;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Reads {
     pub sstables: usize,
+    /// Sstables not read, as none of their keys is in the scan's `KeyRange`.
+    pub skipped: usize,
     /// Compressed bytes fetched from S3.
     pub fetched: usize,
     /// The same bytes, decompressed.
@@ -99,46 +103,24 @@ pub struct MergedScan<'a> {
     gathered_deleted: Vec<u8>,
     /// The columns to read from each sstable: those asked for, and the key.
     needed: Vec<bool>,
+    /// The keys to return (see `rows_in`).
+    range: KeyRange,
     reads: Reads,
 }
 
 impl<'a> MergedScan<'a> {
     /// A scan over `sstables`, listed in flush order, and `memtables`, oldest first, reading the
-    /// columns `needed` marks.
-    /// A source's recency is its position in that order; the memtables come after every sstable.
+    /// columns `needed` marks, of the keys in `range`.
     pub(super) fn new(
         store: &'a TableStore,
         sstables: Vec<SSTableEntry>,
         memtables: &[Arc<Memtable>],
         needed: &[bool],
+        range: &KeyRange,
     ) -> Self {
         let schema = store.schema();
         let columnar = schema.storage() == Storage::Columnar;
-        let mut sources = Vec::with_capacity(sstables.len() + 1);
-        for (recency, entry) in sstables.into_iter().enumerate() {
-            sources.push(Source {
-                recency,
-                min_key: entry.min_key.clone(),
-                sstable: Some(entry),
-                block: None,
-                next_row: 0,
-            });
-        }
-        for memtable in memtables {
-            let memtable = memtable.snapshot();
-            if let Some(min_key) = memtable.first().map(|(key, _)| key.clone()) {
-                let block = Block::from_memtable(memtable, store.layout(), schema);
-                let recency = sources.len();
-                sources.push(Source {
-                    recency,
-                    min_key,
-                    sstable: None,
-                    block: Some(block),
-                    next_row: 0,
-                });
-            }
-        }
-        sources.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        let (sources, skipped) = sources(store, sstables, memtables, range);
         // The merge itself reads the key.
         let mut needed = needed.to_vec();
         needed[schema.key_index()] = true;
@@ -156,7 +138,8 @@ impl<'a> MergedScan<'a> {
             gathered: vec![Vec::new(); schema.columns().len()],
             gathered_deleted: Vec::new(),
             needed,
-            reads: Reads::default(),
+            range: range.clone(),
+            reads: Reads { skipped, ..Reads::default() },
         }
     }
 
@@ -271,7 +254,8 @@ impl<'a> MergedScan<'a> {
     }
 
     /// Opens each sstable whose range has started by `smallest`'s key, widening the window. A newly
-    /// opened source's first key is its `min_key`, so it may beat `smallest` or tie with it.
+    /// opened source starts at its first key in the scan's range, which isn't before its `min_key`,
+    /// so it may beat `smallest`, tie with it, or come after it.
     async fn open_reached(
         &mut self,
         smallest: &mut Option<usize>,
@@ -283,8 +267,12 @@ impl<'a> MergedScan<'a> {
             let i = self.next_to_open;
             self.next_to_open += 1;
             if let Some(entry) = self.sources[i].sstable.take() {
-                self.sources[i].block =
-                    Some(self.store.read_sstable(&entry, &self.needed, &mut self.reads).await?);
+                let block = self.store.read_sstable(&entry, &self.needed, &mut self.reads).await?;
+                let rows = rows_in(&block, &self.range);
+                self.sources[i].next_row = rows.start;
+                self.sources[i].end = rows.end;
+                // No row in the range (e.g. keys 5 and 20 for [10, 12]): the block is dropped.
+                self.sources[i].block = (!rows.is_empty()).then_some(block);
             }
             if self.sources[i].has_rows() {
                 self.consider(i, smallest, runner_up);
@@ -329,10 +317,10 @@ impl<'a> MergedScan<'a> {
         .flatten()
         .min();
 
-        let limit = block.len().min(source.next_row + max);
+        let limit = source.end.min(source.next_row + max);
         let end = match bound {
             // The front row is in the run: its key is the smallest.
-            Some(bound) => run_end(block, source.next_row + 1, limit, bound),
+            Some(bound) => first_not(block, source.next_row + 1, limit, |key| key < bound),
             None => limit,
         };
         source.next_row..end
@@ -352,18 +340,96 @@ impl<'a> MergedScan<'a> {
     }
 }
 
-/// The first of `block`'s rows `from..to` whose key isn't before `bound`, or `to` if they all are.
-/// The keys ascend.
+/// The sources of a scan of the keys in `range`, sorted by `min_key`, and how many sstables it
+/// skips as holding none of them. A source's recency is its position in flush order; the memtables,
+/// oldest first, come after every sstable.
+fn sources(
+    store: &TableStore,
+    sstables: Vec<SSTableEntry>,
+    memtables: &[Arc<Memtable>],
+    range: &KeyRange,
+) -> (Vec<Source>, usize) {
+    // A filter that's never true reads nothing: no sstable, not even a snapshot of a memtable.
+    let KeyRange::Within { .. } = range else {
+        return (Vec::new(), sstables.len());
+    };
+    let schema = store.schema();
+    let flushed = sstables.len();
+    let mut sources = Vec::with_capacity(flushed + memtables.len());
+    let mut skipped = 0;
+    for (recency, entry) in sstables.into_iter().enumerate() {
+        if !range.overlaps(&entry.min_key, &entry.max_key) {
+            skipped += 1;
+            continue;
+        }
+        sources.push(Source {
+            recency,
+            min_key: entry.min_key.clone(),
+            sstable: Some(entry),
+            block: None,
+            next_row: 0,
+            end: 0,
+        });
+    }
+    for (i, memtable) in memtables.iter().enumerate() {
+        let memtable = memtable.snapshot();
+        // Laying out a block of every entry is only worth it if some key is in the range.
+        if let (Some((first, _)), Some((last, _))) = (memtable.first(), memtable.last())
+            && !range.overlaps(first, last)
+        {
+            continue;
+        }
+        let block = Block::from_memtable(memtable, store.layout(), schema);
+        let rows = rows_in(&block, range);
+        if rows.is_empty() {
+            continue;
+        }
+        sources.push(Source {
+            recency: flushed + i,
+            min_key: Value::from(block.key(rows.start)),
+            sstable: None,
+            block: Some(block),
+            next_row: rows.start,
+            end: rows.end,
+        });
+    }
+    sources.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+    (sources, skipped)
+}
+
+/// The rows of `block` whose keys are in `range`.
 ///
-/// It looks 1, 2, 4... rows ahead until it passes `bound`, then halves back to it, so a short run
-/// costs a comparison or two and a long one far fewer than its rows. A run that takes all the rows,
-/// the usual case for sources that don't overlap, costs one.
-fn run_end(block: &Block, from: usize, to: usize, bound: ValueRef) -> usize {
-    let is_before = |row| block.key(row) < bound;
+/// Two galloping searches (see `first_not`): `start` from the first row, then `end` from `start`.
+/// Each costs O(1) when its bound is past the last row, which it checks first, or at the row it
+/// starts from, its first probe; otherwise O(log k), for a bound k rows from where it starts.
+fn rows_in(block: &Block, range: &KeyRange) -> Range<usize> {
+    let KeyRange::Within { low, high } = range else {
+        return 0..0;
+    };
+    let start = match low {
+        Some(low) => first_not(block, 0, block.len(), |key| key < low.as_ref()),
+        None => 0,
+    };
+    let end = match high {
+        Some(high) => first_not(block, start, block.len(), |key| key <= high.as_ref()),
+        None => block.len(),
+    };
+    start..end
+}
+
+/// The first of `block`'s rows `from..to` whose key isn't `before`, or `to` if they all are.
+/// The keys ascend, and `before` holds for every key up to some point, and none after it: as `key <
+/// bound` does.
+///
+/// It looks 1, 2, 4... rows ahead until `before` stops holding, then halves back to where it did,
+/// so a short run costs a comparison or two and a long one far fewer than its rows. A run that
+/// takes all the rows, the usual case for sources that don't overlap, costs one.
+fn first_not(block: &Block, from: usize, to: usize, before: impl Fn(ValueRef) -> bool) -> usize {
+    let is_before = |row| before(block.key(row));
     if from == to || is_before(to - 1) {
         return to;
     }
-    // Every row before `low` is before `bound`, and row `high` isn't.
+    // `before` holds for every row before `low`, and not for row `high`.
     let (mut low, mut high) = (from, to - 1);
     let mut step = 1;
     while low + step - 1 < high {
