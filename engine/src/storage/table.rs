@@ -4,7 +4,7 @@ use super::compression::decompress;
 use super::format::{Reader, Writer};
 use super::rows;
 use super::scan::{MergedScan, Reads};
-use super::{Entry, Memtable, ObjectStore, Storage, TableSchema};
+use super::{Entry, KeyRange, Memtable, ObjectStore, Storage, TableSchema};
 use crate::jit::{self, layout::Layout};
 use crate::row::Value;
 use futures_util::future::try_join_all;
@@ -206,6 +206,9 @@ impl TableStore {
     /// oldest first, in ascending key order, streaming rows as output. Only the columns `needed`
     /// marks, and the key, are sure to be read: a columnar sstable leaves the others as zeroes.
     ///
+    /// Rows whose keys are outside `range` may be left out, and sstables with no key in it aren't
+    /// read.
+    ///
     /// The memtables must be taken before this lists the sstables: a flush that finishes in between
     /// then leaves its rows in both, rather than in neither.
     ///
@@ -215,9 +218,10 @@ impl TableStore {
         &self,
         memtables: &[Arc<Memtable>],
         needed: &[bool],
+        range: &KeyRange,
     ) -> io::Result<MergedScan<'_>> {
         let sstables = self.sstables.lock().await.clone().ok_or_else(dropped)?;
-        Ok(MergedScan::new(self, sstables, memtables, needed))
+        Ok(MergedScan::new(self, sstables, memtables, needed, range))
     }
 
     /// Fetches and loads one sstable, adding what that took to `reads`. Of a columnar one, only the

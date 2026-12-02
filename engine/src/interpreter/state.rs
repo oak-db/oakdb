@@ -4,7 +4,8 @@ use crate::error::ExecuteError;
 use crate::jit::layout::Layout;
 use crate::row::{Row, Value};
 use crate::storage::{
-    CatalogStore, Memtable, MergedScan, Record, SkipList, Storage, TableSchema, TableStore,
+    CatalogStore, KeyRange, Memtable, MergedScan, Record, SkipList, Storage, TableSchema,
+    TableStore,
 };
 use api::engine::v1::ErrorCode;
 use futures_util::future::join_all;
@@ -195,13 +196,18 @@ impl TableState {
         }
     }
 
-    /// A scan of the table's merged contents, in key order, that reads the columns `needed` marks.
+    /// A scan of the table's merged contents, in key order, that reads the columns `needed` marks,
+    /// of the keys in `range`.
     ///
     /// # Errors
     /// As `TableStore::scan_merged`.
-    pub(super) async fn scan(&self, needed: &[bool]) -> io::Result<MergedScan<'_>> {
+    pub(super) async fn scan(
+        &self,
+        needed: &[bool],
+        range: &KeyRange,
+    ) -> io::Result<MergedScan<'_>> {
         let memtables = self.memtables();
-        self.store.scan_merged(&memtables, needed).await
+        self.store.scan_merged(&memtables, needed, range).await
     }
 
     /// The memtables, oldest first, for a scan, which takes them before the sstables (see
