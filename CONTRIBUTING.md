@@ -14,7 +14,7 @@ CI runs the same checks on every pull request, and fails on any clippy warning. 
 
 ## Commits
 
-Commit messages follow [Conventional Commits](https://www.conventionalcommits.org):
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org), and so do pull request titles:
 
 ```
 <type>(<scope>): <description>
@@ -35,11 +35,14 @@ The scope is optional.
 | `chore` | Anything else |
 | `revert` | Undoing an earlier commit |
 
-Keep each commit message to its subject line, with no body: explanations belong in the pull request's description. Don't add `Co-Authored-By` trailers for AI tools.
+CI checks every commit message, and each pull request's title.
+A commit message needs only its subject line: the explanation goes in the pull request's description. Don't add `Co-Authored-By` trailers for AI tools.
 
 ## Pull requests
 
-Open pull requests against `master`. Keep each one to a single change, and make sure CI passes.
+Open pull requests against `master`, and keep each one to a single change. The description explains it: what changes and why, how, what it may break, and how it was verified. The template asks for each.
+
+Pull requests are squash-merged once CI passes. The branch becomes one commit on `master`, with the pull request's title as its subject and its description as its body, so the history has one commit per change, with its explanation. Before merging, check that message and remove the template's comments from it.
 
 ## Releases
 
