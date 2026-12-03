@@ -1,8 +1,8 @@
-//! How the catalog and a table's manifest are written: integers little-endian, a string after its
-//! length in bytes, a list after its length, and a type and a value by the codes below. Part of the
+//! How the catalog and a table's manifest are written: integers little-endian, a string or bytes
+//! after their length, a list after its length, and a type by the codes below. Part of the
 //! format, so a code never changes meaning.
 
-use crate::row::{self, DataType, TimeUnit, Value};
+use crate::row::{DataType, TimeUnit};
 use crate::storage::{ColumnSchema, ColumnType};
 use std::io;
 use std::num::NonZeroU32;
@@ -98,9 +98,10 @@ impl Writer {
         self.u8(u8::from(column.delta));
     }
 
-    /// `value`, which `Reader::value` reads back knowing its type.
-    pub fn value(&mut self, value: &Value) {
-        row::append(value.as_ref(), &mut self.bytes);
+    /// `bytes`, at most 255, after their length.
+    pub fn bytes(&mut self, bytes: &[u8]) {
+        self.u8(u8::try_from(bytes.len()).expect("at most 255 bytes"));
+        self.bytes.extend_from_slice(bytes);
     }
 }
 
@@ -202,12 +203,10 @@ impl<'a> Reader<'a> {
         Ok(ColumnSchema { name, column_type, delta: self.u8()? != 0 })
     }
 
-    /// A value of `data_type`, as `Writer::value` wrote it.
-    pub fn value(&mut self, data_type: DataType) -> io::Result<Value> {
-        let value = row::read(data_type, &mut self.bytes);
-        value
-            .map(Value::from)
-            .ok_or_else(|| self.corrupt(&format!("a {data_type} is cut short or invalid")))
+    /// Bytes, as `Writer::bytes` wrote them.
+    pub fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u8()?;
+        Ok(self.take(len as usize)?.to_vec())
     }
 
     /// Checks the whole file was read.

@@ -66,16 +66,4 @@ impl KeyRange {
             }
         }
     }
-
-    /// Whether any key from `min` to `max` is in it.
-    #[must_use]
-    pub fn overlaps(&self, min: &Value, max: &Value) -> bool {
-        match self {
-            KeyRange::Empty => false,
-            KeyRange::Within { low, high } => {
-                low.as_ref().is_none_or(|low| max >= low)
-                    && high.as_ref().is_none_or(|high| min <= high)
-            }
-        }
-    }
 }
