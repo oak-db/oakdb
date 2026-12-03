@@ -178,7 +178,7 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
         [name, column_type, _delta] => (name, column_type, true),
         _ => malformed(NonTerminal::ColumnDef),
     };
-    // `ColumnType ::= DataType | TEXT ( NumberLiteral ) [ INLINE ]`
+    // `ColumnType ::= DataType | TEXT ( DecimalLiteral ) [ INLINE ]`
     let column_type = match children(column_type, NonTerminal::ColumnType) {
         [data_type] => ColumnType::Normal(build_data_type(data_type)),
         [_text, _lparen, SyntaxTree::Leaf(limit), _rparen, inline @ ..] => {

@@ -83,13 +83,7 @@ fn build_unary<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
         [SyntaxTree::Leaf(minus), unary] => {
             let value = build_unary(unary)?;
             let text = minus.text.to(value.text);
-            // Fold `-` into the literal, so `i64::MIN` can be written.
-            match value.kind {
-                ExprKind::NumberLiteral(number) if !number.starts_with('-') => {
-                    Ok(syntax::Expr { kind: ExprKind::NumberLiteral(format!("-{number}")), text })
-                }
-                _ => Ok(call("negate", Vec::new(), vec![value], text)),
-            }
+            Ok(call("negate", Vec::new(), vec![value], text))
         }
         _ => malformed(NonTerminal::Unary),
     }
@@ -108,7 +102,8 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
     }
 }
 
-/// `Factor ::= NumberLiteral | StringLiteral | TRUE | FALSE`
+/// `Factor ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral | HexLiteral`
+/// `         | StringLiteral | TRUE | FALSE`
 /// `         | Identifier                    -- a column`
 /// `         | Identifier ( Arguments )      -- a function`
 /// `         | Identifier :: < TypeList > ( Arguments )`
@@ -120,7 +115,12 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
         [SyntaxTree::Leaf(literal)] => {
             let text = literal.text.as_str();
             let kind = match literal.token {
-                Token::NumberLiteral => ExprKind::NumberLiteral(text.to_string()),
+                Token::DecimalLiteral => ExprKind::DecimalLiteral(text.to_string()),
+                Token::FloatLiteral => ExprKind::FloatLiteral(text.to_string()),
+                // Without their prefix.
+                Token::BinaryLiteral => ExprKind::BinaryLiteral(text[2..].to_string()),
+                Token::OctalLiteral => ExprKind::OctalLiteral(text[2..].to_string()),
+                Token::HexLiteral => ExprKind::HexLiteral(text[2..].to_string()),
                 // Without its quotes.
                 Token::StringLiteral => {
                     ExprKind::StringLiteral(text[1..text.len() - 1].to_string())

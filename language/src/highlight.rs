@@ -171,7 +171,11 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::SetString
         | Token::SetOrdered
         | Token::SetAny => Some(Class::Type),
-        Token::NumberLiteral => Some(Class::Number),
+        Token::DecimalLiteral
+        | Token::FloatLiteral
+        | Token::BinaryLiteral
+        | Token::OctalLiteral
+        | Token::HexLiteral => Some(Class::Number),
         Token::StringLiteral => Some(Class::String),
         Token::Comment => Some(Class::Comment),
         Token::Plus

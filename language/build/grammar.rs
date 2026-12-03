@@ -39,7 +39,7 @@
 //! ColumnDefList        ::= ColumnDef | ColumnDefList , ColumnDef
 //! ColumnDef            ::= Identifier ColumnType [ DELTA ]
 //! ColumnType           ::= DataType
-//!                        | TEXT ( NumberLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
+//!                        | TEXT ( DecimalLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
 //! DataType             ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT
 //!                        | TIME ( TimeUnitName )
 //! TimeUnitName         ::= D | H | M | S | MS | US | NS
@@ -87,7 +87,8 @@
 //! Product              ::= Unary | Product * Unary | Product / Unary | Product % Unary
 //! Unary                ::= Power | - Unary   -- -2 ^ 2 is -(2 ^ 2), as in math
 //! Power                ::= Factor | Factor ^ Unary
-//! Factor               ::= NumberLiteral | StringLiteral | TRUE | FALSE
+//! Factor               ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral
+//!                        | HexLiteral | StringLiteral | TRUE | FALSE
 //!                        | Identifier                    -- a column
 //!                        | Identifier ( Arguments )      -- a function
 //!                        | Identifier :: < TypeList > ( Arguments )
@@ -100,7 +101,11 @@
 //! TypeList             ::= DataType | TypeList , DataType
 //! Arguments            ::= [ ExprList ]
 //!
-//! NumberLiteral        ::= [0-9]+(\.[0-9]+)?
+//! DecimalLiteral       ::= [0-9]+
+//! FloatLiteral         ::= [0-9]+\.[0-9]+
+//! BinaryLiteral        ::= 0b[01]+
+//! OctalLiteral         ::= 0o[0-7]+
+//! HexLiteral           ::= 0x[0-9a-fA-F]+
 //! StringLiteral        ::= '[^']*'
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
@@ -241,8 +246,8 @@ pub(super) fn productions() -> Vec<Production> {
         rule(ColumnDef, [NT(Identifier), NT(ColumnType)]),
         rule(ColumnDef, [NT(Identifier), NT(ColumnType), T(Delta)]),
         rule(ColumnType, [NT(DataType)]),
-        rule(ColumnType, [T(TypeText), T(LParen), T(NumberLiteral), T(RParen)]),
-        rule(ColumnType, [T(TypeText), T(LParen), T(NumberLiteral), T(RParen), T(Inline)]),
+        rule(ColumnType, [T(TypeText), T(LParen), T(DecimalLiteral), T(RParen)]),
+        rule(ColumnType, [T(TypeText), T(LParen), T(DecimalLiteral), T(RParen), T(Inline)]),
         rule(DataType, [T(TypeI8)]),
         rule(DataType, [T(TypeI16)]),
         rule(DataType, [T(TypeI32)]),
@@ -365,7 +370,11 @@ pub(super) fn productions() -> Vec<Production> {
         rule(Unary, [T(Minus), NT(Unary)]),
         rule(Power, [NT(Factor)]),
         rule(Power, [NT(Factor), T(Caret), NT(Unary)]),
-        rule(Factor, [T(NumberLiteral)]),
+        rule(Factor, [T(DecimalLiteral)]),
+        rule(Factor, [T(FloatLiteral)]),
+        rule(Factor, [T(BinaryLiteral)]),
+        rule(Factor, [T(OctalLiteral)]),
+        rule(Factor, [T(HexLiteral)]),
         rule(Factor, [T(StringLiteral)]),
         rule(Factor, [T(True)]),
         rule(Factor, [T(False)]),
