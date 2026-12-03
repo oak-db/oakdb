@@ -6,7 +6,7 @@ use crate::error::EvaluationError;
 use crate::functions::{self, Bodies};
 use crate::jit::Expr;
 use crate::jit::Input;
-use crate::row::{DataType, Value};
+use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::Signature;
 use llvm_sys::core::{
     LLVMAddFunction, LLVMAppendBasicBlockInContext, LLVMBuildRet, LLVMGetInsertBlock,
@@ -55,10 +55,10 @@ impl RowContext<'_> {
         }
     }
 
-    /// Emits the load of column `c`'s field. Not for an inline `TEXT`, which is read in place
-    /// through `address`.
+    /// Emits the load of column `c`'s field. Not for an inline `TEXT` or `BLOB`, which is read in
+    /// place through `address`.
     pub unsafe fn load(&self, c: usize) -> LLVMValueRef {
-        debug_assert!(self.fields[c].inline_text().is_none(), "an inline TEXT is read in place");
+        debug_assert!(!self.fields[c].is_inline_bytes(), "an inline TEXT or BLOB is read in place");
         unsafe { self.ir.load(layout::field_type(self.ir, self.fields[c]), self.address(c)) }
     }
 }
@@ -67,7 +67,7 @@ impl RowContext<'_> {
 pub(crate) trait Emit {
     /// Emits the value for `row`, as the `layout::field_type` of its type's `Field::Value`.
     unsafe fn emit(&self, row: &RowContext) -> LLVMValueRef;
-    /// Emits a string value for `row` as where its bytes start and how many they are.
+    /// Emits a `TEXT` or `BLOB` value for `row` as where its bytes start and how many they are.
     unsafe fn emit_string(&self, row: &RowContext) -> (LLVMValueRef, LLVMValueRef);
 }
 
@@ -76,7 +76,7 @@ impl Emit for Expr {
         let ir = row.ir;
         unsafe {
             match self {
-                Expr::Input(Input::Column(c)) if row.fields[*c].inline_text().is_some() => {
+                Expr::Input(Input::Column(c)) if row.fields[*c].is_inline_bytes() => {
                     let (pointer, len) = self.emit_string(row);
                     ir.string(pointer, len)
                 }
@@ -86,7 +86,7 @@ impl Emit for Expr {
                 Expr::Input(Input::Key(_)) => {
                     unreachable!("a group's values are computed by eval")
                 }
-                Expr::Constant(Value::Text(_)) => {
+                Expr::Constant(Value::Text(_) | Value::Blob(_)) => {
                     let (pointer, len) = self.emit_string(row);
                     ir.string(pointer, len)
                 }
@@ -106,18 +106,19 @@ impl Emit for Expr {
         let ir = row.ir;
         unsafe {
             match self {
-                // An inline TEXT is padded with `\0`, which it can't contain.
-                Expr::Input(Input::Column(c)) if let Some(n) = row.fields[*c].inline_text() => {
-                    let (strnlen, strnlen_type) =
-                        ir.libc(c"strnlen", ir.i64, &[ir.pointer, ir.i64]);
-                    let len =
-                        ir.call(strnlen_type, strnlen, &[row.address(*c), ir.const_i64(n as u64)]);
-                    (row.address(*c), len)
+                // An inline TEXT or BLOB starts with its length, a `u32` (see `row::INLINE_LEN`).
+                Expr::Input(Input::Column(c)) if row.fields[*c].is_inline_bytes() => {
+                    let len = ir.load(ir.i32, row.address(*c));
+                    let bytes = ir.gep(ir.i8, row.address(*c), ir.const_i64(INLINE_LEN as u64));
+                    (bytes, ir.extend(len, ir.i64, false))
                 }
                 Expr::Constant(Value::Text(text)) => {
                     (ir.constant_bytes(text.as_bytes()), ir.const_i64(text.len() as u64))
                 }
-                // A TEXT field is `{ ptr, len }`.
+                Expr::Constant(Value::Blob(blob)) => {
+                    (ir.constant_bytes(blob), ir.const_i64(blob.len() as u64))
+                }
+                // A TEXT or BLOB field is `{ ptr, len }`.
                 _ => {
                     let field = self.emit(row);
                     (ir.extract_value(field, 0), ir.extract_value(field, 1))

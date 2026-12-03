@@ -1,4 +1,5 @@
-//! Bare number literals, as `1`, `2.5` or `0xFF`: their type comes from where they're used.
+//! Bare number literals, as `1`, `2.5` or `0xFF`: their type comes from where they're used. Next
+//! to a `BLOB`, a hex or binary one is bytes: `0x00FF` is two.
 
 use super::cast_hint;
 use crate::error::{Error, ErrorKind};
@@ -40,6 +41,41 @@ impl Literal {
         }
     }
 
+    /// Whether it can be bytes: it's in hex or binary.
+    pub(super) fn is_bytes(&self) -> bool {
+        matches!(self, Literal::Hex(_) | Literal::Binary(_))
+    }
+
+    /// Its bytes, as a `BLOB`: in hex, two digits a byte, and in binary, eight.
+    ///
+    /// # Errors
+    /// If it's in another base, or its digits don't make whole bytes.
+    fn bytes<'t>(&self, expr: &syntax::Expr<'t>) -> Result<Vec<u8>, Error<'t>> {
+        let (digits, radix, per_byte) = match self {
+            Literal::Hex(digits) => (digits, 16, 2),
+            Literal::Binary(digits) => (digits, 2, 8),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::TypeMismatch,
+                    expr.text,
+                    format!("{expr} isn't bytes: write a BLOB in hex or binary, as 0x00ff"),
+                ));
+            }
+        };
+        if digits.len() % per_byte != 0 {
+            return Err(Error::new(
+                ErrorKind::TypeMismatch,
+                expr.text,
+                format!("{expr} isn't whole bytes: a BLOB takes {per_byte} of its digits a byte"),
+            ));
+        }
+        let byte = |digits: &[u8]| {
+            let digits = std::str::from_utf8(digits).expect("the lexer took ASCII digits");
+            u8::from_str_radix(digits, radix).expect("a byte's digits")
+        };
+        Ok(digits.as_bytes().chunks(per_byte).map(byte).collect())
+    }
+
     /// Whether it's a whole number, as a `TIME` must be.
     pub(super) fn is_whole(&self) -> bool {
         !matches!(self, Literal::Float(_))
@@ -58,12 +94,15 @@ impl Literal {
         }
     }
 
-    /// It as a `to` if that's a number type or `TIME`, else of its default type.
+    /// It as a `to` if that's a number type, `TIME` or `BLOB`, else of its default type.
     pub(super) fn typed<'t, R>(
         self,
         expr: &syntax::Expr<'t>,
         to: Option<DataType>,
     ) -> Result<(Expr<R>, DataType), Error<'t>> {
+        if to == Some(DataType::Blob) {
+            return Ok((Expr::Constant(Value::Blob(self.bytes(expr)?)), DataType::Blob));
+        }
         let to = match to {
             Some(to) if to.is_number() || to.is_time() => to,
             _ => self.default_type(),

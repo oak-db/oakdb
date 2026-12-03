@@ -54,6 +54,7 @@ fn no_values(column_type: DataType) -> Values {
         DataType::F64 => Values::F64s(proto::F64Column::default()),
         DataType::Bool => Values::Bools(proto::BoolColumn::default()),
         DataType::Text => Values::Strings(proto::StringColumn::default()),
+        DataType::Blob => Values::Bytes(proto::BytesColumn::default()),
     }
 }
 
@@ -151,6 +152,7 @@ impl Batch {
             },
             Values::Bools(c) => ValueRef::Bool(c.values[row]),
             Values::Strings(c) => ValueRef::Text(&c.values[row]),
+            Values::Bytes(c) => ValueRef::Blob(&c.values[row]),
         })
     }
 
@@ -171,6 +173,7 @@ fn push_zero(values: &mut Values) {
         Values::U64s(c) => c.values.push(0),
         Values::Bools(c) => c.values.push(false),
         Values::Strings(c) => c.values.push(String::new()),
+        Values::Bytes(c) => c.values.push(Vec::new()),
     }
 }
 
@@ -211,6 +214,10 @@ fn push_value(values: &mut Values, value: ValueRef) -> usize {
             c.values.push(text.to_string());
             1 + encoded_len_varint(text.len() as u64) + text.len()
         }
+        (Values::Bytes(c), ValueRef::Blob(blob)) => {
+            c.values.push(blob.to_vec());
+            1 + encoded_len_varint(blob.len() as u64) + blob.len()
+        }
         (_, value) => panic!("{value:?} isn't of its column's type"),
     }
 }
@@ -237,6 +244,7 @@ pub(super) fn values_len(values: &Values) -> usize {
         Values::U64s(v) => v.values.len(),
         Values::Bools(v) => v.values.len(),
         Values::Strings(v) => v.values.len(),
+        Values::Bytes(v) => v.values.len(),
     }
 }
 

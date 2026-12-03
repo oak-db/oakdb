@@ -163,6 +163,7 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::TypeBool
         | Token::TypeTime
         | Token::TypeText
+        | Token::TypeBlob
         | Token::SetSigned
         | Token::SetUnsigned
         | Token::SetInteger

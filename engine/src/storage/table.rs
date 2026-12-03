@@ -17,7 +17,7 @@ use tokio::task::block_in_place;
 const MANIFEST_KEY: &str = "manifest";
 
 /// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 2;
+const CURRENT_MANIFEST_VERSION: u32 = 3;
 
 // The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
 // this one number space, and a number never changes meaning: a new version of either takes a fresh

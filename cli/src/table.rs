@@ -81,6 +81,7 @@ fn rows(batch: &Batch) -> usize {
         Some(Values::U64s(c)) => c.values.len(),
         Some(Values::Bools(c)) => c.values.len(),
         Some(Values::Strings(c)) => c.values.len(),
+        Some(Values::Bytes(c)) => c.values.len(),
         None => 0,
     }
 }
@@ -104,6 +105,8 @@ impl Cell {
             Some(Values::U64s(c)) => (c.values[row].to_string(), true),
             Some(Values::Bools(c)) => (c.values[row].to_string(), false),
             Some(Values::Strings(c)) => (c.values[row].clone(), false),
+            // Its size, not its bytes, which aren't text.
+            Some(Values::Bytes(c)) => (format!("<blob {}>", size(c.values[row].len())), false),
             None => (String::new(), false),
         };
         Cell { text, right }
@@ -225,4 +228,21 @@ fn line(widths: &[usize], cells: &[Cell]) -> String {
         out += "│\n";
     }
     out
+}
+
+/// `bytes` as a size to read: `12 B`, `48.2 KB`, `3.1 MB`.
+fn size(bytes: usize) -> String {
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    #[allow(clippy::cast_precision_loss)] // A size to read, rounded anyway.
+    let mut size = bytes as f64;
+    // The unit is chosen after rounding, so 999 960 bytes is `1.0 MB`, not `1000.0 KB`.
+    for unit in ["KB", "MB"] {
+        size /= 1e3;
+        if (size * 10.0).round() < 10_000.0 {
+            return format!("{size:.1} {unit}");
+        }
+    }
+    format!("{:.1} GB", size / 1e3)
 }

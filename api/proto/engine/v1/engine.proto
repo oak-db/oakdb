@@ -164,6 +164,7 @@ enum ColumnType {
   COLUMN_TYPE_BOOL = 11;
   COLUMN_TYPE_TIME = 12;
   COLUMN_TYPE_TEXT = 13;
+  COLUMN_TYPE_BLOB = 14;
 }
 
 // A TIME's granularity: it counts units of it since 1970-01-01 00:00:00 UTC.
@@ -201,6 +202,8 @@ message Column {
     BoolColumn bools = 7;
     // For a TEXT column.
     StringColumn strings = 8;
+    // For a BLOB column.
+    BytesColumn bytes = 9;
   }
   // The indexes of the rows whose value is NULL, ascending, with no index
   // repeated. Such a row still has a value in values, which is ignored.
@@ -239,4 +242,8 @@ message BoolColumn {
 
 message StringColumn {
   repeated string values = 1;
+}
+
+message BytesColumn {
+  repeated bytes values = 1;
 }

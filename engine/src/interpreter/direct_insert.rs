@@ -137,6 +137,15 @@ fn column_cells(values: Values, column: &ColumnSchema) -> Result<Vec<Value>, Exe
                 Ok(value)
             })
             .collect(),
+        (Values::Bytes(v), DataType::Blob) => v
+            .values
+            .into_iter()
+            .map(|blob| {
+                let value = Value::Blob(blob);
+                column.check(&value, None)?;
+                Ok(value)
+            })
+            .collect(),
         (values, _) => Err(ExecuteError::new(
             ErrorCode::TypeMismatch,
             format!("column '{name}' is {column_type}, got {} values", kind(&values)),
@@ -155,5 +164,6 @@ fn kind(values: &Values) -> &'static str {
         Values::U64s(_) => "u64",
         Values::Bools(_) => "bool",
         Values::Strings(_) => "string",
+        Values::Bytes(_) => "bytes",
     }
 }

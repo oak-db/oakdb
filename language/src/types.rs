@@ -19,6 +19,7 @@ pub enum DataType {
     Bool,
     Time(TimeUnit),
     Text,
+    Blob,
 }
 
 impl DataType {
@@ -45,7 +46,7 @@ impl DataType {
         matches!(self, I8 | I16 | I32 | I64 | F32 | F64)
     }
 
-    /// Its size in bits, or `None` for a variable-sized type, such as `TEXT`.
+    /// Its size in bits, or `None` for a variable-sized type: `TEXT` or `BLOB`.
     #[must_use]
     pub fn bits(self) -> Option<u32> {
         match self {
@@ -53,11 +54,11 @@ impl DataType {
             DataType::I16 | DataType::U16 => Some(16),
             DataType::I32 | DataType::U32 | DataType::F32 => Some(32),
             DataType::I64 | DataType::U64 | DataType::F64 | DataType::Time(_) => Some(64),
-            DataType::Text => None,
+            DataType::Text | DataType::Blob => None,
         }
     }
 
-    /// Its least value, or none for a string. For a float, that's the NaN with every bit set, the
+    /// Its least value, or none for a string or bytes. For a float, that's the NaN with every bit set, the
     /// least in `total_cmp` order.
     #[must_use]
     pub fn min(self) -> Option<Value> {
@@ -74,11 +75,11 @@ impl DataType {
             DataType::F64 => Value::F64(f64::from_bits(u64::MAX)),
             DataType::Bool => Value::Bool(false),
             DataType::Time(unit) => Value::Time { time: 0, unit },
-            DataType::Text => return None,
+            DataType::Text | DataType::Blob => return None,
         })
     }
 
-    /// Its greatest value, or none for a string. For a float, that's the NaN with every bit set but
+    /// Its greatest value, or none for a string or bytes. For a float, that's the NaN with every bit set but
     /// the sign.
     #[must_use]
     pub fn max(self) -> Option<Value> {
@@ -95,7 +96,7 @@ impl DataType {
             DataType::F64 => Value::F64(f64::from_bits(u64::MAX >> 1)),
             DataType::Bool => Value::Bool(true),
             DataType::Time(unit) => Value::Time { time: u64::MAX, unit },
-            DataType::Text => return None,
+            DataType::Text | DataType::Blob => return None,
         })
     }
 }
@@ -116,6 +117,7 @@ impl fmt::Display for DataType {
             DataType::Bool => f.write_str("bool"),
             DataType::Time(unit) => write!(f, "time({unit})"),
             DataType::Text => f.write_str("text"),
+            DataType::Blob => f.write_str("blob"),
         }
     }
 }
@@ -140,7 +142,7 @@ impl TypeSet {
     /// this order.
     #[must_use]
     pub fn types(self) -> &'static [DataType] {
-        use DataType::{Bool, F32, F64, I8, I16, I32, I64, Text, Time, U8, U16, U32, U64};
+        use DataType::{Blob, Bool, F32, F64, I8, I16, I32, I64, Text, Time, U8, U16, U32, U64};
         use TimeUnit::{Days, Hours, Microseconds, Milliseconds, Minutes, Nanoseconds, Seconds};
         match self {
             TypeSet::Signed => &[I8, I16, I32, I64],
@@ -178,6 +180,7 @@ impl TypeSet {
                 Time(Microseconds),
                 Time(Nanoseconds),
                 Text,
+                Blob,
             ],
         }
     }
