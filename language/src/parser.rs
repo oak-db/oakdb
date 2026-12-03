@@ -127,10 +127,14 @@ pub(crate) fn parse_next<'t>(
 /// When a name can come next, keywords that can also be names are not listed.
 fn expected(state: usize) -> String {
     let takes = |token: Token| ACTIONS[state][token as usize].is_some();
-    let listed: Vec<String> = Token::iter()
+    let mut listed: Vec<String> = Token::iter()
         .filter(|&token| takes(token) && !(takes(Token::Word) && NAME_KEYWORDS.contains(&token)))
         .map(|token| match token {
-            Token::NumberLiteral => "a number".to_string(),
+            Token::DecimalLiteral
+            | Token::FloatLiteral
+            | Token::BinaryLiteral
+            | Token::OctalLiteral
+            | Token::HexLiteral => "a number".to_string(),
             Token::StringLiteral => "a string".to_string(),
             Token::Word => "a name".to_string(),
             Token::Whitespace => "a space".to_string(),
@@ -148,6 +152,9 @@ fn expected(state: usize) -> String {
             }
         })
         .collect();
+    // Once for all kinds of number: their tokens are next to each other.
+    listed.dedup();
+    listed.dedup();
     match listed.as_slice() {
         [] => "nothing".to_string(),
         [one] => one.clone(),

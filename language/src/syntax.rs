@@ -129,7 +129,11 @@ impl PartialEq for Expr<'_> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind<'t> {
     Column(String),
-    NumberLiteral(String),
+    DecimalLiteral(String),
+    FloatLiteral(String),
+    BinaryLiteral(String),
+    OctalLiteral(String),
+    HexLiteral(String),
     StringLiteral(String),
     BoolLiteral(bool),
     /// A call, as `sqrt(a)`, `sum(a)`, or `a + b`, which calls `add`.

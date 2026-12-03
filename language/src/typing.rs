@@ -163,7 +163,15 @@ fn resolve<'t, R: Clone>(
         return Ok(Resolved::Typed(value, value_type));
     }
     Ok(match &expr.kind {
-        ExprKind::NumberLiteral(text) => Resolved::Literal(Literal::parse(expr, text)?),
+        ExprKind::DecimalLiteral(digits) => {
+            Resolved::Literal(Literal::Decimal(digits.as_str().into()))
+        }
+        ExprKind::FloatLiteral(digits) => Resolved::Literal(Literal::Float(digits.as_str().into())),
+        ExprKind::BinaryLiteral(digits) => {
+            Resolved::Literal(Literal::Binary(digits.as_str().into()))
+        }
+        ExprKind::OctalLiteral(digits) => Resolved::Literal(Literal::Octal(digits.as_str().into())),
+        ExprKind::HexLiteral(digits) => Resolved::Literal(Literal::Hex(digits.as_str().into())),
         ExprKind::StringLiteral(text) => {
             Resolved::Typed(Expr::Constant(Value::Text(text.clone())), DataType::Text)
         }

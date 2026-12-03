@@ -1,4 +1,4 @@
-//! Bare numbers, as `1` or `2.5`: written as literals, their type to come from where they're used.
+//! Bare number literals, as `1`, `2.5` or `0xFF`: their type comes from where they're used.
 
 use super::cast_hint;
 use crate::error::{Error, ErrorKind};
@@ -7,42 +7,54 @@ use crate::typed::Expr;
 use crate::types::DataType;
 use crate::value::Value;
 
-/// A bare number, as written.
-#[derive(Clone, Copy)]
+/// A bare number's digits, as written after its prefix, read once its type is known. Never
+/// negative, as `-` is a call of `negate`.
+#[derive(Clone)]
 pub(super) enum Literal {
-    Integer(i128),
-    /// One with a fraction.
-    Float(f64),
+    Decimal(Box<str>),
+    Float(Box<str>),
+    Binary(Box<str>),
+    Octal(Box<str>),
+    Hex(Box<str>),
 }
 
 impl Literal {
-    /// The number `text`, written as a literal.
-    pub(super) fn parse<'t>(expr: &syntax::Expr<'t>, text: &str) -> Result<Self, Error<'t>> {
-        let literal = if text.contains('.') {
-            text.parse().ok().filter(|value: &f64| value.is_finite()).map(Literal::Float)
-        } else {
-            text.parse().ok().map(Literal::Integer)
+    /// Its value, if it's whole and a `u64` holds it.
+    fn value(&self) -> Option<u64> {
+        let (digits, radix) = match self {
+            Literal::Decimal(digits) => (digits, 10),
+            Literal::Binary(digits) => (digits, 2),
+            Literal::Octal(digits) => (digits, 8),
+            Literal::Hex(digits) => (digits, 16),
+            Literal::Float(_) => return None,
         };
-        literal.ok_or_else(|| {
-            Error::new(
-                ErrorKind::OutOfRange,
-                expr.text,
-                format!("{text} is out of range for every number type"),
-            )
-        })
+        u64::from_str_radix(digits, radix).ok()
+    }
+
+    /// Its value as an `f64`
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Literal::Decimal(digits) | Literal::Float(digits) => digits.parse().ok(),
+            #[allow(clippy::cast_precision_loss)]
+            integer => integer.value().map(|n| n as f64),
+        }
     }
 
     /// Whether it's a whole number, as a `TIME` must be.
-    pub(super) fn is_whole(self) -> bool {
-        matches!(self, Literal::Integer(_))
+    pub(super) fn is_whole(&self) -> bool {
+        !matches!(self, Literal::Float(_))
     }
 
     /// Its type with nothing to take one from.
-    pub(super) fn default_type(self) -> DataType {
-        match self {
-            Literal::Integer(n) if i64::try_from(n).is_ok() => DataType::I64,
-            Literal::Integer(_) => DataType::U64,
-            Literal::Float(_) => DataType::F64,
+    pub(super) fn default_type(&self) -> DataType {
+        if !self.is_whole() {
+            return DataType::F64;
+        }
+        match self.value() {
+            Some(n) if i64::try_from(n).is_ok() => DataType::I64,
+            // Past an `I64`, a `U64`. Past a `U64` too, still a `U64`: typing it then says it's out
+            // of range for one.
+            _ => DataType::U64,
         }
     }
 
@@ -56,77 +68,67 @@ impl Literal {
             Some(to) if to.is_number() || to.is_time() => to,
             _ => self.default_type(),
         };
-        let value = match (self, to) {
-            (Literal::Integer(n), DataType::Time(unit)) => {
-                let time = u64::try_from(n).map_err(|_| {
-                    Error::new(
-                        ErrorKind::OutOfRange,
-                        expr.text,
-                        format!("{expr} is out of range for TIME({unit})"),
-                    )
-                })?;
-                Value::Time { time, unit }
+        let out_of_range = || {
+            Error::new(ErrorKind::OutOfRange, expr.text, format!("{expr} is out of range for {to}"))
+        };
+        let value = match &self {
+            literal if to.is_float() => {
+                literal.as_f64().and_then(|x| as_float(x, to)).ok_or_else(out_of_range)?
             }
-            (Literal::Float(_), DataType::Time(_)) => {
+            Literal::Float(_) if to.is_time() => {
                 return Err(Error::new(
                     ErrorKind::TypeMismatch,
                     expr.text,
                     format!("{expr} isn't a whole number, as a TIME is"),
                 ));
             }
-            _ => self.as_number(expr, to)?,
-        };
-        Ok((Expr::Constant(value), to))
-    }
-
-    /// It as a `number_type`. Only a whole number converts to an integer type.
-    fn as_number<'t>(
-        self,
-        expr: &syntax::Expr<'t>,
-        number_type: DataType,
-    ) -> Result<Value, Error<'t>> {
-        // As a float, rounded if no float holds it.
-        #[allow(clippy::cast_precision_loss)]
-        let float = match self {
-            Literal::Integer(n) => n as f64,
-            Literal::Float(x) => x,
-        };
-        let number = match self {
-            _ if number_type == DataType::F64 => Some(Value::F64(float)),
-            _ if number_type == DataType::F32 => {
-                #[allow(clippy::cast_possible_truncation)]
-                let narrowed = float as f32;
-                // Out of range if it overflows an F32.
-                narrowed.is_finite().then_some(Value::F32(narrowed))
-            }
-            Literal::Integer(n) => match number_type {
-                DataType::I8 => i8::try_from(n).ok().map(Value::I8),
-                DataType::I16 => i16::try_from(n).ok().map(Value::I16),
-                DataType::I32 => i32::try_from(n).ok().map(Value::I32),
-                DataType::I64 => i64::try_from(n).ok().map(Value::I64),
-                DataType::U8 => u8::try_from(n).ok().map(Value::U8),
-                DataType::U16 => u16::try_from(n).ok().map(Value::U16),
-                DataType::U32 => u32::try_from(n).ok().map(Value::U32),
-                DataType::U64 => u64::try_from(n).ok().map(Value::U64),
-                _ => unreachable!("an integer type: the float types are taken above"),
-            },
             Literal::Float(_) => {
                 return Err(Error::new(
                     ErrorKind::TypeMismatch,
                     expr.text,
                     format!(
-                        "{expr} isn't a whole number, as {number_type} is: cast it, as in {}",
-                        cast_hint(expr, number_type)
+                        "{expr} isn't a whole number, as {to} is: cast it, as in {}",
+                        cast_hint(expr, to)
                     ),
                 ));
             }
+            whole => {
+                let n = whole.value().ok_or_else(out_of_range)?;
+                match to {
+                    DataType::Time(unit) => Value::Time { time: n, unit },
+                    _ => as_number(n, to).ok_or_else(out_of_range)?,
+                }
+            }
         };
-        number.ok_or_else(|| {
-            Error::new(
-                ErrorKind::OutOfRange,
-                expr.text,
-                format!("{expr} is out of range for {number_type}"),
-            )
-        })
+        Ok((Expr::Constant(value), to))
+    }
+}
+
+/// Whole number `n` as integer type `number_type`, `None` if it doesn't hold it.
+fn as_number(n: u64, number_type: DataType) -> Option<Value> {
+    match number_type {
+        DataType::I8 => i8::try_from(n).ok().map(Value::I8),
+        DataType::I16 => i16::try_from(n).ok().map(Value::I16),
+        DataType::I32 => i32::try_from(n).ok().map(Value::I32),
+        DataType::I64 => i64::try_from(n).ok().map(Value::I64),
+        DataType::U8 => u8::try_from(n).ok().map(Value::U8),
+        DataType::U16 => u16::try_from(n).ok().map(Value::U16),
+        DataType::U32 => u32::try_from(n).ok().map(Value::U32),
+        DataType::U64 => Some(Value::U64(n)),
+        _ => unreachable!("an integer type: a float type takes `Literal::as_f64`"),
+    }
+}
+
+/// `x` as `number_type`, if it's a float type that holds it: a big enough `x` overflows to
+/// infinity.
+fn as_float(x: f64, number_type: DataType) -> Option<Value> {
+    match number_type {
+        DataType::F64 => x.is_finite().then_some(Value::F64(x)),
+        DataType::F32 => {
+            #[allow(clippy::cast_possible_truncation)]
+            let narrowed = x as f32;
+            narrowed.is_finite().then_some(Value::F32(narrowed))
+        }
+        _ => None,
     }
 }
