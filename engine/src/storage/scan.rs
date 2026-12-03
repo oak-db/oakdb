@@ -2,10 +2,11 @@
 //! time: as pointers into their blocks, or as a run of a columnar block's rows.
 
 use super::block::Block;
+use super::key::{self, encode};
 use super::table::{SSTableEntry, TableStore};
 use super::{KeyRange, Memtable, Storage};
 use crate::jit::Batch;
-use crate::row::{Value, ValueRef};
+use crate::row::ValueRef;
 use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
@@ -15,7 +16,8 @@ use std::time::Duration;
 /// One source in a merge: an sstable or a memtable.
 struct Source {
     recency: usize,
-    min_key: Value,
+    /// Its smallest key, as the manifest stores it (see `key::bound`).
+    min_key: Vec<u8>,
     /// The sstable to fetch when the scan reaches `min_key`; `None` once fetched, and always for a
     /// memtable.
     sstable: Option<SSTableEntry>,
@@ -262,7 +264,9 @@ impl<'a> MergedScan<'a> {
         runner_up: &mut Option<usize>,
     ) -> io::Result<()> {
         while let Some(source) = self.sources.get(self.next_to_open)
-            && smallest.is_none_or(|s| source.min_key.as_ref() <= self.sources[s].front_key())
+            && smallest.is_none_or(|s| {
+                *source.min_key <= *encode(self.sources[s].front_key(), &mut [0; 8])
+            })
         {
             let i = self.next_to_open;
             self.next_to_open += 1;
@@ -309,9 +313,10 @@ impl<'a> MergedScan<'a> {
     fn run(&self, i: usize, runner_up: Option<usize>, max: usize) -> Range<usize> {
         let source = &self.sources[i];
         let block = source.block.as_ref().expect("a source with rows has a block");
+        let mut buffer = [0; 8];
         let bound = [
-            runner_up.map(|r| self.sources[r].front_key()),
-            self.sources.get(self.next_to_open).map(|unopened| unopened.min_key.as_ref()),
+            runner_up.map(|r| encode(self.sources[r].front_key(), &mut buffer)),
+            self.sources.get(self.next_to_open).map(|unopened| &*unopened.min_key),
         ]
         .into_iter()
         .flatten()
@@ -320,7 +325,9 @@ impl<'a> MergedScan<'a> {
         let limit = source.end.min(source.next_row + max);
         let end = match bound {
             // The front row is in the run: its key is the smallest.
-            Some(bound) => first_not(block, source.next_row + 1, limit, |key| key < bound),
+            Some(bound) => {
+                first_not(block, source.next_row + 1, limit, |key| encode(key, &mut [0; 8]) < bound)
+            }
             None => limit,
         };
         source.next_row..end
@@ -350,15 +357,23 @@ fn sources(
     range: &KeyRange,
 ) -> (Vec<Source>, usize) {
     // A filter that's never true reads nothing: no sstable, not even a snapshot of a memtable.
-    let KeyRange::Within { .. } = range else {
+    let KeyRange::Within { low, high } = range else {
         return (Vec::new(), sstables.len());
+    };
+    // As the manifest stores keys (see `key::bound`), to compare with sstables' bounds.
+    let low = low.as_ref().map(|low| key::bound(low.as_ref()));
+    let high = high.as_ref().map(|high| key::bound(high.as_ref()));
+    // Whether any key from `min` to `max` is in the range.
+    let overlaps = |min: &[u8], max: &[u8]| {
+        low.as_deref().is_none_or(|low| max >= low)
+            && high.as_deref().is_none_or(|high| min <= high)
     };
     let schema = store.schema();
     let flushed = sstables.len();
     let mut sources = Vec::with_capacity(flushed + memtables.len());
     let mut skipped = 0;
     for (recency, entry) in sstables.into_iter().enumerate() {
-        if !range.overlaps(&entry.min_key, &entry.max_key) {
+        if !overlaps(&entry.min_key, &entry.max_key) {
             skipped += 1;
             continue;
         }
@@ -375,7 +390,7 @@ fn sources(
         let memtable = memtable.snapshot();
         // Laying out a block of every entry is only worth it if some key is in the range.
         if let (Some((first, _)), Some((last, _))) = (memtable.first(), memtable.last())
-            && !range.overlaps(first, last)
+            && !overlaps(&key::bound(first.as_ref()), &key::bound(last.as_ref()))
         {
             continue;
         }
@@ -386,7 +401,7 @@ fn sources(
         }
         sources.push(Source {
             recency: flushed + i,
-            min_key: Value::from(block.key(rows.start)),
+            min_key: key::bound(block.key(rows.start)),
             sstable: None,
             block: Some(block),
             next_row: rows.start,

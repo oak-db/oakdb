@@ -4,6 +4,7 @@ mod columns;
 mod compression;
 mod encoding;
 mod format;
+mod key;
 mod key_range;
 mod object_store;
 mod rows;
