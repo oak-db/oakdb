@@ -40,8 +40,9 @@
 //! ColumnDef            ::= Identifier ColumnType [ DELTA ]
 //! ColumnType           ::= DataType
 //!                        | TEXT ( DecimalLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
+//!                        | BLOB ( DecimalLiteral ) [ INLINE ]   -- a BLOB of at most n bytes
 //! DataType             ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT
-//!                        | TIME ( TimeUnitName )
+//!                        | BLOB | TIME ( TimeUnitName )
 //! TimeUnitName         ::= D | H | M | S | MS | US | NS
 //!
 //! DropTableStatement   ::= DROP TABLE Identifier ;
@@ -248,6 +249,8 @@ pub(super) fn productions() -> Vec<Production> {
         rule(ColumnType, [NT(DataType)]),
         rule(ColumnType, [T(TypeText), T(LParen), T(DecimalLiteral), T(RParen)]),
         rule(ColumnType, [T(TypeText), T(LParen), T(DecimalLiteral), T(RParen), T(Inline)]),
+        rule(ColumnType, [T(TypeBlob), T(LParen), T(DecimalLiteral), T(RParen)]),
+        rule(ColumnType, [T(TypeBlob), T(LParen), T(DecimalLiteral), T(RParen), T(Inline)]),
         rule(DataType, [T(TypeI8)]),
         rule(DataType, [T(TypeI16)]),
         rule(DataType, [T(TypeI32)]),
@@ -261,6 +264,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(DataType, [T(TypeBool)]),
         rule(DataType, [T(TypeTime), T(LParen), NT(TimeUnitName), T(RParen)]),
         rule(DataType, [T(TypeText)]),
+        rule(DataType, [T(TypeBlob)]),
         rule(TimeUnitName, [T(UnitDays)]),
         rule(TimeUnitName, [T(UnitHours)]),
         rule(TimeUnitName, [T(UnitMinutes)]),

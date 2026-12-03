@@ -14,10 +14,15 @@ impl Row {
     }
 }
 
+/// An inline `TEXT`'s or `BLOB`'s field starts with its length, a little-endian `u32`, this many
+/// bytes, before its bytes. Either can hold `\0`s, so they can't mark where it ends.
+pub const INLINE_LEN: usize = size_of::<u32>();
+
 /// Runs `$body` for a fixed-size `$value`, with `$x` bound to its primitive: the number, a `BOOL`
-/// as a `u8`, or a `TIME`'s count. For a `TEXT`, runs `$string` with its text matched by `$text`.
+/// as a `u8`, or a `TIME`'s count. For a `TEXT` or a `BLOB`, runs `$string` with its bytes matched
+/// by `$bytes`.
 macro_rules! with_primitive {
-    ($value:expr, $x:ident => $body:expr, $text:pat => $string:expr) => {
+    ($value:expr, $x:ident => $body:expr, $bytes:pat => $string:expr) => {
         match $value {
             ValueRef::I8($x) => $body,
             ValueRef::I16($x) => $body,
@@ -34,13 +39,18 @@ macro_rules! with_primitive {
                 $body
             }
             ValueRef::Time { time: $x, .. } => $body,
-            ValueRef::Text($text) => $string,
+            ValueRef::Text(text) => {
+                let $bytes = text.as_bytes();
+                $string
+            }
+            ValueRef::Blob($bytes) => $string,
         }
     };
 }
 
 /// Writes `value`'s bytes into `field`, which it fills: a number little-endian, a `BOOL` as 0 or 1,
-/// a `TIME` as its count, and a `TEXT` as its UTF-8 then `\0`s.
+/// a `TIME` as its count, and a `TEXT` or `BLOB` as its length (see `INLINE_LEN`), its bytes, then
+/// `\0`s.
 ///
 /// # Panics
 /// If `field` is shorter than `value`.
@@ -48,18 +58,20 @@ pub fn write_inline(value: ValueRef, field: &mut [u8]) {
     with_primitive!(value, x => {
         let bytes = x.to_le_bytes();
         field[..bytes.len()].copy_from_slice(&bytes);
-    }, text => {
-        let (written, padding) = field.split_at_mut(text.len());
-        written.copy_from_slice(text.as_bytes());
+    }, bytes => {
+        let (len, rest) = field.split_at_mut(INLINE_LEN);
+        len.copy_from_slice(&u32::try_from(bytes.len()).expect("a limit is a u32").to_le_bytes());
+        let (written, padding) = rest.split_at_mut(bytes.len());
+        written.copy_from_slice(bytes);
         padding.fill(0);
     });
 }
 
 /// The value of `data_type` in `field`, as `write_inline` wrote it. Any byte but 0 is `true`, and a
-/// `TEXT` ends at its first `\0`.
+/// `TEXT` or `BLOB` is as long as it says.
 ///
 /// # Panics
-/// If `field` is shorter than a value of `data_type`.
+/// If `field` is shorter than a value of `data_type`, or a `TEXT` or `BLOB` says it's longer.
 ///
 /// # Safety
 /// A `TEXT`'s bytes must be UTF-8.
@@ -88,20 +100,30 @@ pub unsafe fn read_inline(data_type: DataType, field: &[u8]) -> ValueRef<'_> {
         DataType::Bool => ValueRef::Bool(field[0] != 0),
         DataType::Time(unit) => ValueRef::Time { time: read!(u64), unit },
         DataType::Text => {
-            let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
             // SAFETY: the caller promises the bytes are UTF-8.
-            ValueRef::Text(unsafe { std::str::from_utf8_unchecked(&field[..len]) })
+            ValueRef::Text(unsafe { std::str::from_utf8_unchecked(inline_bytes(field)) })
         }
+        DataType::Blob => ValueRef::Blob(inline_bytes(field)),
     }
 }
 
+/// An inline `TEXT`'s or `BLOB`'s bytes in `field`, as long as its length says (see `INLINE_LEN`).
+///
+/// # Panics
+/// If the length is past the field's end.
+#[must_use]
+pub fn inline_bytes(field: &[u8]) -> &[u8] {
+    let len = u32::from_le_bytes(field[..INLINE_LEN].try_into().expect("a u32"));
+    &field[INLINE_LEN..INLINE_LEN + len as usize]
+}
+
 /// Appends `value` to `bytes`, so that values read back one after another: a number, `BOOL` or
-/// `TIME` as `write_inline` writes it, and a `TEXT` as its length in bytes, a `u64`, then its
-/// UTF-8.
+/// `TIME` as `write_inline` writes it, and a `TEXT` or `BLOB` as its length in bytes, a `u64`, then
+/// its bytes.
 pub fn append(value: ValueRef, bytes: &mut Vec<u8>) {
-    with_primitive!(value, x => bytes.extend_from_slice(&x.to_le_bytes()), text => {
-        bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(text.as_bytes());
+    with_primitive!(value, x => bytes.extend_from_slice(&x.to_le_bytes()), value => {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value);
     });
 }
 
@@ -115,12 +137,16 @@ pub fn read<'a>(data_type: DataType, bytes: &mut &'a [u8]) -> Option<ValueRef<'a
     };
     let Some(bits) = data_type.bits() else {
         let len = u64::from_le_bytes(take(size_of::<u64>())?.try_into().ok()?);
-        return Some(ValueRef::Text(std::str::from_utf8(take(usize::try_from(len).ok()?)?).ok()?));
+        let value = take(usize::try_from(len).ok()?)?;
+        return Some(match data_type {
+            DataType::Blob => ValueRef::Blob(value),
+            _ => ValueRef::Text(std::str::from_utf8(value).ok()?),
+        });
     };
     let field = take(bits as usize / 8)?;
     if data_type == DataType::Bool && field[0] > 1 {
         return None;
     }
-    // SAFETY: it isn't a `TEXT`.
+    // SAFETY: it isn't a `TEXT` or a `BLOB`.
     Some(unsafe { read_inline(data_type, field) })
 }

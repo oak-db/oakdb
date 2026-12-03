@@ -8,11 +8,14 @@
 //! | `TIME`                 | `i64`                                   |
 //! | `BOOL`                 | `i8`, 0 or 1                            |
 //! | `TEXT`                 | `{ ptr, i64 }`: its UTF-8, and length   |
-//! | `TEXT(n) INLINE`       | `[n x i8]`: its UTF-8, then `\0`s       |
+//! | `TEXT(n) INLINE`       | `[4 + n x i8]`: its length, a `u32`,    |
+//! |                        | its UTF-8, then `\0`s (see `INLINE_LEN`)|
+//! | `BLOB`                 | `{ ptr, i64 }`: its bytes, and length   |
+//! | `BLOB(n) INLINE`       | as `TEXT(n) INLINE`, with its bytes     |
 //!
 //! LLVM places the fields using the machine's data layout, and `Layout` records the offsets.
 //! sstables store rows in this same layout, so a scan reads them in place (see `storage::block`). A
-//! `TEXT` field points into its source string, so it's only valid while that is.
+//! `TEXT` or `BLOB` field points into its source bytes, so it's only valid while they are.
 
 use super::ir::{Ir, Module};
 use super::machine::TargetMachine;
@@ -38,7 +41,8 @@ pub struct Field {
 /// Where a field's value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// In the row, this many bytes. A `TEXT`'s UTF-8 is padded with `\0`s.
+    /// In the row, this many bytes. A `TEXT` or `BLOB` starts with its length (see
+    /// `row::INLINE_LEN`) and is padded with `\0`s.
     Inline(usize),
     /// Elsewhere: the row holds `{ ptr, len }`, where the value's bytes start and how many they
     /// are.
@@ -46,7 +50,8 @@ pub enum Place {
 }
 
 impl Field {
-    /// A field of `data_type` in its default place: a `TEXT` is referenced, any other type inline.
+    /// A field of `data_type` in its default place: a `TEXT` or `BLOB` is referenced, any other
+    /// type inline.
     #[must_use]
     pub fn of(data_type: DataType) -> Self {
         let place = match data_type.bits() {
@@ -56,13 +61,10 @@ impl Field {
         Field { data_type, place }
     }
 
-    /// How many bytes an inline `TEXT` takes; `None` for every other field.
+    /// Whether it's an inline `TEXT` or `BLOB`, which is read in place rather than loaded.
     #[must_use]
-    pub fn inline_text(self) -> Option<usize> {
-        match (self.data_type, self.place) {
-            (DataType::Text, Place::Inline(n)) => Some(n),
-            _ => None,
-        }
+    pub fn is_inline_bytes(self) -> bool {
+        matches!((self.data_type, self.place), (DataType::Text | DataType::Blob, Place::Inline(_)))
     }
 }
 
@@ -70,8 +72,8 @@ impl Field {
 #[must_use]
 pub fn fields(schema: &TableSchema) -> Vec<Field> {
     let field = |column: &ColumnSchema| match column.column_type {
-        ColumnType::LimitedText { limit, inline: true } => {
-            Field { data_type: DataType::Text, place: Place::Inline(limit.get() as usize) }
+        ColumnType::Limited { data_type, limit, inline: true } => {
+            Field { data_type, place: Place::Inline(row::INLINE_LEN + limit.get() as usize) }
         }
         column_type => Field::of(column_type.data_type()),
     };
@@ -105,7 +107,9 @@ impl Layout {
 /// The LLVM type of `field`.
 pub(super) unsafe fn field_type(ir: &Ir, field: Field) -> LLVMTypeRef {
     match (field.place, field.data_type) {
-        (Place::Inline(n), DataType::Text) => unsafe { LLVMArrayType2(ir.i8, n as u64) },
+        (Place::Inline(n), DataType::Text | DataType::Blob) => unsafe {
+            LLVMArrayType2(ir.i8, n as u64)
+        },
         (_, data_type) => ir.type_of(data_type),
     }
 }
@@ -131,13 +135,17 @@ pub(super) unsafe fn struct_type(ir: &Ir, fields: impl IntoIterator<Item = Field
 pub fn write(value: &Value, field: Field, bytes: &mut [u8]) {
     match (field.place, value) {
         (Place::Inline(n), _) => row::write_inline(value.as_ref(), &mut bytes[..n]),
-        (Place::Referenced, Value::Text(text)) => {
-            let pointer = (text.as_ptr() as usize).to_le_bytes();
-            bytes[REFERENCE_POINTER..REFERENCE_LEN].copy_from_slice(&pointer);
-            bytes[REFERENCE_LEN..REFERENCE_SIZE].copy_from_slice(&text.len().to_le_bytes());
-        }
-        (Place::Referenced, _) => unreachable!("only a TEXT is referenced"),
+        (Place::Referenced, Value::Text(text)) => write_reference(text.as_bytes(), bytes),
+        (Place::Referenced, Value::Blob(blob)) => write_reference(blob, bytes),
+        (Place::Referenced, _) => unreachable!("only a TEXT or a BLOB is referenced"),
     }
+}
+
+/// Writes a referenced field into `bytes`, pointing at `value`.
+fn write_reference(value: &[u8], bytes: &mut [u8]) {
+    let pointer = (value.as_ptr() as usize).to_le_bytes();
+    bytes[REFERENCE_POINTER..REFERENCE_LEN].copy_from_slice(&pointer);
+    bytes[REFERENCE_LEN..REFERENCE_SIZE].copy_from_slice(&value.len().to_le_bytes());
 }
 
 /// The value of `field` at the start of `bytes`, as `write` put it there, borrowing a string's
@@ -147,8 +155,7 @@ pub fn write(value: &Value, field: Field, bytes: &mut [u8]) {
 /// If `bytes` is shorter than `field`.
 ///
 /// # Safety
-/// A referenced field must point at bytes that outlive `bytes`. A `TEXT`'s bytes must be UTF-8, up
-/// to its first `\0` if it's inline.
+/// A referenced field must point at bytes that outlive `bytes`. A `TEXT`'s bytes must be UTF-8.
 #[must_use]
 pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
     let word = |at: usize| -> [u8; size_of::<usize>()] {
@@ -157,23 +164,19 @@ pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
     match field.place {
         // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
         Place::Inline(n) => unsafe { row::read_inline(field.data_type, &bytes[..n]) },
-        // Only a `TEXT` is referenced. Its bytes are all its text, `\0`s included.
+        // Only a `TEXT` or a `BLOB` is referenced. Its bytes are all its value, `\0`s included.
         Place::Referenced => {
             let pointer = usize::from_le_bytes(word(REFERENCE_POINTER)) as *const u8;
             let len = usize::from_le_bytes(word(REFERENCE_LEN));
-            // SAFETY: the caller promises the bytes outlive `bytes`, and are UTF-8.
-            ValueRef::Text(unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(pointer, len))
-            })
+            // SAFETY: the caller promises the bytes outlive `bytes`.
+            let value = unsafe { std::slice::from_raw_parts(pointer, len) };
+            match field.data_type {
+                DataType::Blob => ValueRef::Blob(value),
+                // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
+                _ => ValueRef::Text(unsafe { std::str::from_utf8_unchecked(value) }),
+            }
         }
     }
-}
-
-/// An inline `TEXT`'s text: its bytes up to the first `\0`.
-#[must_use]
-pub fn inline_text(field: &[u8]) -> &[u8] {
-    let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    &field[..len]
 }
 
 /// How a row of `fields` is laid out for the compiled loop, and so in an sstable.

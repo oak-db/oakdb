@@ -103,7 +103,7 @@ impl Ir {
     }
 
     /// The LLVM type of a value of `data_type`: a `float` or `double`, an integer of its width
-    /// whatever its sign, or a `TEXT`'s `{ ptr, i64 }`.
+    /// whatever its sign, or a `TEXT`'s or `BLOB`'s `{ ptr, i64 }`.
     pub fn type_of(&self, data_type: DataType) -> LLVMTypeRef {
         match (data_type, data_type.bits()) {
             (DataType::F32, _) => self.float,
@@ -158,8 +158,8 @@ impl Ir {
                     self.const_int(ty, value)
                 }
                 ValueRef::Bool(value) => self.const_int(ty, value.into()),
-                ValueRef::Text(_) => {
-                    unreachable!("a string has no width")
+                ValueRef::Text(_) | ValueRef::Blob(_) => {
+                    unreachable!("a string or bytes have no width")
                 }
             }
         }
@@ -277,7 +277,7 @@ impl Ir {
         unsafe { LLVMBuildExtractValue(self.builder, aggregate, index, NO_NAME) }
     }
 
-    /// A `{ ptr, len }` string, as a `TEXT` field holds it.
+    /// A `{ ptr, len }` string, as a `TEXT` or `BLOB` field holds it.
     pub unsafe fn string(&self, pointer: LLVMValueRef, len: LLVMValueRef) -> LLVMValueRef {
         unsafe {
             let string = LLVMGetUndef(self.type_of(DataType::Text));

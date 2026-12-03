@@ -10,9 +10,10 @@
 //! |                        | every bit flipped (the order of `total_cmp`)                 |
 //! | `BOOL`                 | 0 or 1                                                       |
 //! | `TEXT`                 | its UTF-8, as it is                                          |
+//! | `BLOB`                 | its bytes, as they are                                       |
 //!
-//! A key is one column, so a `TEXT` needs no end. A key of several columns would have to end each
-//! `TEXT` but the last, so the next column's bytes don't read as more text.
+//! A key is one column, so a `TEXT` or `BLOB` needs no end. A key of several columns would have to
+//! end each but the last, so the next column's bytes don't read as more of it.
 
 use crate::row::ValueRef;
 
@@ -32,7 +33,7 @@ fn cut(bytes: &[u8]) -> &[u8] {
 }
 
 /// `key`'s bytes (see the module's doc): a number's written into `buffer`, which holds the widest
-/// (8 bytes), and a `TEXT`'s its own, so encoding allocates nothing.
+/// (8 bytes), and a `TEXT`'s or `BLOB`'s are its own, so encoding allocates nothing.
 pub(super) fn encode<'a>(key: ValueRef<'a>, buffer: &'a mut [u8; 8]) -> &'a [u8] {
     macro_rules! put {
         ($big_endian:expr) => {{
@@ -66,5 +67,6 @@ pub(super) fn encode<'a>(key: ValueRef<'a>, buffer: &'a mut [u8; 8]) -> &'a [u8]
         ValueRef::F64(x) => float!(x, u64),
         ValueRef::Bool(x) => put!([u8::from(x)]),
         ValueRef::Text(text) => text.as_bytes(),
+        ValueRef::Blob(blob) => blob,
     }
 }

@@ -260,10 +260,12 @@ fn not_as_many<'t>(
 #[derive(Clone)]
 enum Shape {
     Typed(DataType),
-    /// A bare number: its default type, and whether it's whole, as a `TIME` must be.
+    /// A bare number: its default type, whether it's whole, as a `TIME` must be, and whether it
+    /// can be bytes, as a `BLOB` is.
     Literal {
         default: DataType,
         whole: bool,
+        bytes: bool,
     },
     /// A call not chosen yet: the types it prefers, then any other it could be.
     Open {
@@ -277,7 +279,8 @@ impl Shape {
         match value {
             Resolved::Typed(_, value_type) => Shape::Typed(*value_type),
             Resolved::Literal(literal) => {
-                Shape::Literal { default: literal.default_type(), whole: literal.is_whole() }
+                let (default, whole) = (literal.default_type(), literal.is_whole());
+                Shape::Literal { default, whole, bytes: literal.is_bytes() }
             }
             Resolved::Open(open) => {
                 let preferred = open.preferred();
@@ -294,7 +297,7 @@ impl Shape {
 /// - an open one fits each type it could be, but one it doesn't prefer counts against it;
 /// - a bare number fits its default type best, then an `F64`, then any other number type, or a
 ///   `TIME` next to one, or, if it's whole, where the version returns that same `TIME`: so
-///   `1 + 1` can be one, but `year(1000)` doesn't guess a unit.
+///   `1 + 1` can be one, but `year(1000)` doesn't guess a unit; and in hex or binary, a `BLOB`.
 ///
 /// So `sqrt(2)` takes an `F64`, `ts - 60` moves `ts` back, and `price < cast(qty) + 1` adds as
 /// `price`'s type.
@@ -319,6 +322,7 @@ fn cost(signature: &Signature, shapes: &[Shape]) -> Option<Cost> {
             {
                 distance += 2;
             }
+            Shape::Literal { bytes: true, .. } if to == DataType::Blob => distance += 2,
             _ => return None,
         }
     }

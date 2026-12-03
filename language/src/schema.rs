@@ -131,18 +131,20 @@ impl ColumnSchema {
     /// Checks that `value`, written at `at`, fits the column's limit.
     ///
     /// # Errors
-    /// `OutOfRange` if `value` is a string longer than the limit.
+    /// `OutOfRange` if `value` is a string or bytes longer than the limit.
     pub fn check<'t>(&self, value: &Value, at: Option<Text<'t>>) -> Result<(), Error<'t>> {
-        if let (ColumnType::LimitedText { limit, .. }, Value::Text(text)) =
-            (self.column_type, value)
-            && text.len() > limit.get() as usize
-        {
+        let ColumnType::Limited { limit, .. } = self.column_type else { return Ok(()) };
+        let (len, written) = match value {
+            Value::Text(text) => (text.len(), format!("'{text}'")),
+            Value::Blob(bytes) => (bytes.len(), "the BLOB".to_string()),
+            _ => return Ok(()),
+        };
+        if len > limit.get() as usize {
             return Err(Error::new(
                 ErrorKind::OutOfRange,
                 at,
                 format!(
-                    "'{text}' is {} bytes, but column '{}' holds at most {limit}",
-                    text.len(),
+                    "{written} is {len} bytes, but column '{}' holds at most {limit}",
                     self.name
                 ),
             ));
@@ -156,28 +158,31 @@ impl ColumnSchema {
 pub enum ColumnType {
     /// A `DataType` as is, as `i64`, `time(ms)` or `text`.
     Normal(DataType),
-    /// A `TEXT` of at most `limit` bytes. An inline one is kept in the row, `limit` bytes wide;
-    /// otherwise the row points to it.
-    LimitedText { limit: NonZeroU32, inline: bool },
+    /// A `TEXT` or a `BLOB`, `data_type`, of at most `limit` bytes. An inline one is kept in the
+    /// row, `limit` bytes wide; otherwise the row points to it.
+    Limited { data_type: DataType, limit: NonZeroU32, inline: bool },
 }
 
 impl ColumnType {
     #[must_use]
     pub fn data_type(self) -> DataType {
         match self {
-            ColumnType::Normal(data_type) => data_type,
-            ColumnType::LimitedText { .. } => DataType::Text,
+            ColumnType::Normal(data_type) | ColumnType::Limited { data_type, .. } => data_type,
         }
     }
 }
 
-/// As `CREATE TABLE` writes it, as `text(4) inline`.
+/// As `CREATE TABLE` writes it, as `text(4) inline` or `blob(16)`.
 impl fmt::Display for ColumnType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ColumnType::Normal(data_type) => write!(f, "{data_type}"),
-            ColumnType::LimitedText { limit, inline: false } => write!(f, "text({limit})"),
-            ColumnType::LimitedText { limit, inline: true } => write!(f, "text({limit}) inline"),
+            ColumnType::Limited { data_type, limit, inline: false } => {
+                write!(f, "{data_type}({limit})")
+            }
+            ColumnType::Limited { data_type, limit, inline: true } => {
+                write!(f, "{data_type}({limit}) inline")
+            }
         }
     }
 }

@@ -7,12 +7,12 @@
 
 use super::{Function, values};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::Input;
 use crate::jit::expr::Emit;
 use crate::jit::expr::RowContext;
 use crate::jit::ir::Ir;
-use crate::row::{DataType, Value};
+use crate::jit::layout::Place;
+use crate::jit::{Expr, Input};
+use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::Signature;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::LLVMOpcode;
@@ -127,7 +127,7 @@ unsafe fn emit_comparison(
 ) -> LLVMValueRef {
     let ir = row.ir;
     unsafe {
-        if value_type != DataType::Text {
+        if !matches!(value_type, DataType::Text | DataType::Blob) {
             return emit_compare(ir, comparison, value_type, left.emit(row), right.emit(row));
         }
         let order = match emit_inline_order(row, left, right) {
@@ -185,29 +185,45 @@ unsafe fn emit_string_order(
     }
 }
 
-/// If `left` is an inline `TEXT` column of `n` bytes and `right` a literal that fits in it with no
-/// `\0`, emits how they order, as an `i32` like `emit_string_order`'s. Both are padded with `\0`, which sorts first,
-/// so one `memcmp` of all `n` bytes is enough:
+/// If `left` is an inline `TEXT` or `BLOB` column and `right` a constant that fits in it, emits how
+/// they order, as an `i32` like `emit_string_order`'s, with a `memcmp` of the constant's length
+/// `n`, which LLVM can inline:
 ///
 /// ```text
-/// int order = memcmp(field, literal_padded, n);
+/// int order = memcmp(field_bytes, constant, n);
+/// if (order == 0)
+///     order = len < n ? -1 : len > n;
 /// ```
+///
+/// Past its length, the field is `\0`s (see `row::INLINE_LEN`), so reading `n` bytes stays in it,
+/// and a field shorter than `n` sorts no later than the constant: before it if they differ there,
+/// and by length if they don't.
 unsafe fn emit_inline_order(row: &RowContext, left: &Expr, right: &Expr) -> Option<LLVMValueRef> {
-    let (Expr::Input(Input::Column(c)), Expr::Constant(Value::Text(literal))) = (left, right)
-    else {
+    let (Expr::Input(Input::Column(c)), Expr::Constant(constant)) = (left, right) else {
         return None;
     };
-    let n = row.fields[*c].inline_text()?;
-    if literal.len() > n || literal.contains('\0') {
+    let constant = match constant {
+        Value::Text(text) => text.as_bytes(),
+        Value::Blob(blob) => blob,
+        _ => return None,
+    };
+    let field = row.fields[*c];
+    let Place::Inline(width) = field.place else { return None };
+    if !field.is_inline_bytes() || constant.len() > width - INLINE_LEN {
         return None;
     }
     let ir = row.ir;
     unsafe {
-        let mut padded = vec![0; n];
-        padded[..literal.len()].copy_from_slice(literal.as_bytes());
-        let global = ir.constant_bytes(&padded);
+        let (bytes, len) = left.emit_string(row);
+        let n = ir.const_i64(constant.len() as u64);
         let (memcmp, memcmp_type) = memcmp(ir);
-        Some(ir.call(memcmp_type, memcmp, &[row.address(*c), global, ir.const_i64(n as u64)]))
+        let order = ir.call(memcmp_type, memcmp, &[bytes, ir.constant_bytes(constant), n]);
+        let int = |n: i32| ir.const_int(ir.i32, u64::from(n.cast_unsigned()));
+        let is_shorter = ir.icmp(LLVMIntPredicate::LLVMIntULT, len, n);
+        let is_longer = ir.icmp(LLVMIntPredicate::LLVMIntUGT, len, n);
+        let by_length = ir.select(is_shorter, int(-1), ir.select(is_longer, int(1), int(0)));
+        let is_tie = ir.icmp(LLVMIntPredicate::LLVMIntEQ, order, int(0));
+        Some(ir.select(is_tie, by_length, order))
     }
 }
 

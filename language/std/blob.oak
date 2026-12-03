@@ -1,0 +1,4 @@
+// Blobs: the functions of bytes.
+
+/// The length of a blob, in bytes.
+FUNCTION length(b blob) -> i64;

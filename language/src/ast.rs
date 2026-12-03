@@ -178,11 +178,17 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
         [name, column_type, _delta] => (name, column_type, true),
         _ => malformed(NonTerminal::ColumnDef),
     };
-    // `ColumnType ::= DataType | TEXT ( DecimalLiteral ) [ INLINE ]`
+    // `ColumnType ::= DataType | TEXT ( DecimalLiteral ) [ INLINE ] | BLOB ( DecimalLiteral ) [ INLINE ]`
     let column_type = match children(column_type, NonTerminal::ColumnType) {
         [data_type] => ColumnType::Normal(build_data_type(data_type)),
-        [_text, _lparen, SyntaxTree::Leaf(limit), _rparen, inline @ ..] => {
-            ColumnType::LimitedText { limit: text_limit(limit)?, inline: !inline.is_empty() }
+        [SyntaxTree::Leaf(keyword), _lparen, SyntaxTree::Leaf(limit), _rparen, inline @ ..] => {
+            let data_type = match keyword.token {
+                Token::TypeText => DataType::Text,
+                Token::TypeBlob => DataType::Blob,
+                _ => malformed(NonTerminal::ColumnType),
+            };
+            let limit = limit_of(data_type, limit)?;
+            ColumnType::Limited { data_type, limit, inline: !inline.is_empty() }
         }
         _ => malformed(NonTerminal::ColumnType),
     };
@@ -190,7 +196,7 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
 }
 
 /// `DataType ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT`
-/// `           | TIME ( TimeUnitName )`
+/// `           | BLOB | TIME ( TimeUnitName )`
 fn build_data_type(node: &SyntaxTree) -> DataType {
     match children(node, NonTerminal::DataType) {
         [SyntaxTree::Leaf(keyword)] => match keyword.token {
@@ -206,6 +212,7 @@ fn build_data_type(node: &SyntaxTree) -> DataType {
             Token::TypeF64 => DataType::F64,
             Token::TypeBool => DataType::Bool,
             Token::TypeText => DataType::Text,
+            Token::TypeBlob => DataType::Blob,
             _ => malformed(NonTerminal::DataType),
         },
         [_time, _lparen, unit, _rparen] => DataType::Time(time_unit_name(unit)),
@@ -213,17 +220,18 @@ fn build_data_type(node: &SyntaxTree) -> DataType {
     }
 }
 
-/// The limit of a `TEXT(n)` column, in bytes.
+/// The limit of a `TEXT(n)` or `BLOB(n)` column, of `data_type`, in bytes.
 ///
 /// # Errors
 /// If it isn't a whole number from 1 that fits in a `u32`.
-fn text_limit<'t>(limit: &LocatedToken<'t>) -> Result<NonZeroU32, Error<'t>> {
+fn limit_of<'t>(data_type: DataType, limit: &LocatedToken<'t>) -> Result<NonZeroU32, Error<'t>> {
     limit.text.as_str().parse().map_err(|_| {
         Error::new(
             ErrorKind::Syntax,
             limit.text,
             format!(
-                "TEXT({}): the limit must be a whole number of bytes, from 1 to {}",
+                "{}({}): the limit must be a whole number of bytes, from 1 to {}",
+                data_type.to_string().to_uppercase(),
                 limit.text,
                 u32::MAX
             ),

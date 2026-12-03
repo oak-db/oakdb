@@ -23,9 +23,11 @@ pub enum Value {
         unit: TimeUnit,
     },
     Text(String),
+    Blob(Vec<u8>),
 }
 
-/// A `Value` that borrows a variable-sized value (`TEXT`'s string) instead of owning it.
+/// A `Value` that borrows a variable-sized value (a `TEXT`'s string, a `BLOB`'s bytes) instead of
+/// owning it.
 #[derive(Debug, Clone, Copy)]
 pub enum ValueRef<'a> {
     I8(i8),
@@ -41,6 +43,7 @@ pub enum ValueRef<'a> {
     Bool(bool),
     Time { time: u64, unit: TimeUnit },
     Text(&'a str),
+    Blob(&'a [u8]),
 }
 
 impl Value {
@@ -65,6 +68,7 @@ impl Value {
             Value::Bool(x) => ValueRef::Bool(*x),
             Value::Time { time, unit } => ValueRef::Time { time: *time, unit: *unit },
             Value::Text(text) => ValueRef::Text(text),
+            Value::Blob(bytes) => ValueRef::Blob(bytes),
         }
     }
 }
@@ -86,6 +90,7 @@ impl ValueRef<'_> {
             ValueRef::Bool(_) => DataType::Bool,
             ValueRef::Time { unit, .. } => DataType::Time(unit),
             ValueRef::Text(_) => DataType::Text,
+            ValueRef::Blob(_) => DataType::Blob,
         }
     }
 }
@@ -111,8 +116,8 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
-/// Copies a borrowed value into an owned one. A variable-sized value, such as a `TEXT`'s string, is
-/// cloned.
+/// Copies a borrowed value into an owned one. A variable-sized value, a `TEXT`'s string or a
+/// `BLOB`'s bytes, is cloned.
 impl From<ValueRef<'_>> for Value {
     fn from(value: ValueRef<'_>) -> Self {
         match value {
@@ -129,6 +134,7 @@ impl From<ValueRef<'_>> for Value {
             ValueRef::Bool(x) => Value::Bool(x),
             ValueRef::Time { time, unit } => Value::Time { time, unit },
             ValueRef::Text(text) => Value::Text(text.to_string()),
+            ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
         }
     }
 }
@@ -158,6 +164,7 @@ impl Ord for ValueRef<'_> {
                 a.cmp(b)
             }
             (ValueRef::Text(a), ValueRef::Text(b)) => a.cmp(b),
+            (ValueRef::Blob(a), ValueRef::Blob(b)) => a.cmp(b),
             _ => panic!("compared a {} with a {}", self.data_type(), other.data_type()),
         }
     }

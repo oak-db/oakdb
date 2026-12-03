@@ -13,6 +13,7 @@
 mod aggregate;
 mod arithmetic;
 mod bits;
+mod blob;
 mod calendar;
 mod cast;
 mod compare;
@@ -104,6 +105,7 @@ fn native(name: &str, signature: &Signature) -> Option<&'static dyn Function> {
         ("logical_or", [_, _]) => &logic::Or,
         ("logical_not", [_]) => &logic::Not,
         ("strlen", [_]) => &text::Strlen,
+        ("length", [_]) => &blob::Length,
         ("year", [Time(_)]) => &calendar::Year,
         ("month", [Time(_)]) => &calendar::Month,
         ("day", [Time(_)]) => &calendar::Day,

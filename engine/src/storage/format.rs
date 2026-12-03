@@ -33,12 +33,15 @@ const TIME_UNITS: [TimeUnit; 7] = [
 ];
 
 // The codes of the other types, after the number types'. A `TIME`'s is followed by its unit's. A
-// column's `TEXT(n) INLINE` or `TEXT(n)` is followed by its `n`.
+// column's `TEXT(n) INLINE`, `TEXT(n)`, `BLOB(n) INLINE` or `BLOB(n)` is followed by its `n`.
 const BOOL: u8 = 10;
 const TIME: u8 = 11;
 const TEXT: u8 = 12;
 const INLINE_TEXT: u8 = 13;
 const LIMITED_TEXT: u8 = 14;
+const BLOB: u8 = 15;
+const INLINE_BLOB: u8 = 16;
+const LIMITED_BLOB: u8 = 17;
 
 /// The code of `of`: its place in `codes`.
 fn code<T: PartialEq + Copy>(codes: &[T], of: T) -> u8 {
@@ -83,8 +86,13 @@ impl Writer {
     pub fn column(&mut self, column: &ColumnSchema) {
         self.string(&column.name);
         match column.column_type {
-            ColumnType::LimitedText { limit, inline } => {
-                self.u8(if inline { INLINE_TEXT } else { LIMITED_TEXT });
+            ColumnType::Limited { data_type, limit, inline } => {
+                self.u8(match (data_type, inline) {
+                    (DataType::Blob, true) => INLINE_BLOB,
+                    (DataType::Blob, false) => LIMITED_BLOB,
+                    (_, true) => INLINE_TEXT,
+                    (_, false) => LIMITED_TEXT,
+                });
                 self.u32(limit.get());
             }
             ColumnType::Normal(DataType::Bool) => self.u8(BOOL),
@@ -93,6 +101,7 @@ impl Writer {
                 self.u8(code(&TIME_UNITS, unit));
             }
             ColumnType::Normal(DataType::Text) => self.u8(TEXT),
+            ColumnType::Normal(DataType::Blob) => self.u8(BLOB),
             ColumnType::Normal(number_type) => self.u8(code(&NUMBER_TYPES, number_type)),
         }
         self.u8(u8::from(column.delta));
@@ -193,10 +202,17 @@ impl<'a> Reader<'a> {
                 ColumnType::Normal(DataType::Time(unit))
             }
             TEXT => ColumnType::Normal(DataType::Text),
-            code @ (INLINE_TEXT | LIMITED_TEXT) => {
+            BLOB => ColumnType::Normal(DataType::Blob),
+            code @ (INLINE_TEXT | LIMITED_TEXT | INLINE_BLOB | LIMITED_BLOB) => {
                 let limit = NonZeroU32::new(self.u32()?)
-                    .ok_or_else(|| self.corrupt("a TEXT's limit is 0 bytes"))?;
-                ColumnType::LimitedText { limit, inline: code == INLINE_TEXT }
+                    .ok_or_else(|| self.corrupt("a limit is 0 bytes"))?;
+                let blob = matches!(code, INLINE_BLOB | LIMITED_BLOB);
+                let data_type = if blob { DataType::Blob } else { DataType::Text };
+                ColumnType::Limited {
+                    data_type,
+                    limit,
+                    inline: matches!(code, INLINE_TEXT | INLINE_BLOB),
+                }
             }
             code => return Err(self.corrupt(&format!("no type is {code}"))),
         };

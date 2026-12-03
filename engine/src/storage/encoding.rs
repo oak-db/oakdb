@@ -3,7 +3,7 @@
 
 use super::{Entry, Record};
 use crate::jit::layout::{self, Field, Place};
-use crate::row::{DataType, Value};
+use crate::row::{self, DataType, Value};
 use std::io;
 use std::mem::size_of;
 
@@ -53,24 +53,28 @@ pub(super) fn write_entries(
     }
 }
 
-/// Whether `check_field` has anything to check in `field`: a referenced field, or an inline `TEXT`.
+/// Whether `check_field` has anything to check in `field`: a referenced field, or an inline `TEXT`
+/// or `BLOB`.
 pub(super) fn needs_check(field: Field) -> bool {
-    field.place == Place::Referenced || field.data_type == DataType::Text
+    field.place == Place::Referenced || field.is_inline_bytes()
 }
 
 /// Checks a field read from disk, at the start of `bytes`, if `needs_check`. On disk, a referenced
 /// field is two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's
-/// pointed at its bytes instead (see `jit::layout`). A `TEXT`'s bytes must be UTF-8.
+/// pointed at its bytes instead (see `jit::layout`). An inline `TEXT` or `BLOB` must be no longer
+/// than its field, and a `TEXT`'s bytes must be UTF-8.
 pub(super) fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
     let is_text = field.data_type == DataType::Text;
     match field.place {
-        Place::Inline(n) if is_text => {
-            let bytes = &bytes[..n];
-            let inline = layout::inline_text(bytes);
-            if bytes[inline.len()..].iter().any(|&b| b != 0) {
-                return Err(corrupt("an inline TEXT has bytes after its padding"));
+        Place::Inline(n) if field.is_inline_bytes() => {
+            let len = u32::from_le_bytes(bytes[..row::INLINE_LEN].try_into().expect("a u32"));
+            if len as usize > n - row::INLINE_LEN {
+                return Err(corrupt("an inline value is longer than its field"));
             }
-            std::str::from_utf8(inline).map_err(|_| corrupt("an inline TEXT isn't UTF-8"))?;
+            if is_text {
+                std::str::from_utf8(row::inline_bytes(&bytes[..n]))
+                    .map_err(|_| corrupt("an inline TEXT isn't UTF-8"))?;
+            }
         }
         Place::Inline(_) => {}
         Place::Referenced => {
@@ -97,14 +101,18 @@ pub(super) fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> 
 /// offset of its bytes in `strings`, where the bytes are appended, and how many they are.
 pub(super) fn encode_field(value: &Value, field: Field, bytes: &mut [u8], strings: &mut Vec<u8>) {
     match (value, field.place) {
-        (Value::Text(text), Place::Referenced) => {
-            bytes[..size_of::<u64>()].copy_from_slice(&(strings.len() as u64).to_le_bytes());
-            bytes[size_of::<u64>()..2 * size_of::<u64>()]
-                .copy_from_slice(&(text.len() as u64).to_le_bytes());
-            strings.extend_from_slice(text.as_bytes());
-        }
+        (Value::Text(text), Place::Referenced) => encode_reference(text.as_bytes(), bytes, strings),
+        (Value::Blob(blob), Place::Referenced) => encode_reference(blob, bytes, strings),
         _ => layout::write(value, field, bytes),
     }
+}
+
+/// Writes a referenced `value` for disk (see `encode_field`).
+fn encode_reference(value: &[u8], bytes: &mut [u8], strings: &mut Vec<u8>) {
+    bytes[..size_of::<u64>()].copy_from_slice(&(strings.len() as u64).to_le_bytes());
+    bytes[size_of::<u64>()..2 * size_of::<u64>()]
+        .copy_from_slice(&(value.len() as u64).to_le_bytes());
+    strings.extend_from_slice(value);
 }
 
 /// Replaces each of `numbers` (offset, width) in `rows` (structs of `size` bytes) with its
