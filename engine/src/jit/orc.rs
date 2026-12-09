@@ -1,6 +1,7 @@
 //! Turning a query's IR into native code with LLVM's ORC JIT, and running it over a batch.
 
 use super::Query;
+use super::arena::Arena;
 use super::expr::passed;
 use super::layout::Layout;
 use super::machine::{TargetMachine, check};
@@ -47,6 +48,8 @@ pub(super) struct Compiled {
     columnar: bool,
     /// The layout of each output row, or of the accumulators.
     output: Layout,
+    /// Boxed, as the loop is handed its address.
+    arena: Box<Arena>,
 }
 
 // SAFETY: the JIT is only touched to dispose of it, and the compiled function only reads and writes
@@ -77,8 +80,13 @@ impl Compiled {
                     return Err(e);
                 }
             };
-            let compiled =
-                Compiled { jit, function, columnar: query.columnar, output: layouts.output };
+            let compiled = Compiled {
+                jit,
+                function,
+                columnar: query.columnar,
+                output: layouts.output,
+                arena: Box::default(),
+            };
             Ok((compiled, layouts.key))
         }
     }
@@ -100,7 +108,7 @@ impl Compiled {
     ///
     /// # Safety
     /// `batch` must match the query's input, and `out` must be big enough for the query's output.
-    pub unsafe fn run(&self, batch: Batch, out: *mut u8) -> Result<usize, EvaluationError> {
+    pub unsafe fn run(&mut self, batch: Batch, out: *mut u8) -> Result<usize, EvaluationError> {
         assert_eq!(
             matches!(batch, Batch::Columns { .. }),
             self.columnar,
@@ -110,8 +118,10 @@ impl Compiled {
             Batch::Rows(rows) => rows,
             Batch::Columns { pointers, .. } => pointers,
         };
-        // SAFETY: the caller vouches for the batch and for `out`.
-        let result = unsafe { (self.function)(pointers.as_ptr(), batch.len() as u64, out) };
+        self.arena.reset();
+        let arena: *mut Arena = &raw mut *self.arena;
+        // SAFETY: the caller vouches for the batch and for `out`, and the arena is the loop's own.
+        let result = unsafe { (self.function)(pointers.as_ptr(), batch.len() as u64, out, arena) };
         passed(result)
     }
 }

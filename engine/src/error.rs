@@ -1,6 +1,7 @@
 //! Why a statement or an insert failed, as the engine replies with it.
 
 use crate::interpreter::MAX_RESULT_BYTES;
+use crate::jit::arena::{MAX_BATCH, MAX_VALUE};
 use api::engine::v1::{self as proto, ErrorCode};
 use language::ErrorKind;
 use std::fmt;
@@ -37,7 +38,9 @@ impl ExecuteError {
     pub fn evaluation(error: EvaluationError, message: String) -> Self {
         let code = match error {
             EvaluationError::OutOfRange => ErrorCode::OutOfRange,
-            EvaluationError::DivisionByZero | EvaluationError::NotADate => ErrorCode::Invalid,
+            EvaluationError::DivisionByZero
+            | EvaluationError::NotADate
+            | EvaluationError::TooLarge => ErrorCode::Invalid,
         };
         ExecuteError::new(code, message)
     }
@@ -92,6 +95,8 @@ pub enum EvaluationError {
     OutOfRange,
     /// `date`'s text isn't a date its `TIME`'s unit holds.
     NotADate,
+    /// A computed TEXT or BLOB passed the arena's limits.
+    TooLarge,
 }
 
 impl fmt::Display for EvaluationError {
@@ -99,6 +104,13 @@ impl fmt::Display for EvaluationError {
         match self {
             EvaluationError::DivisionByZero => write!(f, "division by zero"),
             EvaluationError::OutOfRange => write!(f, "a value is out of range for its type"),
+            EvaluationError::TooLarge => write!(
+                f,
+                "the query's computed TEXT or BLOB values are too large: one may take {} MB, and those \
+                 computed at once {} MB",
+                MAX_VALUE >> 20,
+                MAX_BATCH >> 20
+            ),
             EvaluationError::NotADate => write!(
                 f,
                 "it isn't a date its TIME holds: one is written 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM' \

@@ -21,7 +21,7 @@ use llvm_sys::core::{
     LLVMInt8TypeInContext, LLVMInt16TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext,
     LLVMIntrinsicGetType, LLVMLookupIntrinsicID, LLVMModuleCreateWithNameInContext,
     LLVMPointerTypeInContext, LLVMSetAlignment, LLVMSetGlobalConstant, LLVMSetInitializer,
-    LLVMSetLinkage, LLVMStructTypeInContext, LLVMTypeOf,
+    LLVMSetLinkage, LLVMStructTypeInContext, LLVMTypeOf, LLVMVoidTypeInContext,
 };
 use llvm_sys::prelude::{LLVMBuilderRef, LLVMContextRef, LLVMModuleRef, LLVMTypeRef, LLVMValueRef};
 use llvm_sys::{LLVMIntPredicate, LLVMLinkage, LLVMOpcode, LLVMRealPredicate};
@@ -69,6 +69,8 @@ pub(crate) struct Ir {
     pub float: LLVMTypeRef,
     pub double: LLVMTypeRef,
     pub pointer: LLVMTypeRef,
+    /// What a function that returns nothing returns.
+    pub void: LLVMTypeRef,
 }
 
 /// Emits `left op right`, for each instruction listed.
@@ -98,6 +100,7 @@ impl Ir {
                 float: LLVMFloatTypeInContext(context),
                 double: LLVMDoubleTypeInContext(context),
                 pointer: LLVMPointerTypeInContext(context, 0),
+                void: LLVMVoidTypeInContext(context),
             }
         }
     }

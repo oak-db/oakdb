@@ -17,6 +17,7 @@ mod blob;
 mod calendar;
 mod cast;
 mod compare;
+mod hex;
 mod logic;
 mod math;
 mod number;
@@ -106,6 +107,8 @@ fn native(name: &str, signature: &Signature) -> Option<&'static dyn Function> {
         ("logical_not", [_]) => &logic::Not,
         ("strlen", [_]) => &text::Strlen,
         ("length", [_]) => &blob::Length,
+        ("hex", [DataType::Blob]) => &hex::Hex,
+        ("hex", [_]) => &hex::HexInteger,
         ("year", [Time(_)]) => &calendar::Year,
         ("month", [Time(_)]) => &calendar::Month,
         ("day", [Time(_)]) => &calendar::Day,
