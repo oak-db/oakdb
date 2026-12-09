@@ -2,3 +2,9 @@
 
 /// The length of a string, in bytes.
 FUNCTION strlen(s text) -> i64;
+
+/// A BLOB in hex, two digits a byte: '0x00ff'.
+FUNCTION hex(b blob) -> text;
+
+/// An integer in hex: hex(255) is '0xff', hex(-1) is '-0x1'.
+FUNCTION hex<I: integer>(n I) -> text;

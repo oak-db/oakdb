@@ -4,11 +4,13 @@
 //! - `layout`: how rows sit in memory.
 //! - `query`: emits the loop; `ir` has the IR helpers, and `expr` emits the values.
 //! - `rows`, `aggregate`, `groups`: each kind of output, and reading it back.
+//! - `arena`: memory for the strings the loop computes.
 //! - `machine`: optimises for this CPU and prints assembly; `orc`: loads and runs the code.
 //!
 //! IR-emitting functions are named `emit_*`.
 
 mod aggregate;
+pub(crate) mod arena;
 pub(crate) mod expr;
 mod groups;
 pub(crate) mod ir;

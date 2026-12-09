@@ -1,5 +1,6 @@
 //! The row the loop is on, the values it computes from it, and the errors computing them raises.
 
+use super::arena::{self, Arena};
 use super::ir::Ir;
 use super::layout::{self, Field};
 use crate::error::EvaluationError;
@@ -9,7 +10,8 @@ use crate::jit::Input;
 use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::Signature;
 use llvm_sys::core::{
-    LLVMAddFunction, LLVMAppendBasicBlockInContext, LLVMBuildRet, LLVMGetInsertBlock,
+    LLVMAddFunction, LLVMAddIncoming, LLVMAppendBasicBlockInContext, LLVMBuildBr, LLVMBuildCondBr,
+    LLVMBuildPhi, LLVMBuildRet, LLVMConstNull, LLVMGetBasicBlockParent, LLVMGetInsertBlock,
     LLVMGetNamedFunction, LLVMGetParam, LLVMPositionBuilderAtEnd, LLVMSetLinkage,
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
@@ -31,6 +33,8 @@ pub(crate) struct RowContext<'a> {
     pub parameters: &'a [LLVMValueRef],
     /// The bodies of the functions the values call that have one.
     pub bodies: &'a Bodies,
+    /// The loop's `Arena`.
+    pub arena: LLVMValueRef,
 }
 
 /// Where a row's fields are.
@@ -128,9 +132,50 @@ impl Emit for Expr {
     }
 }
 
+/// Emits a computed TEXT or BLOB of at most `max` bytes: `write(dest)` emits the bytes and returns
+/// how many it wrote. Past the arena's limits, it raises `TooLarge` and is an empty string.
+pub(crate) unsafe fn emit_computed(
+    row: &RowContext,
+    max: LLVMValueRef,
+    write: impl FnOnce(LLVMValueRef) -> LLVMValueRef,
+) -> LLVMValueRef {
+    let ir = row.ir;
+    unsafe {
+        let reserve = arena::arena_reserve as unsafe extern "C" fn(*mut Arena, u64) -> *mut u8;
+        let params = [ir.pointer, ir.i64];
+        let dest = ir.call_native(reserve as usize, ir.pointer, &params, &[row.arena, max]);
+        let over = ir.icmp(LLVMIntPredicate::LLVMIntEQ, dest, LLVMConstNull(ir.pointer));
+        row.errors.raise(ir, EvaluationError::TooLarge, over);
+
+        let reserved = LLVMGetInsertBlock(ir.builder);
+        let function = LLVMGetBasicBlockParent(reserved);
+        let writing = LLVMAppendBasicBlockInContext(ir.context, function, c"write".as_ptr());
+        let computed = LLVMAppendBasicBlockInContext(ir.context, function, c"computed".as_ptr());
+        LLVMBuildCondBr(ir.builder, over, computed, writing);
+
+        LLVMPositionBuilderAtEnd(ir.builder, writing);
+        let written = write(dest);
+        let commit = arena::arena_commit as unsafe extern "C" fn(*mut Arena, u64);
+        ir.call_native(commit as usize, ir.void, &params, &[row.arena, written]);
+        // `write` may branch, so the bytes may be written by a later block than `writing`.
+        let written_from = LLVMGetInsertBlock(ir.builder);
+        LLVMBuildBr(ir.builder, computed);
+
+        LLVMPositionBuilderAtEnd(ir.builder, computed);
+        let pointer = LLVMBuildPhi(ir.builder, ir.pointer, c"".as_ptr());
+        let mut pointers = [ir.constant_bytes(b""), dest];
+        let mut from = [reserved, written_from];
+        LLVMAddIncoming(pointer, pointers.as_mut_ptr(), from.as_mut_ptr(), 2);
+        let len = LLVMBuildPhi(ir.builder, ir.i64, c"".as_ptr());
+        let mut lens = [ir.const_i64(0), written];
+        LLVMAddIncoming(len, lens.as_mut_ptr(), from.as_mut_ptr(), 2);
+        ir.string(pointer, len)
+    }
+}
+
 /// Emits a call of the function `function` of `signature`, whose body is `body`, with `arguments`.
-/// The body is emitted once per module, as an internal function of the arguments and where to raise
-/// errors, which LLVM inlines where it pays.
+/// The body is emitted once per module, as an internal function of the arguments, where to raise
+/// errors, and the arena, which LLVM inlines where it pays.
 unsafe fn emit_call(
     row: &RowContext,
     function: &str,
@@ -145,7 +190,7 @@ unsafe fn emit_call(
             .parameters
             .iter()
             .map(|p| field_type(p.data_type))
-            .chain([ir.pointer])
+            .chain([ir.pointer, ir.pointer])
             .collect();
         let function_type = ir.function_type(field_type(signature.result), &parameters);
         let name = CString::new(format!("{function}{signature:?}")).expect("a name has no NUL");
@@ -167,6 +212,7 @@ unsafe fn emit_call(
                 errors: &errors,
                 slots: &[],
                 parameters: &values,
+                arena: LLVMGetParam(callee, n + 1),
                 ..*row
             };
             LLVMBuildRet(ir.builder, body.emit(&in_body));
@@ -174,7 +220,7 @@ unsafe fn emit_call(
         }
         let mut values: Vec<LLVMValueRef> =
             arguments.iter().map(|argument| argument.emit(row)).collect();
-        values.push(row.errors.flags);
+        values.extend([row.errors.flags, row.arena]);
         ir.call(function_type, callee, &values)
     }
 }
@@ -210,6 +256,7 @@ pub(super) fn mark_columns(expr: &Expr, read: &mut [bool]) {
 /// Bits of the loop's error flags.
 const OUT_OF_RANGE: u64 = 1;
 const DIVISION_BY_ZERO: u64 = 2;
+const TOO_LARGE: u64 = 4;
 
 /// Marks what the loop returns as error flags, not a row count; no batch has this many rows.
 const FAILED: u64 = 1 << 63;
@@ -219,6 +266,7 @@ fn flag(error: EvaluationError) -> u64 {
     match error {
         EvaluationError::OutOfRange => OUT_OF_RANGE,
         EvaluationError::DivisionByZero => DIVISION_BY_ZERO,
+        EvaluationError::TooLarge => TOO_LARGE,
         EvaluationError::NotADate => {
             unreachable!("a date is computed before the loop (see `fold`)")
         }
@@ -264,12 +312,15 @@ impl Errors {
 /// Reads what the loop returned, as `Errors::result` emitted it: how many rows passed.
 ///
 /// # Errors
-/// If computing the batch's values failed: a division by zero, or a result out of range.
+/// If computing the batch's values failed: a division by zero, a computed string too large, or a
+/// result out of range.
 pub(super) fn passed(result: u64) -> Result<usize, EvaluationError> {
     if result & FAILED == 0 {
         Ok(usize::try_from(result).expect("at most a batch's rows pass"))
     } else if result & DIVISION_BY_ZERO != 0 {
         Err(EvaluationError::DivisionByZero)
+    } else if result & TOO_LARGE != 0 {
+        Err(EvaluationError::TooLarge)
     } else {
         Err(EvaluationError::OutOfRange)
     }

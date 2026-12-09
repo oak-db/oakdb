@@ -1,6 +1,7 @@
 //! The loop a query compiles to.
 
 use super::aggregate;
+use super::arena::Arena;
 use super::expr::{Emit, value_types};
 use super::expr::{Errors, RowAccess, RowContext};
 use super::groups;
@@ -26,7 +27,7 @@ use std::ptr;
 /// The compiled loop, as `build` emits it: over `input`, which is what `Batch` lists for the query's
 /// kind of batch.
 pub(super) type QueryFn =
-    unsafe extern "C" fn(input: *const *const u8, len: u64, out: *mut u8) -> u64;
+    unsafe extern "C" fn(input: *const *const u8, len: u64, out: *mut u8, arena: *mut Arena) -> u64;
 
 /// The name `build` gives the loop's function.
 pub(super) const QUERY_SYMBOL: &CStr = c"query";
@@ -136,15 +137,17 @@ unsafe fn emit_loop(
     key_type: Option<LLVMTypeRef>,
 ) {
     unsafe {
-        let function_type = ir.function_type(ir.i64, &[ir.pointer, ir.i64, ir.pointer]);
+        let function_type = ir.function_type(ir.i64, &[ir.pointer, ir.i64, ir.pointer, ir.pointer]);
         let function = LLVMAddFunction(ir.module, QUERY_SYMBOL.as_ptr(), function_type);
         // `out` never overlaps the input, so mark it `noalias`: LLVM then doesn't load values again
         // after a store to it. Not for groups, whose accumulators come from `group`.
         if !matches!(query.output, Output::Groups { .. }) {
             ir.add_attribute(function, 3, c"noalias");
         }
+        ir.add_attribute(function, 4, c"noalias");
         let (pointers, len, out) =
             (LLVMGetParam(function, 0), LLVMGetParam(function, 1), LLVMGetParam(function, 2));
+        let arena = LLVMGetParam(function, 3);
 
         let block =
             |name: &CStr| LLVMAppendBasicBlockInContext(ir.context, function, name.as_ptr());
@@ -181,6 +184,7 @@ unsafe fn emit_loop(
             slots: &[],
             parameters: &[],
             bodies: query.bodies,
+            arena,
         };
         let selected = match query.filter {
             None => ir.const_int(ir.i1, 1),
@@ -193,6 +197,8 @@ unsafe fn emit_loop(
             None => selected,
             Some(is_deleted) => ir.and(selected, ir.not(is_deleted)),
         };
+        // The filter may branch, so it can end in a later block than `body`.
+        let tested = LLVMGetInsertBlock(ir.builder);
         LLVMBuildCondBr(ir.builder, keep, pass, next);
 
         // pass: copy the projected fields to `out[k]`, or update the accumulators: the locals, or
@@ -218,7 +224,7 @@ unsafe fn emit_loop(
         // next: advance to row `i + 1`, or stop after the last row.
         LLVMPositionBuilderAtEnd(ir.builder, next);
         let k_next = LLVMBuildPhi(ir.builder, ir.i64, c"".as_ptr());
-        add_incoming(k_next, [(k, body), (k_passed, passed_from)]);
+        add_incoming(k_next, [(k, tested), (k_passed, passed_from)]);
         let i_next = ir.add(i, ir.const_i64(1));
         let done = ir.icmp(LLVMIntPredicate::LLVMIntEQ, i_next, len);
         LLVMBuildCondBr(ir.builder, done, exit, body);

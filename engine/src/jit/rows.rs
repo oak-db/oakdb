@@ -48,8 +48,8 @@ impl RowQuery {
     /// The rows the last `run` wrote, in order.
     ///
     /// # Safety
-    /// The batch that `run` read must still be alive: a string field points into the row it was
-    /// copied from, or that row's text.
+    /// The batch that `run` read must still be alive, and `run` not called again: a string field
+    /// points into the row it was copied from, that row's text, or the arena for a computed one.
     pub unsafe fn rows(&self) -> impl Iterator<Item = OutRow<'_>> {
         let output = self.compiled.output();
         self.out.chunks(output.size).take(self.passed).map(|bytes| OutRow {
@@ -71,7 +71,8 @@ impl<'a> OutRow<'a> {
     /// The row's values, in order.
     ///
     /// # Safety
-    /// As `RowQuery::rows`: the batch the row was written from must still be alive.
+    /// As `RowQuery::rows`: the batch the row was written from must still be alive, and `run` not
+    /// called again.
     pub unsafe fn values(&self) -> impl Iterator<Item = ValueRef<'a>> {
         let (bytes, fields) = (self.bytes, self.types.iter().zip(&self.layout.offsets));
         // SAFETY: the caller vouches for the strings.
