@@ -12,7 +12,7 @@ pub(super) async fn show_tables(state: &EngineState) -> proto::RowSet {
         .tables()
         .await
         .into_iter()
-        .map(|(name, storage)| Row(vec![Value::Text(name), Value::Text(storage.to_string())]))
+        .map(|(name, storage)| Row(Box::new([Value::Text(name), Value::Text(storage.to_string())])))
         .collect();
     output::row_set(&text_columns(&["name", "storage"]), &rows)
 }
@@ -31,12 +31,12 @@ pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            Row(vec![
+            Row(Box::new([
                 Value::Text(c.name.clone()),
                 Value::Text(c.column_type.to_string()),
                 Value::Bool(i == schema.key_index()),
                 Value::Bool(c.delta),
-            ])
+            ]))
         })
         .collect();
     output::row_set(&columns, &rows)
@@ -48,12 +48,12 @@ pub(super) fn show_functions(functions: &[(String, Overloads)]) -> proto::RowSet
     let rows: Vec<Row> = functions
         .iter()
         .map(|(name, overloads)| {
-            Row(vec![
+            Row(Box::new([
                 Value::Text(name.clone()),
                 Value::Text(overloads.kind().to_string()),
                 Value::Text(overloads.origin().to_string()),
                 Value::Text(overloads.descriptions()[0].doc.clone().unwrap_or_default()),
-            ])
+            ]))
         })
         .collect();
     output::row_set(&text_columns(&["name", "kind", "source", "doc"]), &rows)
@@ -66,11 +66,11 @@ pub(super) fn describe_function(overloads: &Overloads) -> proto::RowSet {
         .descriptions()
         .into_iter()
         .map(|description| {
-            Row(vec![
+            Row(Box::new([
                 Value::Text(description.text.clone()),
                 Value::Text(overloads.origin().to_string()),
                 Value::Text(description.doc.clone().unwrap_or_default()),
-            ])
+            ]))
         })
         .collect();
     output::row_set(&text_columns(&["declaration", "source", "doc"]), &rows)

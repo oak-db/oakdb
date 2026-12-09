@@ -5,7 +5,7 @@ pub use language::value::{Value, ValueRef};
 
 /// One table row's values, in the table's declared column order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Row(pub Vec<Value>);
+pub struct Row(pub Box<[Value]>);
 
 impl Row {
     #[must_use]
