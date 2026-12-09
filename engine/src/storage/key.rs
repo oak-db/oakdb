@@ -1,72 +1,85 @@
-//! Keys as bytes in the keys' order: comparing two keys' bytes gives what comparing the keys does.
-//! The manifest stores each sstable's smallest and largest keys this way, cut short (see `bound`),
-//! so a long key doesn't make the manifest long.
+//! An sstable's first and last keys, as the manifest keeps them, and how keys compare with them.
 //!
-//! | Type                   | Bytes                                                        |
-//! |------------------------|--------------------------------------------------------------|
-//! | unsigned, `TIME`       | big-endian                                                   |
-//! | signed                 | big-endian, sign bit flipped                                 |
-//! | float                  | its bits big-endian: positive, sign bit flipped; negative,   |
-//! |                        | every bit flipped (the order of `total_cmp`)                 |
-//! | `BOOL`                 | 0 or 1                                                       |
-//! | `TEXT`                 | its UTF-8, as it is                                          |
-//! | `BLOB`                 | its bytes, as they are                                       |
-//!
-//! A key is one column, so a `TEXT` or `BLOB` needs no end. A key of several columns would have to
-//! end each but the last, so the next column's bytes don't read as more of it.
+//! A bound is a key's values, in the key's order. A long `TEXT` or `BLOB` is cut short, so a long
+//! key doesn't make the manifest long: the cut value stands for any value that starts with it, and
+//! the values after it are left out. A comparison with a bound can then tie where the keys
+//! differ, never put them the wrong way round, so a scan may read an sstable it could have skipped,
+//! never skip one it needs.
 
-use crate::row::ValueRef;
+use crate::row::{Value, ValueRef};
+use std::cmp::Ordering;
 
-/// The most bytes a bound keeps.
-const MAX_BOUND: usize = 64;
+/// The most bytes a `TEXT` or `BLOB` in a bound keeps.
+const MAX_CUT: usize = 64;
 
-/// `key`'s bytes cut to their first `MAX_BOUND`, as the manifest stores them. Cutting keeps order:
-/// `a <= b` means `cut(a) <= cut(b)`. So no key comes before its sstable's smallest key cut, and
-/// no key cut comes after its largest key cut.
-pub(super) fn bound(key: ValueRef<'_>) -> Vec<u8> {
-    cut(encode(key, &mut [0; 8])).to_vec()
+/// A key as the manifest keeps it (see the module's doc).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Bound {
+    /// The key's values, in the key's order, up to and including a cut one.
+    values: Vec<Value>,
+    /// Whether the last of `values` was cut.
+    cut: bool,
 }
 
-/// The first `MAX_BOUND` of `bytes`.
-fn cut(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.len().min(MAX_BOUND)]
+impl Bound {
+    /// The bound of `key`, a key's values in the key's order.
+    pub(super) fn of<'a>(key: impl IntoIterator<Item = ValueRef<'a>>) -> Bound {
+        let mut values = Vec::new();
+        for value in key {
+            let (value, cut) = match value {
+                ValueRef::Text(text) if text.len() > MAX_CUT => {
+                    (Value::Text(text[..text.floor_char_boundary(MAX_CUT)].to_string()), true)
+                }
+                ValueRef::Blob(blob) if blob.len() > MAX_CUT => {
+                    (Value::Blob(blob[..MAX_CUT].to_vec()), true)
+                }
+                value => (Value::from(value), false),
+            };
+            values.push(value);
+            if cut {
+                return Bound { values, cut: true };
+            }
+        }
+        Bound { values, cut: false }
+    }
+
+    /// A bound as the manifest wrote it: `values`, the last of them `cut` or not.
+    pub(super) fn from_parts(values: Vec<Value>, cut: bool) -> Bound {
+        Bound { values, cut }
+    }
+
+    pub(super) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    /// How the bound compares with `key`, a key's values in the key's order, or its first few:
+    /// in the columns both have, `Equal` if they may be the same.
+    pub(super) fn compare<'a>(&self, key: impl IntoIterator<Item = ValueRef<'a>>) -> Ordering {
+        let last = self.values.len().saturating_sub(1);
+        for (i, (bound, key)) in self.values.iter().zip(key).enumerate() {
+            let ordering = match (bound, key) {
+                // A cut value stands for every value that starts with it.
+                (Value::Text(bound), ValueRef::Text(key)) if self.cut && i == last => {
+                    starts(bound.as_bytes(), key.as_bytes())
+                }
+                (Value::Blob(bound), ValueRef::Blob(key)) if self.cut && i == last => {
+                    starts(bound, key)
+                }
+                (bound, key) => bound.as_ref().cmp(&key),
+            };
+            if ordering.is_ne() {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    }
 }
 
-/// `key`'s bytes (see the module's doc): a number's written into `buffer`, which holds the widest
-/// (8 bytes), and a `TEXT`'s or `BLOB`'s are its own, so encoding allocates nothing.
-pub(super) fn encode<'a>(key: ValueRef<'a>, buffer: &'a mut [u8; 8]) -> &'a [u8] {
-    macro_rules! put {
-        ($big_endian:expr) => {{
-            let big_endian = $big_endian;
-            buffer[..big_endian.len()].copy_from_slice(&big_endian);
-            &buffer[..big_endian.len()]
-        }};
-    }
-    macro_rules! signed {
-        ($x:expr, $unsigned:ty) => {
-            put!(($x.cast_unsigned() ^ (1 << (<$unsigned>::BITS - 1))).to_be_bytes())
-        };
-    }
-    macro_rules! float {
-        ($x:expr, $unsigned:ty) => {{
-            let bits = $x.to_bits();
-            let sign: $unsigned = 1 << (<$unsigned>::BITS - 1);
-            put!((if bits & sign == 0 { bits ^ sign } else { !bits }).to_be_bytes())
-        }};
-    }
-    match key {
-        ValueRef::U8(x) => put!(x.to_be_bytes()),
-        ValueRef::U16(x) => put!(x.to_be_bytes()),
-        ValueRef::U32(x) => put!(x.to_be_bytes()),
-        ValueRef::U64(x) | ValueRef::Time { time: x, .. } => put!(x.to_be_bytes()),
-        ValueRef::I8(x) => signed!(x, u8),
-        ValueRef::I16(x) => signed!(x, u16),
-        ValueRef::I32(x) => signed!(x, u32),
-        ValueRef::I64(x) => signed!(x, u64),
-        ValueRef::F32(x) => float!(x, u32),
-        ValueRef::F64(x) => float!(x, u64),
-        ValueRef::Bool(x) => put!([u8::from(x)]),
-        ValueRef::Text(text) => text.as_bytes(),
-        ValueRef::Blob(blob) => blob,
-    }
+/// How `bound`, a cut value, compares with `key`: `Equal` if `key` starts with it.
+fn starts(bound: &[u8], key: &[u8]) -> Ordering {
+    bound.cmp(&key[..key.len().min(bound.len())])
 }
