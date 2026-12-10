@@ -3,10 +3,10 @@ use super::columns::{self, Columns};
 use super::compression::decompress;
 use super::format::{Reader, Writer};
 use super::key::Bound;
+use super::min_max::{self, MinMax};
 use super::rows;
 use super::scan::{MergedScan, Reads};
-use super::stats::ColumnStats;
-use super::{ColumnRange, Entry, KeyRange, Memtable, ObjectStore, Storage, TableSchema};
+use super::{Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
 use crate::jit::{self, layout::Layout};
 use crate::row::Value;
 use futures_util::future::try_join_all;
@@ -42,8 +42,8 @@ pub(super) struct SSTableEntry {
     /// Its first and last keys, cut short (see `key::Bound`).
     pub first_key: Bound,
     pub last_key: Bound,
-    /// Each column's least and greatest value (see `stats`).
-    pub stats: Vec<Option<ColumnStats>>,
+    /// Each column's least and greatest value (see `min_max`).
+    pub min_max: Vec<Option<MinMax>>,
     /// When it was flushed.
     pub created_at_unix_ms: u128,
     /// For a columnar sstable, each section's compressed length (see `storage::columns`), to fetch
@@ -150,8 +150,8 @@ impl TableStore {
             writer.u64(sstable.entry_count);
             sstable.first_key.write(&mut writer);
             sstable.last_key.write(&mut writer);
-            for stats in &sstable.stats {
-                ColumnStats::write(stats.as_ref(), &mut writer);
+            for min_max in &sstable.min_max {
+                min_max::write(min_max.as_ref(), &mut writer);
             }
             writer.u128(sstable.created_at_unix_ms);
             writer.len(sstable.sections.len());
@@ -181,10 +181,11 @@ impl TableStore {
         let entry_count = entries.len() as u64;
 
         // Encoding a large memtable takes seconds; keep it off the async worker.
-        let ((format_version, compressed, sections), stats) = tokio::task::block_in_place(|| {
-            let encoded = encode(&entries, &self.schema, &self.layout)?;
-            io::Result::Ok((encoded, ColumnStats::of(&entries, &self.schema)))
-        })?;
+        let ((format_version, compressed, sections), min_max) =
+            tokio::task::block_in_place(|| {
+                let encoded = encode(&entries, &self.schema, &self.layout)?;
+                io::Result::Ok((encoded, min_max::of(&entries, &self.schema)))
+            })?;
 
         // Held until the manifest lists the sstable, so `destroy` can't miss it.
         let mut sstables = self.sstables.lock().await;
@@ -207,7 +208,7 @@ impl TableStore {
             entry_count,
             first_key,
             last_key,
-            stats,
+            min_max,
             created_at_unix_ms,
             sections,
         });
@@ -220,8 +221,7 @@ impl TableStore {
     /// oldest first, in ascending key order, streaming rows as output. Only the columns `needed`
     /// marks, and the key, are sure to be read: a columnar sstable leaves the others as zeroes.
     ///
-    /// Rows whose keys are outside `range` may be left out, and sstables with no key in it, or no
-    /// row whose values are in `columns`, aren't read.
+    /// Rows outside `ranges` may be left out, and sstables with none in it aren't read.
     ///
     /// The memtables must be taken before this lists the sstables: a flush that finishes in between
     /// then leaves its rows in both, rather than in neither.
@@ -232,11 +232,10 @@ impl TableStore {
         &self,
         memtables: &[Arc<Memtable>],
         needed: &[bool],
-        range: &KeyRange,
-        columns: &[ColumnRange],
+        ranges: &Ranges,
     ) -> io::Result<MergedScan<'_>> {
         let sstables = self.sstables.lock().await.clone().ok_or_else(dropped)?;
-        Ok(MergedScan::new(self, sstables, memtables, needed, range, columns))
+        Ok(MergedScan::new(self, sstables, memtables, needed, ranges))
     }
 
     /// Fetches and loads one sstable, adding what that took to `reads`. Of a columnar one, only the
@@ -339,7 +338,7 @@ impl TableStore {
 
 /// The schema and sstables of a manifest of `bytes`, as `TableStore::write_manifest` wrote them:
 /// its version, its storage, its columns, which ones make the key, then its sstables, each with
-/// its key bounds and its columns' stats.
+/// its first and last keys and its columns' min and max.
 ///
 /// # Errors
 /// `InvalidData` if it's of a version this engine doesn't read, or isn't a manifest.
@@ -372,9 +371,9 @@ fn read_manifest(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
                 entry_count: reader.u64()?,
                 first_key: Bound::read(&mut reader, &key_types)?,
                 last_key: Bound::read(&mut reader, &key_types)?,
-                stats: types
+                min_max: types
                     .iter()
-                    .map(|&data_type| ColumnStats::read(&mut reader, data_type))
+                    .map(|&data_type| min_max::read(&mut reader, data_type))
                     .collect::<io::Result<_>>()?,
                 created_at_unix_ms: reader.u128()?,
                 sections: (0..reader.len()?).map(|_| reader.u64()).collect::<io::Result<_>>()?,

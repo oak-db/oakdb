@@ -2,10 +2,10 @@
 
 use super::eval::{self, Inputs};
 use super::group;
-use super::key_range;
 use super::order::Sorter;
 use super::output::{self, Batches, MAX_RESULT_BYTES, ResultStream};
 use super::profile::{self, Profile};
+use super::ranges;
 use super::state::TableState;
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
@@ -13,7 +13,7 @@ use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Output};
 use crate::jit::{Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{ColumnRange, Key, KeyRange, MergedScan};
+use crate::storage::{Key, MergedScan, Ranges};
 use api::engine::v1 as proto;
 use language::functions::Functions;
 use language::typed;
@@ -159,7 +159,7 @@ impl<'a> RowScan<'a> {
 
         let starting = Instant::now();
         let scan = table_state
-            .scan(&needed, &plan.key_range, &plan.column_ranges)
+            .scan(&needed, &plan.ranges)
             .await
             .map_err(|e| ExecuteError::internal("select", e))?;
         profile.start = starting.elapsed();
@@ -289,10 +289,8 @@ struct Plan {
     /// The table's row fields.
     fields: Vec<Field>,
     filter: Option<jit::Expr>,
-    /// The keys `filter` can let through, which the scan reads.
-    key_range: KeyRange,
-    /// The values of each column `filter` can let through, by which the scan skips sstables.
-    column_ranges: Vec<ColumnRange>,
+    /// What `filter` can let through, which is all the scan reads.
+    ranges: Ranges,
     output: Output,
     /// For aggregates, the row to compute from them.
     summary: Option<Summary>,
@@ -356,7 +354,7 @@ impl Plan {
             filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
         let schema = table_state.schema();
         let types = schema.column_types();
-        let (key_range, column_ranges) = key_range::extract(filter.as_ref(), schema.key(), &types);
+        let ranges = ranges::extract(filter.as_ref(), schema.key(), &types);
 
         let (output, summary) = if grouped {
             let slots = slots.iter().map(|slot| compiled_slot(slot, &bodies));
@@ -385,8 +383,7 @@ impl Plan {
             fields: layout::fields(schema),
             types,
             filter,
-            key_range,
-            column_ranges,
+            ranges,
             output,
             summary,
             bodies,

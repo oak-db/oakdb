@@ -7,7 +7,7 @@
 //! never skip one it needs.
 //!
 //! A column's least or greatest value in an sstable is kept the same way, as a bound of one value
-//! (see `stats`).
+//! (see `min_max`).
 
 use super::format::{Reader, Writer};
 use crate::row::{self, DataType, Value, ValueRef};

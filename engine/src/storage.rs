@@ -5,20 +5,20 @@ mod compression;
 mod encoding;
 mod format;
 mod key;
-mod key_range;
+mod min_max;
 mod object_store;
+mod ranges;
 mod rows;
 mod scan;
 mod skiplist;
-mod stats;
 mod table;
 
 use crate::row::{Row, Value};
 
 pub use catalog::CatalogStore;
-pub use key_range::{ColumnRange, KeyRange};
 pub use language::schema::{ColumnSchema, ColumnType, Storage, TableSchema};
 pub use object_store::ObjectStore;
+pub use ranges::{ColumnRange, KeyRange, Ranges};
 pub use scan::{MergedScan, Reads};
 pub use skiplist::{Record, SkipList};
 pub use table::TableStore;
