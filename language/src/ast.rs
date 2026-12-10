@@ -53,8 +53,8 @@ fn build_statement<'t>(tree: &SyntaxTree<'t>) -> Result<syntax::Statement<'t>, E
             StatementKind::ExplainAnalyze(build_select(select)?)
         }
         (NonTerminal::InsertStatement, _) => build_insert(statement)?,
-        (NonTerminal::DeleteStatement, [_delete, key, _from, table, _semicolon]) => {
-            StatementKind::Delete { table: identifier(table), key: build_expr(key)? }
+        (NonTerminal::DeleteStatement, [_delete, _from, table, _where, filter, _semicolon]) => {
+            StatementKind::Delete { table: identifier(table), filter: build_expr(filter)? }
         }
         (NonTerminal::FlushStatement, [_flush, table, _semicolon]) => {
             StatementKind::Flush { table: identifier(table) }

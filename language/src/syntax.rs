@@ -22,9 +22,10 @@ pub enum StatementKind<'t> {
         columns: Option<Vec<Name<'t>>>,
         rows: Vec<Vec<Expr<'t>>>,
     },
+    /// The rows `filter` holds for.
     Delete {
         table: Name<'t>,
-        key: Expr<'t>,
+        filter: Expr<'t>,
     },
     Flush {
         table: Name<'t>,

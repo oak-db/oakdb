@@ -104,6 +104,28 @@ pub(super) async fn explain_analyze(
     Ok(profile::report(&scan.profile, &scan.scan.reads(), total.elapsed()))
 }
 
+/// The keys of the rows `select`, a `SELECT` of a table's key column, returns, as a `DELETE` takes
+/// them.
+pub(super) async fn keys(
+    table_state: &TableState,
+    select: &typed::Select,
+    functions: &Functions,
+) -> Result<Vec<Value>, ExecuteError> {
+    let mut scan = RowScan::start(table_state, select, functions).await?;
+    let mut keys = Vec::new();
+    while scan.run_next().await? {
+        let CompiledQuery::Rows(query) = &scan.query else {
+            unreachable!("a SELECT of a key column returns rows");
+        };
+        // SAFETY: the batch stays in the scan's blocks until its next `run_next`.
+        for row in unsafe { query.rows() } {
+            // SAFETY: as above.
+            keys.extend(unsafe { row.values() }.map(Value::from));
+        }
+    }
+    Ok(keys)
+}
+
 /// Runs a `SELECT`'s compiled query over a table scan, a batch at a time.
 struct RowScan<'a> {
     scan: MergedScan<'a>,
@@ -159,6 +181,31 @@ impl<'a> RowScan<'a> {
     /// sink, or into the aggregates. Returns `false` once the scan is done, or the result has all
     /// the rows a `LIMIT` lets it, so the rest of the table is never read.
     async fn next_batch(&mut self, batches: &mut Batches) -> Result<bool, ExecuteError> {
+        if !self.run_next().await? {
+            return Ok(false);
+        }
+        // Groups have their rows only once the scan is done.
+        if let CompiledQuery::Rows(query) = &self.query {
+            let outputting = Instant::now();
+            let visible = self.columns.len();
+            // SAFETY: the batch stays in the scan's blocks until its next `next_batch`.
+            for row in unsafe { query.rows() } {
+                if !self.sink.takes_more() {
+                    break;
+                }
+                // SAFETY: as above.
+                let (values, keys) = unsafe { (row.values(), row.values()) };
+                let keys = keys.skip(visible).map(|key| Some(Value::from(key)));
+                self.sink.push(batches, values.take(visible).map(Some), keys);
+            }
+            self.profile.output += outputting.elapsed();
+        }
+        Ok(!self.sink.limit_reached())
+    }
+
+    /// Scans the next `SCAN_BATCH_ROWS` rows and runs the query over them. Returns `false` once the
+    /// scan is done, or the result has all the rows a `LIMIT` lets it.
+    async fn run_next(&mut self) -> Result<bool, ExecuteError> {
         if self.sink.limit_reached() || !self.scan_next().await? {
             return Ok(false);
         }
@@ -177,24 +224,7 @@ impl<'a> RowScan<'a> {
         self.profile.run += running.elapsed();
         self.profile.scanned += scanned;
         self.profile.passed += passed;
-
-        // Groups have their rows only once the scan is done.
-        if let CompiledQuery::Rows(query) = &self.query {
-            let outputting = Instant::now();
-            let visible = self.columns.len();
-            // SAFETY: the batch stays in the scan's blocks until its next `next_batch`.
-            for row in unsafe { query.rows() } {
-                if !self.sink.takes_more() {
-                    break;
-                }
-                // SAFETY: as above.
-                let (values, keys) = unsafe { (row.values(), row.values()) };
-                let keys = keys.skip(visible).map(|key| Some(Value::from(key)));
-                self.sink.push(batches, values.take(visible).map(Some), keys);
-            }
-            self.profile.output += outputting.elapsed();
-        }
-        Ok(!self.sink.limit_reached())
+        Ok(true)
     }
 
     /// Moves the scan to its next batch, timing the merge. Returns `false` once the scan is done.

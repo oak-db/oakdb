@@ -58,12 +58,8 @@ pub fn statement<'t, C: Context>(
                 .collect::<Result<_, _>>()?;
             typed::Statement::Insert { table: table.name.clone(), rows }
         }
-        syntax::StatementKind::Delete { table, key } => {
-            let schema = check::table(context, table)?;
-            check::constant(key, functions)?;
-            let key_column = &schema.columns()[schema.key_index()];
-            let key = constant_of(key, key_column, table.text, functions)?;
-            typed::Statement::Delete { table: table.name.clone(), key }
+        syntax::StatementKind::Delete { table, filter } => {
+            typed::Statement::Delete(select(&delete_query(table, filter, context)?, context)?)
         }
         syntax::StatementKind::CreateTable { table, columns, key, storage } => {
             check::no_table(context, table)?;
@@ -170,6 +166,33 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
     let table = query.table.name.clone();
     let group_by = checked.grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
     Ok(typed::Select { table, filter, group_by, items, order_by, limit })
+}
+
+/// The `SELECT` of a `DELETE`'s rows: of their key column, where `filter` holds.
+///
+/// # Errors
+/// If there's no table `table`.
+fn delete_query<'t, C: Context>(
+    table: &syntax::Name<'t>,
+    filter: &syntax::Expr<'t>,
+    context: &C,
+) -> Result<Query<'t>, Error<'t>> {
+    let schema = check::table(context, table)?;
+    let key = syntax::SelectItem {
+        expr: syntax::Expr {
+            kind: syntax::ExprKind::Column(schema.columns()[schema.key_index()].name.clone()),
+            text: table.text,
+        },
+        alias: None,
+    };
+    Ok(Query {
+        table: table.clone(),
+        projection: syntax::Projection::Named(vec![key]),
+        filter: Some(filter.clone()),
+        group_by: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+    })
 }
 
 /// Types `expr`, a constant, as a value of `column`: `date('2024-01-15')` as its `TIME`, and `2 * 3`

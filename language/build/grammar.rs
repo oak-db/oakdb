@@ -31,7 +31,7 @@
 //! ColumnList           ::= Identifier | ColumnList , Identifier
 //! TupleList            ::= Tuple | TupleList , Tuple
 //! Tuple                ::= ( ExprList )
-//! DeleteStatement      ::= DELETE Expr FROM Identifier ;
+//! DeleteStatement      ::= DELETE FROM Identifier WHERE Expr ;
 //! FlushStatement       ::= FLUSH Identifier ;
 //!
 //! CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList ) KEY Identifier StorageClause ;
@@ -222,7 +222,10 @@ pub(super) fn productions() -> Vec<Production> {
         rule(TupleList, [NT(Tuple)]),
         rule(TupleList, [NT(TupleList), T(Comma), NT(Tuple)]),
         rule(Tuple, [T(LParen), NT(ExprList), T(RParen)]),
-        rule(DeleteStatement, [T(Delete), NT(Expr), T(From), NT(Identifier), T(Semicolon)]),
+        rule(
+            DeleteStatement,
+            [T(Delete), T(From), NT(Identifier), T(Where), NT(Expr), T(Semicolon)],
+        ),
         rule(FlushStatement, [T(Flush), NT(Identifier), T(Semicolon)]),
         rule(
             CreateTableStatement,

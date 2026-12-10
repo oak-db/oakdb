@@ -183,9 +183,9 @@ impl TableState {
         }));
     }
 
-    /// Adds a tombstone for `key`, which hides every older version of its row.
-    pub(super) fn delete(&self, key: Value) {
-        self.put([(key, Record::Tombstone)]);
+    /// Adds a tombstone for each of `keys`, which hides every older version of its row.
+    pub(super) fn delete(&self, keys: impl IntoIterator<Item = Value>) {
+        self.put(keys.into_iter().map(|key| (key, Record::Tombstone)));
     }
 
     /// Adds `entries` to the memtable, all to the same one.

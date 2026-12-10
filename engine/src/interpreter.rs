@@ -142,15 +142,12 @@ pub async fn execute(
             let table = context.table_state(&table);
             Outcome::Ran { rows_affected: insert(table, &rows, &context.functions)? }
         }
-        Statement::Delete { table, key } => {
-            let table = context.table_state(&table);
-            let key_column = &table.schema().columns()[table.schema().key_index()];
-            let expr = group::row(&key.expr);
-            let bodies = eval::bodies(&context.functions, [&expr])?;
-            let key = eval::constant(&expr, &key.written, &bodies)?;
-            key_column.check(&key, None)?;
-            table.delete(key);
-            Outcome::Ran { rows_affected: 1 }
+        Statement::Delete(query) => {
+            let table = context.table_state(&query.table);
+            let keys = select::keys(table, &query, &context.functions).await?;
+            let rows_affected = keys.len() as u64;
+            table.delete(keys);
+            Outcome::Ran { rows_affected }
         }
         Statement::Flush { table } => {
             let flushed = context.table_state(&table).flush().await;
