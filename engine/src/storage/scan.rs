@@ -352,8 +352,10 @@ impl<'a> MergedScan<'a> {
 /// oldest first, come after every sstable.
 ///
 /// An sstable is skipped if its keys miss the key range, or its min and max miss a key column's
-/// range. If they miss only a non-key column's range, it's skipped only when no older sstable that's
-/// read may share a key with it, since its rows may replace or delete theirs (see `min_max`).
+/// range. If they miss only another column's range, it's skipped only when no older sstable that's
+/// read may share a key with it: it may hold a row's newer version or tombstone, and skipping it
+/// would bring the old row back (see `min_max`). Memtables are newer than every sstable, so this
+/// never concerns them.
 fn sources(
     store: &TableStore,
     sstables: Vec<SSTableEntry>,
@@ -377,13 +379,15 @@ fn sources(
     }
     let flushed = sstables.len();
     let mut sources = Vec::with_capacity(flushed + memtables.len());
-    // The first and last keys of each sstable read so far.
+    // The first and last keys of the sstables read so far. In flush order, they're all older
+    // than the next; one that's skipped returns no rows, so hiding its rows does no harm.
     let mut read: Vec<(Bound, Bound)> = Vec::new();
     for (recency, entry) in sstables.into_iter().enumerate() {
         let (first, last) = (&entry.first_key, &entry.last_key);
         let misses = |c: usize| min_max::misses(entry.min_max[c].as_ref(), &ranges.columns[c]);
         let misses_key = (0..is_key.len()).any(|c| is_key[c] && misses(c));
         let misses_other = (0..is_key.len()).any(|c| !is_key[c] && misses(c));
+        // Neither ends before the other starts.
         let shares_keys = || read.iter().any(|(f, l)| !l.before(first) && !last.before(f));
         if !overlaps(first, last) || misses_key || misses_other && !shares_keys() {
             continue;
