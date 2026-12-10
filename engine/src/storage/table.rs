@@ -7,6 +7,7 @@ use super::rows;
 use super::scan::{MergedScan, Reads};
 use super::{Entry, KeyRange, Memtable, ObjectStore, Storage, TableSchema};
 use crate::jit::{self, layout::Layout};
+use crate::row::Value;
 use futures_util::future::try_join_all;
 use std::io;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use tokio::task::block_in_place;
 const MANIFEST_KEY: &str = "manifest";
 
 /// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 4;
+const CURRENT_MANIFEST_VERSION: u32 = 5;
 
 // The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
 // this one number space, and a number never changes meaning: a new version of either takes a fresh
@@ -135,7 +136,10 @@ impl TableStore {
         for column in schema.columns() {
             writer.column(column);
         }
-        writer.len(schema.key_index());
+        writer.len(schema.key().len());
+        for &c in schema.key() {
+            writer.len(c);
+        }
         writer.len(sstables.len());
         for sstable in sstables {
             writer.string(&sstable.object_key);
@@ -166,8 +170,8 @@ impl TableStore {
         let (Some((first_key, _)), Some((last_key, _))) = (entries.first(), entries.last()) else {
             return Ok(());
         };
-        let first_key = Bound::of([first_key.as_ref()]);
-        let last_key = Bound::of([last_key.as_ref()]);
+        let first_key = Bound::of(first_key.iter().map(Value::as_ref));
+        let last_key = Bound::of(last_key.iter().map(Value::as_ref));
         let entry_count = entries.len() as u64;
 
         // Encoding a large memtable takes seconds; keep it off the async worker.
@@ -324,7 +328,7 @@ impl TableStore {
 }
 
 /// The schema and sstables of a manifest of `bytes`, as `TableStore::write_manifest` wrote them:
-/// its version, its storage, its columns, which one is the key, then its sstables.
+/// its version, its storage, its columns, which ones make the key, then its sstables.
 ///
 /// # Errors
 /// `InvalidData` if it's of a version this engine doesn't read, or isn't a manifest.
@@ -337,12 +341,18 @@ fn read_manifest(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
         other => return Err(reader.corrupt(&format!("no storage is {other}"))),
     };
     let columns = (0..reader.len()?).map(|_| reader.column()).collect::<io::Result<Vec<_>>>()?;
-    let key = reader.len()?;
-    let key =
-        columns.get(key).ok_or_else(|| reader.corrupt("its key isn't a column"))?.name.clone();
+    let key = (0..reader.len()?)
+        .map(|_| {
+            let c = reader.len()?;
+            let column = columns.get(c).ok_or_else(|| reader.corrupt("its key isn't a column"))?;
+            Ok(column.name.clone())
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let key: Vec<&str> = key.iter().map(String::as_str).collect();
     let schema = TableSchema::new(columns, &key, storage)
         .map_err(|e| reader.corrupt(&format!("its schema is invalid: {e}")))?;
-    let key_types = [schema.column_types()[schema.key_index()]];
+    let types = schema.column_types();
+    let key_types: Vec<_> = schema.key().iter().map(|&c| types[c]).collect();
     let sstables = (0..reader.len()?)
         .map(|_| {
             Ok(SSTableEntry {

@@ -38,7 +38,8 @@ pub enum StatementKind<'t> {
     CreateTable {
         table: Name<'t>,
         columns: Vec<ColumnSchema>,
-        key: Name<'t>,
+        /// The key's columns, in the key's order.
+        key: Vec<Name<'t>>,
         storage: Storage,
     },
     DropTable {

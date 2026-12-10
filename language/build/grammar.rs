@@ -35,6 +35,7 @@
 //! FlushStatement       ::= FLUSH Identifier ;
 //!
 //! CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList ) KEY Identifier StorageClause ;
+//!                        | CREATE TABLE Identifier ( ColumnDefList ) KEY ( ColumnList ) StorageClause ;
 //! StorageClause        ::= [ TABULAR | COLUMNAR ]
 //! ColumnDefList        ::= ColumnDef | ColumnDefList , ColumnDef
 //! ColumnDef            ::= Identifier ColumnType [ DELTA ]
@@ -238,6 +239,23 @@ pub(super) fn productions() -> Vec<Production> {
                 T(RParen),
                 T(Key),
                 NT(Identifier),
+                NT(StorageClause),
+                T(Semicolon),
+            ],
+        ),
+        rule(
+            CreateTableStatement,
+            [
+                T(Create),
+                T(Table),
+                NT(Identifier),
+                T(LParen),
+                NT(ColumnDefList),
+                T(RParen),
+                T(Key),
+                T(LParen),
+                NT(ColumnList),
+                T(RParen),
                 NT(StorageClause),
                 T(Semicolon),
             ],

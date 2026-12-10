@@ -152,11 +152,32 @@ fn build_insert<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind<'t>, 
 
 /// `CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList )`
 /// `                         KEY Identifier StorageClause ;`
+/// `                       | CREATE TABLE Identifier ( ColumnDefList )`
+/// `                         KEY ( ColumnList ) StorageClause ;`
 fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind<'t>, Error<'t>> {
-    let [_create, _table, table, _lparen, column_defs, _rparen, _key, key, storage, _semicolon] =
-        children(node, NonTerminal::CreateTableStatement)
-    else {
-        malformed(NonTerminal::CreateTableStatement);
+    let (table, column_defs, key, storage) = match children(node, NonTerminal::CreateTableStatement)
+    {
+        [_create, _table, table, _lparen, column_defs, _rparen, _key, key, storage, _semicolon] => {
+            (table, column_defs, vec![identifier(key)], storage)
+        }
+        [
+            _create,
+            _table,
+            table,
+            _lparen,
+            column_defs,
+            _rparen,
+            _key,
+            _l,
+            key,
+            _r,
+            storage,
+            _semi,
+        ] => {
+            let key = list(key, NonTerminal::ColumnList, |c| Ok(identifier(c)))?;
+            (table, column_defs, key, storage)
+        }
+        _ => malformed(NonTerminal::CreateTableStatement),
     };
     // `StorageClause ::= [ TABULAR | COLUMNAR ]`; the default is TABULAR.
     let storage = match children(storage, NonTerminal::StorageClause) {
@@ -166,7 +187,7 @@ fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind
     Ok(syntax::StatementKind::CreateTable {
         table: identifier(table),
         columns: list(column_defs, NonTerminal::ColumnDefList, build_column_def)?,
-        key: identifier(key),
+        key,
         storage,
     })
 }

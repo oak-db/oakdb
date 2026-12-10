@@ -16,7 +16,7 @@ pub enum Statement {
         table: String,
         rows: Vec<Vec<WrittenExpr>>,
     },
-    /// Rows to delete: those this `SELECT` of their key column returns.
+    /// Rows to delete: those this `SELECT` of their key columns, in the key's order, returns.
     Delete(Select),
     Flush {
         table: String,

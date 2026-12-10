@@ -22,8 +22,11 @@ pub use scan::{MergedScan, Reads};
 pub use skiplist::{Record, SkipList};
 pub use table::TableStore;
 
+/// A row's key: its key columns' values, in the key's order. Keys compare column by column.
+pub type Key = Box<[Value]>;
+
 /// A table's rows that aren't in an sstable yet.
-pub type Memtable = SkipList<Value, Row>;
+pub type Memtable = SkipList<Key, Row>;
 
 /// One of a memtable's entries, as its snapshot lists them: a key, and its row or tombstone.
-pub(crate) type Entry = (Value, Record<Row>);
+pub(crate) type Entry = (Key, Record<Row>);

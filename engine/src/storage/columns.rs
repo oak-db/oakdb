@@ -38,14 +38,14 @@ const HEADER_LEN: usize = 2 * size_of::<u64>();
 pub(super) fn lay_out_columns(
     entries: &[Entry],
     fields: &[Field],
-    key_index: usize,
+    key: &[usize],
     mut write: impl FnMut(usize, &Value, &mut [u8]),
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
     let sizes: Vec<usize> = fields.iter().map(|&field| layout::field_size(field)).collect();
     let mut sections: Vec<Vec<u8>> =
         sizes.iter().map(|size| vec![0; entries.len() * size]).collect();
     let mut deleted = vec![0; entries.len()];
-    write_entries(entries, key_index, &mut deleted, |i, c, value| {
+    write_entries(entries, key, &mut deleted, |i, c, value| {
         write(c, value, &mut sections[c][i * sizes[c]..]);
     });
     (sections, deleted)
@@ -60,10 +60,9 @@ pub(super) fn encode(entries: &[Entry], schema: &TableSchema) -> io::Result<(Vec
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut texts = vec![Vec::new(); fields.len()];
-    let (columns, deleted) =
-        lay_out_columns(entries, &fields, schema.key_index(), |c, value, bytes| {
-            encode_field(value, fields[c], bytes, &mut texts[c]);
-        });
+    let (columns, deleted) = lay_out_columns(entries, &fields, schema.key(), |c, value, bytes| {
+        encode_field(value, fields[c], bytes, &mut texts[c]);
+    });
     let delta_columns = schema.delta_columns();
     let mut sections = Vec::with_capacity(fields.len() + 1);
     for (c, (mut section, text)) in columns.into_iter().zip(texts).enumerate() {
@@ -182,15 +181,15 @@ impl Columns {
     /// their deltas and points their strings at their text; sections never move again.
     ///
     /// # Errors
-    /// If a section is missing rows, a string in one is out of bounds or not UTF-8, or the key's
-    /// wasn't read.
+    /// If a section is missing rows, a string in one is out of bounds or not UTF-8, or a key
+    /// column's wasn't read.
     pub(super) fn check(&mut self, schema: &TableSchema) -> io::Result<()> {
         let fields = layout::fields(schema);
         if self.deleted.len() != self.len || self.sections.len() != fields.len() {
             return Err(corrupt("a section is missing rows"));
         }
-        if self.sections[schema.key_index()].is_none() {
-            return Err(io::Error::other("the key's section wasn't read"));
+        if schema.key().iter().any(|&c| self.sections[c].is_none()) {
+            return Err(io::Error::other("a key column's section wasn't read"));
         }
         let delta_columns = schema.delta_columns();
         for (c, section) in self.sections.iter_mut().enumerate() {

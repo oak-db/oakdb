@@ -27,7 +27,8 @@ use super::columns::{self, Columns};
 use super::rows::{self, HEADER_LEN};
 use super::{Entry, Storage, TableSchema};
 use crate::jit::layout::{self, Field, Layout};
-use crate::row::ValueRef;
+use crate::row::{Value, ValueRef};
+use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
 
@@ -42,8 +43,8 @@ pub(super) struct Block {
     len: usize,
     /// Each column's field, as `layout::fields` gives them: every column of the table, read or not.
     fields: Vec<Field>,
-    /// Which of `fields` is the key.
-    key_index: usize,
+    /// Which of `fields` make the key, in the key's order.
+    key: Vec<usize>,
     data: Data,
     /// For a memtable block: the entries its `TEXT` fields point into.
     _memtable_entries: Vec<Entry>,
@@ -84,7 +85,7 @@ impl Block {
         let decoded = rows::decode(&mut bytes, layout, schema)?;
         // Moving `bytes` keeps its buffer where it is, so the pointers `decode` wrote stay valid.
         let data = Data::Rows { bytes, deleted_at: decoded.deleted_at, layout: layout.clone() };
-        Ok(Block::new(layout::fields(schema), schema.key_index(), data, Vec::new(), decoded.len))
+        Ok(Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), decoded.len))
     }
 
     /// A block over a columnar sstable's sections, of a table of `schema`. Columns that weren't
@@ -97,7 +98,7 @@ impl Block {
         columns.check(schema)?;
         let len = columns.len;
         let data = Data::Columns { sections: columns.sections, deleted: columns.deleted };
-        Ok(Block::new(layout::fields(schema), schema.key_index(), data, Vec::new(), len))
+        Ok(Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), len))
     }
 
     /// A block over a memtable snapshot of a table of `schema` (in key order): as rows, or as
@@ -109,35 +110,35 @@ impl Block {
         schema: &TableSchema,
     ) -> Block {
         let fields = layout::fields(schema);
-        let key_index = schema.key_index();
+        let key = schema.key();
         let data = match schema.storage() {
             Storage::Columnar => {
                 let (sections, deleted) =
-                    columns::lay_out_columns(&entries, &fields, key_index, |c, value, bytes| {
+                    columns::lay_out_columns(&entries, &fields, key, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
                 Data::Columns { sections: sections.into_iter().map(Some).collect(), deleted }
             }
             Storage::Tabular => {
                 let (bytes, deleted_at) =
-                    rows::lay_out_rows(&entries, layout, key_index, |c, value, bytes| {
+                    rows::lay_out_rows(&entries, layout, key, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
                 Data::Rows { bytes, deleted_at, layout: layout.clone() }
             }
         };
         let len = entries.len();
-        Block::new(fields, key_index, data, entries, len)
+        Block::new(fields, key.to_vec(), data, entries, len)
     }
 
     fn new(
         fields: Vec<Field>,
-        key_index: usize,
+        key: Vec<usize>,
         data: Data,
         memtable_entries: Vec<Entry>,
         len: usize,
     ) -> Block {
-        Block { len, fields, key_index, data, _memtable_entries: memtable_entries }
+        Block { len, fields, key, data, _memtable_entries: memtable_entries }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -232,11 +233,60 @@ impl Block {
         }
     }
 
-    pub(super) fn key(&self, i: usize) -> ValueRef<'_> {
-        let field = self.field(i, self.key_index).expect("`from_columns` checked the key was read");
+    /// Row `i`'s key.
+    pub(super) fn key(&self, i: usize) -> KeyRef<'_> {
+        KeyRef { block: self, row: i }
+    }
+
+    /// Row `i`'s value of column `c`, which was read.
+    fn value(&self, i: usize, c: usize) -> ValueRef<'_> {
+        let field = self.field(i, c).expect("`from_columns` checked the key was read");
         // SAFETY: a TEXT field points at UTF-8 that `rows::decode` or `Columns::check` checked, or
         // into `_memtable_entries`, and either lives as long as `self`. They checked an inline TEXT
         // in place, and `from_memtable` wrote one from a `String`.
-        unsafe { layout::read_ref(self.fields[self.key_index], field) }
+        unsafe { layout::read_ref(self.fields[c], field) }
+    }
+}
+
+/// A row's key, read from its block as it's compared, column by column.
+#[derive(Clone, Copy)]
+pub(super) struct KeyRef<'a> {
+    block: &'a Block,
+    row: usize,
+}
+
+impl<'a> KeyRef<'a> {
+    /// Its columns' values, in the key's order.
+    pub(super) fn values(self) -> impl Iterator<Item = ValueRef<'a>> {
+        self.block.key.iter().map(move |&c| self.block.value(self.row, c))
+    }
+
+    /// How it compares with `prefix`, a key's first columns, in those columns only.
+    pub(super) fn cmp_prefix(self, prefix: &[Value]) -> Ordering {
+        self.values()
+            .zip(prefix)
+            .map(|(a, b)| a.cmp(&b.as_ref()))
+            .find(|o| o.is_ne())
+            .unwrap_or(Ordering::Equal)
+    }
+}
+
+impl PartialEq for KeyRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for KeyRef<'_> {}
+
+impl PartialOrd for KeyRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyRef<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.values().cmp(other.values())
     }
 }

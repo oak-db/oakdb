@@ -1,12 +1,12 @@
 //! Merging a table's sstables and memtables into one ascending-key stream of rows, a batch at a
 //! time: as pointers into their blocks, or as a run of a columnar block's rows.
 
-use super::block::Block;
+use super::block::{Block, KeyRef};
 use super::key::Bound;
 use super::table::{SSTableEntry, TableStore};
 use super::{KeyRange, Memtable, Storage};
 use crate::jit::Batch;
-use crate::row::ValueRef;
+use crate::row::Value;
 use std::cmp::Ordering;
 use std::io;
 use std::ops::Range;
@@ -35,7 +35,7 @@ impl Source {
     }
 
     /// The next row's key. Only called on a source that still has rows.
-    fn front_key(&self) -> ValueRef<'_> {
+    fn front_key(&self) -> KeyRef<'_> {
         self.block.as_ref().expect("a source with rows has a block").key(self.next_row)
     }
 }
@@ -125,7 +125,9 @@ impl<'a> MergedScan<'a> {
         let (sources, skipped) = sources(store, sstables, memtables, range);
         // The merge itself reads the key.
         let mut needed = needed.to_vec();
-        needed[schema.key_index()] = true;
+        for &c in schema.key() {
+            needed[c] = true;
+        }
 
         MergedScan {
             store,
@@ -265,7 +267,7 @@ impl<'a> MergedScan<'a> {
     ) -> io::Result<()> {
         while let Some(source) = self.sources.get(self.next_to_open)
             && smallest.is_none_or(|s| {
-                source.first_key.compare([self.sources[s].front_key()]) != Ordering::Greater
+                source.first_key.compare(self.sources[s].front_key().values()) != Ordering::Greater
             })
         {
             let i = self.next_to_open;
@@ -324,7 +326,7 @@ impl<'a> MergedScan<'a> {
             // unopened sstable's first key ends the run.
             first_not(block, source.next_row + 1, limit, |key| {
                 runner_up.is_none_or(|r| key < r)
-                    && unopened.is_none_or(|u| u.compare([key]) == Ordering::Greater)
+                    && unopened.is_none_or(|u| u.compare(key.values()) == Ordering::Greater)
             })
         };
         source.next_row..end
@@ -357,12 +359,13 @@ fn sources(
     let KeyRange::Within { low, high } = range else {
         return (Vec::new(), sstables.len());
     };
-    // Whether any key from `first` to `last` may be in the range: a tie may.
-    let overlaps = |first: &Bound, last: &Bound| {
-        low.as_ref().is_none_or(|low| last.compare([low.as_ref()]) != Ordering::Less)
-            && high.as_ref().is_none_or(|high| first.compare([high.as_ref()]) != Ordering::Greater)
-    };
     let schema = store.schema();
+    // Whether any key from `first` to `last` may be in the range. Each compares only in the
+    // columns both it and the range's bound have, so a tie may overlap.
+    let overlaps = |first: &Bound, last: &Bound| {
+        last.compare(low.iter().map(Value::as_ref)) != Ordering::Less
+            && first.compare(high.iter().map(Value::as_ref)) != Ordering::Greater
+    };
     let flushed = sstables.len();
     let mut sources = Vec::with_capacity(flushed + memtables.len());
     let mut skipped = 0;
@@ -384,7 +387,10 @@ fn sources(
         let memtable = memtable.snapshot();
         // Laying out a block of every entry is only worth it if some key is in the range.
         if let (Some((first, _)), Some((last, _))) = (memtable.first(), memtable.last())
-            && !overlaps(&Bound::of([first.as_ref()]), &Bound::of([last.as_ref()]))
+            && !overlaps(
+                &Bound::of(first.iter().map(Value::as_ref)),
+                &Bound::of(last.iter().map(Value::as_ref)),
+            )
         {
             continue;
         }
@@ -395,7 +401,7 @@ fn sources(
         }
         sources.push(Source {
             recency: flushed + i,
-            first_key: Bound::of([block.key(rows.start)]),
+            first_key: Bound::of(block.key(rows.start).values()),
             sstable: None,
             block: Some(block),
             next_row: rows.start,
@@ -415,13 +421,13 @@ fn rows_in(block: &Block, range: &KeyRange) -> Range<usize> {
     let KeyRange::Within { low, high } = range else {
         return 0..0;
     };
-    let start = match low {
-        Some(low) => first_not(block, 0, block.len(), |key| key < low.as_ref()),
-        None => 0,
-    };
-    let end = match high {
-        Some(high) => first_not(block, start, block.len(), |key| key <= high.as_ref()),
-        None => block.len(),
+    // A key is before a bound if it is in the columns the bound has; it's within the upper bound
+    // if it's before it or ties with it there.
+    let start = first_not(block, 0, block.len(), |key| key.cmp_prefix(low) == Ordering::Less);
+    let end = if high.is_empty() {
+        block.len()
+    } else {
+        first_not(block, start, block.len(), |key| key.cmp_prefix(high) != Ordering::Greater)
     };
     start..end
 }
@@ -433,8 +439,13 @@ fn rows_in(block: &Block, range: &KeyRange) -> Range<usize> {
 /// It looks 1, 2, 4... rows ahead until `before` stops holding, then halves back to where it did,
 /// so a short run costs a comparison or two and a long one far fewer than its rows. A run that
 /// takes all the rows, the usual case for sources that don't overlap, costs one.
-fn first_not(block: &Block, from: usize, to: usize, before: impl Fn(ValueRef) -> bool) -> usize {
-    let is_before = |row| before(block.key(row));
+fn first_not(
+    block: &Block,
+    from: usize,
+    to: usize,
+    mut before: impl FnMut(KeyRef) -> bool,
+) -> usize {
+    let mut is_before = |row| before(block.key(row));
     if from == to || is_before(to - 1) {
         return to;
     }
