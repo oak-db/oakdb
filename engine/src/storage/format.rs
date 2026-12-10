@@ -1,6 +1,6 @@
-//! How the catalog and a table's manifest are written: integers little-endian, a string or bytes
-//! after their length, a list after its length, and a type by the codes below. Part of the
-//! format, so a code never changes meaning.
+//! How the catalog and a table's manifest are written: integers little-endian, a string after its
+//! length, a list after its length, a key's bound as `key::Bound::write` writes it, and a type by
+//! the codes below. Part of the format, so a code never changes meaning.
 
 use crate::row::{DataType, TimeUnit};
 use crate::storage::{ColumnSchema, ColumnType};
@@ -106,12 +106,6 @@ impl Writer {
         }
         self.u8(u8::from(column.delta));
     }
-
-    /// `bytes`, at most 255, after their length.
-    pub fn bytes(&mut self, bytes: &[u8]) {
-        self.u8(u8::try_from(bytes.len()).expect("at most 255 bytes"));
-        self.bytes.extend_from_slice(bytes);
-    }
 }
 
 /// The bytes of a file being read, `file`, from the start; each read takes what it reads.
@@ -149,7 +143,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next `len` bytes.
-    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
+    pub fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
         if self.bytes.len() < len {
             return Err(self.corrupt("it ends early"));
         }
@@ -217,12 +211,6 @@ impl<'a> Reader<'a> {
             code => return Err(self.corrupt(&format!("no type is {code}"))),
         };
         Ok(ColumnSchema { name, column_type, delta: self.u8()? != 0 })
-    }
-
-    /// Bytes, as `Writer::bytes` wrote them.
-    pub fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        let len = self.u8()?;
-        Ok(self.take(len as usize)?.to_vec())
     }
 
     /// Checks the whole file was read.

@@ -2,7 +2,7 @@ use super::block::Block;
 use super::columns::{self, Columns};
 use super::compression::decompress;
 use super::format::{Reader, Writer};
-use super::key;
+use super::key::Bound;
 use super::rows;
 use super::scan::{MergedScan, Reads};
 use super::{Entry, KeyRange, Memtable, ObjectStore, Storage, TableSchema};
@@ -17,7 +17,7 @@ use tokio::task::block_in_place;
 const MANIFEST_KEY: &str = "manifest";
 
 /// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 3;
+const CURRENT_MANIFEST_VERSION: u32 = 4;
 
 // The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
 // this one number space, and a number never changes meaning: a new version of either takes a fresh
@@ -37,9 +37,9 @@ pub(super) struct SSTableEntry {
     pub format_version: u32,
     /// How many rows it holds, tombstones included.
     pub entry_count: u64,
-    /// Its smallest and largest keys, as bytes in key order cut short (see `key::bound`).
-    pub min_key: Vec<u8>,
-    pub max_key: Vec<u8>,
+    /// Its first and last keys, cut short (see `key::Bound`).
+    pub first_key: Bound,
+    pub last_key: Bound,
     /// When it was flushed.
     pub created_at_unix_ms: u128,
     /// For a columnar sstable, each section's compressed length (see `storage::columns`), to fetch
@@ -141,8 +141,8 @@ impl TableStore {
             writer.string(&sstable.object_key);
             writer.u32(sstable.format_version);
             writer.u64(sstable.entry_count);
-            writer.bytes(&sstable.min_key);
-            writer.bytes(&sstable.max_key);
+            sstable.first_key.write(&mut writer);
+            sstable.last_key.write(&mut writer);
             writer.u128(sstable.created_at_unix_ms);
             writer.len(sstable.sections.len());
             for &section in &sstable.sections {
@@ -163,10 +163,11 @@ impl TableStore {
     pub async fn flush(&self, memtable: &Memtable) -> io::Result<()> {
         let entries = memtable.snapshot();
         // Sorted, so the first and last are the key bounds.
-        let (Some((min_key, _)), Some((max_key, _))) = (entries.first(), entries.last()) else {
+        let (Some((first_key, _)), Some((last_key, _))) = (entries.first(), entries.last()) else {
             return Ok(());
         };
-        let (min_key, max_key) = (key::bound(min_key.as_ref()), key::bound(max_key.as_ref()));
+        let first_key = Bound::of([first_key.as_ref()]);
+        let last_key = Bound::of([last_key.as_ref()]);
         let entry_count = entries.len() as u64;
 
         // Encoding a large memtable takes seconds; keep it off the async worker.
@@ -192,8 +193,8 @@ impl TableStore {
             object_key,
             format_version,
             entry_count,
-            min_key,
-            max_key,
+            first_key,
+            last_key,
             created_at_unix_ms,
             sections,
         });
@@ -341,14 +342,15 @@ fn read_manifest(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
         columns.get(key).ok_or_else(|| reader.corrupt("its key isn't a column"))?.name.clone();
     let schema = TableSchema::new(columns, &key, storage)
         .map_err(|e| reader.corrupt(&format!("its schema is invalid: {e}")))?;
+    let key_types = [schema.column_types()[schema.key_index()]];
     let sstables = (0..reader.len()?)
         .map(|_| {
             Ok(SSTableEntry {
                 object_key: reader.string()?,
                 format_version: reader.u32()?,
                 entry_count: reader.u64()?,
-                min_key: reader.bytes()?,
-                max_key: reader.bytes()?,
+                first_key: Bound::read(&mut reader, &key_types)?,
+                last_key: Bound::read(&mut reader, &key_types)?,
                 created_at_unix_ms: reader.u128()?,
                 sections: (0..reader.len()?).map(|_| reader.u64()).collect::<io::Result<_>>()?,
             })
