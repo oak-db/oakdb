@@ -16,11 +16,8 @@ pub enum Statement {
         table: String,
         rows: Vec<Vec<WrittenExpr>>,
     },
-    /// A row to delete, by the value of its key.
-    Delete {
-        table: String,
-        key: WrittenExpr,
-    },
+    /// Rows to delete: those this `SELECT` of their key column returns.
+    Delete(Select),
     Flush {
         table: String,
     },

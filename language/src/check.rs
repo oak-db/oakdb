@@ -21,7 +21,6 @@ mod insert;
 mod query;
 
 pub(crate) use declaration::{body, declaration};
-pub(crate) use expr::constant;
 pub(crate) use insert::check as insert;
 pub(crate) use query::check as query;
 

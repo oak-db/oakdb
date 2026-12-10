@@ -97,6 +97,8 @@ GROUP BY symbol
 ORDER BY symbol;
 
 SELECT bucket(ts, 60000) AS minute, sum(size) FROM trades GROUP BY bucket(ts, 60000);
+
+DELETE FROM trades WHERE symbol = 'MSFT';
 ```
 
 `FLUSH` writes the rows in memory to S3. `SHOW FUNCTIONS` lists every function, and `DESCRIBE FUNCTION` shows how one is declared.
