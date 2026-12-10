@@ -1,9 +1,8 @@
 //! How the catalog and a table's manifest are written: integers little-endian, a string after its
-//! length, a list after its length, a key's bound as its values, and a type by the codes below.
-//! Part of the format, so a code never changes meaning.
+//! length, a list after its length, a key's bound as `key::Bound::write` writes it, and a type by
+//! the codes below. Part of the format, so a code never changes meaning.
 
-use super::key::Bound;
-use crate::row::{self, DataType, TimeUnit, Value};
+use crate::row::{DataType, TimeUnit};
 use crate::storage::{ColumnSchema, ColumnType};
 use std::io;
 use std::num::NonZeroU32;
@@ -107,16 +106,6 @@ impl Writer {
         }
         self.u8(u8::from(column.delta));
     }
-
-    /// A key's bound: its values, as `row::append` writes them, after how many there are, then
-    /// whether the last was cut.
-    pub fn bound(&mut self, bound: &Bound) {
-        self.len(bound.values().len());
-        for value in bound.values() {
-            row::append(value.as_ref(), &mut self.bytes);
-        }
-        self.u8(u8::from(bound.is_cut()));
-    }
 }
 
 /// The bytes of a file being read, `file`, from the start; each read takes what it reads.
@@ -154,7 +143,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next `len` bytes.
-    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
+    pub fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
         if self.bytes.len() < len {
             return Err(self.corrupt("it ends early"));
         }
@@ -222,21 +211,6 @@ impl<'a> Reader<'a> {
             code => return Err(self.corrupt(&format!("no type is {code}"))),
         };
         Ok(ColumnSchema { name, column_type, delta: self.u8()? != 0 })
-    }
-
-    /// A bound of a key of `key_types`, as `Writer::bound` wrote it.
-    pub fn bound(&mut self, key_types: &[DataType]) -> io::Result<Bound> {
-        let len = self.len()?;
-        let types =
-            key_types.get(..len).ok_or_else(|| self.corrupt("a bound has too many values"))?;
-        let mut values = Vec::with_capacity(len);
-        for &data_type in types {
-            let value = row::read(data_type, &mut self.bytes)
-                .ok_or_else(|| self.corrupt("a bound's value is invalid"))?;
-            values.push(Value::from(value));
-        }
-        let cut = self.u8()? != 0;
-        Ok(Bound::from_parts(values, cut))
     }
 
     /// Checks the whole file was read.

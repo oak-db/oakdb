@@ -6,11 +6,16 @@
 //! differ, never put them the wrong way round, so a scan may read an sstable it could have skipped,
 //! never skip one it needs.
 
-use crate::row::{Value, ValueRef};
+use super::format::{Reader, Writer};
+use crate::row::{self, DataType, Value, ValueRef};
 use std::cmp::Ordering;
+use std::io;
 
 /// The most bytes a `TEXT` or `BLOB` in a bound keeps.
 const MAX_CUT: usize = 64;
+
+/// The bit of a `TEXT`'s or `BLOB`'s length byte, in the manifest, that says it was cut.
+const CUT: u8 = 0x80;
 
 /// A key as the manifest keeps it (see the module's doc).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,17 +48,49 @@ impl Bound {
         Bound { values, cut: false }
     }
 
-    /// A bound as the manifest wrote it: `values`, the last of them `cut` or not.
-    pub(super) fn from_parts(values: Vec<Value>, cut: bool) -> Bound {
-        Bound { values, cut }
+    /// Writes the bound for the manifest: its values in the key's order, up to a cut one. A number,
+    /// `BOOL` or `TIME` is its bytes, as `row::append` writes them. A `TEXT` or `BLOB` is a byte of
+    /// its length, at most `MAX_CUT`, with `CUT` set if it was cut, then its bytes.
+    pub(super) fn write(&self, writer: &mut Writer) {
+        let last = self.values.len().saturating_sub(1);
+        for (i, value) in self.values.iter().enumerate() {
+            let cut = self.cut && i == last;
+            match value.as_ref() {
+                ValueRef::Text(text) => write_bytes(writer, text.as_bytes(), cut),
+                ValueRef::Blob(blob) => write_bytes(writer, blob, cut),
+                fixed => row::append(fixed, &mut writer.bytes),
+            }
+        }
     }
 
-    pub(super) fn values(&self) -> &[Value] {
-        &self.values
-    }
-
-    pub(super) fn is_cut(&self) -> bool {
-        self.cut
+    /// The bound of a key of `key_types` that `write` wrote.
+    ///
+    /// # Errors
+    /// `InvalidData` if it isn't one.
+    pub(super) fn read(reader: &mut Reader, key_types: &[DataType]) -> io::Result<Bound> {
+        let mut values = Vec::with_capacity(key_types.len());
+        for &data_type in key_types {
+            let Some(bits) = data_type.bits() else {
+                let header = reader.u8()?;
+                let bytes = reader.take(usize::from(header & !CUT))?.to_vec();
+                values.push(match data_type {
+                    DataType::Blob => Value::Blob(bytes),
+                    _ => Value::Text(
+                        String::from_utf8(bytes)
+                            .map_err(|_| reader.corrupt("a bound's TEXT isn't UTF-8"))?,
+                    ),
+                });
+                if header & CUT != 0 {
+                    return Ok(Bound { values, cut: true });
+                }
+                continue;
+            };
+            let mut field = reader.take(bits as usize / 8)?;
+            let value = row::read(data_type, &mut field)
+                .ok_or_else(|| reader.corrupt("a bound's value is invalid"))?;
+            values.push(Value::from(value));
+        }
+        Ok(Bound { values, cut: false })
     }
 
     /// How the bound compares with `key`, a key's values in the key's order, or its first few:
@@ -77,6 +114,13 @@ impl Bound {
         }
         Ordering::Equal
     }
+}
+
+/// Writes `bytes`, at most `MAX_CUT`, after their length, with `CUT` set if they were `cut`.
+fn write_bytes(writer: &mut Writer, bytes: &[u8], cut: bool) {
+    let len = u8::try_from(bytes.len()).expect("at most `MAX_CUT` bytes");
+    writer.u8(if cut { len | CUT } else { len });
+    writer.bytes.extend_from_slice(bytes);
 }
 
 /// How `bound`, a cut value, compares with `key`: `Equal` if `key` starts with it.

@@ -145,8 +145,8 @@ impl TableStore {
             writer.string(&sstable.object_key);
             writer.u32(sstable.format_version);
             writer.u64(sstable.entry_count);
-            writer.bound(&sstable.first_key);
-            writer.bound(&sstable.last_key);
+            sstable.first_key.write(&mut writer);
+            sstable.last_key.write(&mut writer);
             writer.u128(sstable.created_at_unix_ms);
             writer.len(sstable.sections.len());
             for &section in &sstable.sections {
@@ -359,8 +359,8 @@ fn read_manifest(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
                 object_key: reader.string()?,
                 format_version: reader.u32()?,
                 entry_count: reader.u64()?,
-                first_key: reader.bound(&key_types)?,
-                last_key: reader.bound(&key_types)?,
+                first_key: Bound::read(&mut reader, &key_types)?,
+                last_key: Bound::read(&mut reader, &key_types)?,
                 created_at_unix_ms: reader.u128()?,
                 sections: (0..reader.len()?).map(|_| reader.u64()).collect::<io::Result<_>>()?,
             })
