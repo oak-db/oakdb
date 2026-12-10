@@ -13,7 +13,7 @@ use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Output};
 use crate::jit::{Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{Key, KeyRange, MergedScan};
+use crate::storage::{ColumnRange, Key, KeyRange, MergedScan};
 use api::engine::v1 as proto;
 use language::functions::Functions;
 use language::typed;
@@ -159,7 +159,7 @@ impl<'a> RowScan<'a> {
 
         let starting = Instant::now();
         let scan = table_state
-            .scan(&needed, &plan.key_range)
+            .scan(&needed, &plan.key_range, &plan.column_ranges)
             .await
             .map_err(|e| ExecuteError::internal("select", e))?;
         profile.start = starting.elapsed();
@@ -291,6 +291,8 @@ struct Plan {
     filter: Option<jit::Expr>,
     /// The keys `filter` can let through, which the scan reads.
     key_range: KeyRange,
+    /// The values of each column `filter` can let through, by which the scan skips sstables.
+    column_ranges: Vec<ColumnRange>,
     output: Output,
     /// For aggregates, the row to compute from them.
     summary: Option<Summary>,
@@ -354,7 +356,7 @@ impl Plan {
             filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
         let schema = table_state.schema();
         let types = schema.column_types();
-        let key_range = key_range::extract(filter.as_ref(), schema.key(), &types);
+        let (key_range, column_ranges) = key_range::extract(filter.as_ref(), schema.key(), &types);
 
         let (output, summary) = if grouped {
             let slots = slots.iter().map(|slot| compiled_slot(slot, &bodies));
@@ -384,6 +386,7 @@ impl Plan {
             types,
             filter,
             key_range,
+            column_ranges,
             output,
             summary,
             bodies,

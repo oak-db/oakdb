@@ -3,8 +3,9 @@
 
 use super::block::{Block, KeyRef};
 use super::key::Bound;
+use super::stats::ColumnStats;
 use super::table::{SSTableEntry, TableStore};
-use super::{KeyRange, Memtable, Storage};
+use super::{ColumnRange, KeyRange, Memtable, Storage};
 use crate::jit::Batch;
 use crate::row::Value;
 use std::cmp::Ordering;
@@ -59,7 +60,8 @@ const MIN_COLUMN_RUN: usize = 64;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Reads {
     pub sstables: usize,
-    /// Sstables not read, as none of their keys is in the scan's `KeyRange`.
+    /// Sstables not read, as none of their keys is in the scan's `KeyRange`, or none of their values
+    /// in its `ColumnRange`s.
     pub skipped: usize,
     /// Compressed bytes fetched from S3.
     pub fetched: usize,
@@ -112,17 +114,18 @@ pub struct MergedScan<'a> {
 
 impl<'a> MergedScan<'a> {
     /// A scan over `sstables`, listed in flush order, and `memtables`, oldest first, reading the
-    /// columns `needed` marks, of the keys in `range`.
+    /// columns `needed` marks, of the keys in `range` and the values in `columns`.
     pub(super) fn new(
         store: &'a TableStore,
         sstables: Vec<SSTableEntry>,
         memtables: &[Arc<Memtable>],
         needed: &[bool],
         range: &KeyRange,
+        columns: &[ColumnRange],
     ) -> Self {
         let schema = store.schema();
         let columnar = schema.storage() == Storage::Columnar;
-        let (sources, skipped) = sources(store, sstables, memtables, range);
+        let (sources, skipped) = sources(store, sstables, memtables, range, columns);
         // The merge itself reads the key.
         let mut needed = needed.to_vec();
         for &c in schema.key() {
@@ -346,14 +349,19 @@ impl<'a> MergedScan<'a> {
     }
 }
 
-/// The sources of a scan of the keys in `range`, sorted by `first_key`, and how many sstables it
-/// skips as holding none of them. A source's recency is its position in flush order; the memtables,
-/// oldest first, come after every sstable.
+/// The sources of a scan of the keys in `range` and the values in `columns`, sorted by
+/// `first_key`, and how many sstables it skips as holding none of them. A source's recency is its
+/// position in flush order; the memtables, oldest first, come after every sstable.
+///
+/// An sstable whose stats miss a key column's range is skipped. One whose stats miss only another
+/// column's is skipped only if no older sstable read may hold any of its keys, since it may replace
+/// or delete their rows (see `stats`).
 fn sources(
     store: &TableStore,
     sstables: Vec<SSTableEntry>,
     memtables: &[Arc<Memtable>],
     range: &KeyRange,
+    columns: &[ColumnRange],
 ) -> (Vec<Source>, usize) {
     // A filter that's never true reads nothing: no sstable, not even a snapshot of a memtable.
     let KeyRange::Within { low, high } = range else {
@@ -366,14 +374,31 @@ fn sources(
         last.compare(low.iter().map(Value::as_ref)) != Ordering::Less
             && first.compare(high.iter().map(Value::as_ref)) != Ordering::Greater
     };
+    let mut is_key = vec![false; columns.len()];
+    for &c in schema.key() {
+        is_key[c] = true;
+    }
+    // Whether the stats of `entry` miss the range of a key column, or of another one.
+    let misses = |entry: &SSTableEntry, key: bool| {
+        entry.stats.iter().zip(columns).zip(&is_key).any(|((stats, range), &is_key)| {
+            is_key == key && ColumnStats::misses(stats.as_ref(), range)
+        })
+    };
     let flushed = sstables.len();
     let mut sources = Vec::with_capacity(flushed + memtables.len());
-    let mut skipped = 0;
+    // The key bounds of the sstables read so far, oldest first.
+    let mut read: Vec<(Bound, Bound)> = Vec::new();
     for (recency, entry) in sstables.into_iter().enumerate() {
-        if !overlaps(&entry.first_key, &entry.last_key) {
-            skipped += 1;
+        let skip = !overlaps(&entry.first_key, &entry.last_key)
+            || misses(&entry, true)
+            || misses(&entry, false)
+                && read.iter().all(|(first, last)| {
+                    last.before(&entry.first_key) || entry.last_key.before(first)
+                });
+        if skip {
             continue;
         }
+        read.push((entry.first_key.clone(), entry.last_key.clone()));
         sources.push(Source {
             recency,
             first_key: entry.first_key.clone(),
@@ -383,6 +408,7 @@ fn sources(
             end: 0,
         });
     }
+    let skipped = flushed - read.len();
     for (i, memtable) in memtables.iter().enumerate() {
         let memtable = memtable.snapshot();
         // Laying out a block of every entry is only worth it if some key is in the range.

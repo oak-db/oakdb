@@ -1,4 +1,5 @@
-//! The keys a scan has to return, so it can skip sstables and rows outside them.
+//! The keys, and each column's values, a scan has to return, so it can skip sstables and rows
+//! outside them.
 
 use crate::row::Value;
 use std::cmp::Ordering;
@@ -75,4 +76,45 @@ fn compare_high(a: &[Value], b: &[Value]) -> Ordering {
 fn common(a: &[Value], b: &[Value]) -> Ordering {
     let n = a.len().min(b.len());
     a[..n].cmp(&b[..n])
+}
+
+/// The values of one column a scan returns, from `low` to `high`, both included, each `None` if
+/// unbounded. Like a `KeyRange`, it may be wider than the filter, never narrower.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ColumnRange {
+    pub low: Option<Value>,
+    pub high: Option<Value>,
+}
+
+impl ColumnRange {
+    /// The values in both, or `None` if there are none.
+    #[must_use]
+    pub fn intersect(self, other: ColumnRange) -> Option<Self> {
+        let low = match (self.low, other.low) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let high = match (self.high, other.high) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (&low, &high) {
+            (Some(low), Some(high)) if low > high => None,
+            _ => Some(ColumnRange { low, high }),
+        }
+    }
+
+    /// The least range holding the values of either.
+    #[must_use]
+    pub fn hull(self, other: ColumnRange) -> Self {
+        let low = match (self.low, other.low) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let high = match (self.high, other.high) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+        ColumnRange { low, high }
+    }
 }

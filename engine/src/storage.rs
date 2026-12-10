@@ -10,12 +10,13 @@ mod object_store;
 mod rows;
 mod scan;
 mod skiplist;
+mod stats;
 mod table;
 
 use crate::row::{Row, Value};
 
 pub use catalog::CatalogStore;
-pub use key_range::KeyRange;
+pub use key_range::{ColumnRange, KeyRange};
 pub use language::schema::{ColumnSchema, ColumnType, Storage, TableSchema};
 pub use object_store::ObjectStore;
 pub use scan::{MergedScan, Reads};

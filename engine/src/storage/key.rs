@@ -5,6 +5,9 @@
 //! the values after it are left out. A comparison with a bound can then tie where the keys
 //! differ, never put them the wrong way round, so a scan may read an sstable it could have skipped,
 //! never skip one it needs.
+//!
+//! A column's least or greatest value in an sstable is kept the same way, as a bound of one value
+//! (see `stats`).
 
 use super::format::{Reader, Writer};
 use crate::row::{self, DataType, Value, ValueRef};
@@ -114,6 +117,27 @@ impl Bound {
         }
         Ordering::Equal
     }
+
+    /// Whether every key the bound stands for comes before every key `other` stands for.
+    pub(super) fn before(&self, other: &Bound) -> bool {
+        let is_cut = |bound: &Bound, i| bound.cut && i == bound.values.len() - 1;
+        for (i, (a, b)) in self.values.iter().zip(&other.values).enumerate() {
+            let cut = is_cut(self, i) || is_cut(other, i);
+            let ordering = match (a, b) {
+                // A cut value stands for every value that starts with it.
+                (Value::Text(a), Value::Text(b)) if cut => common(a.as_bytes(), b.as_bytes()),
+                (Value::Blob(a), Value::Blob(b)) if cut => common(a, b),
+                (a, b) => a.cmp(b),
+            };
+            if ordering.is_ne() {
+                return ordering.is_lt();
+            }
+            if cut {
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// Writes `bytes`, at most `MAX_CUT`, after their length, with `CUT` set if they were `cut`.
@@ -126,4 +150,10 @@ fn write_bytes(writer: &mut Writer, bytes: &[u8], cut: bool) {
 /// How `bound`, a cut value, compares with `key`: `Equal` if `key` starts with it.
 fn starts(bound: &[u8], key: &[u8]) -> Ordering {
     bound.cmp(&key[..key.len().min(bound.len())])
+}
+
+/// How `a` and `b` compare in the bytes both have.
+fn common(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    a[..n].cmp(&b[..n])
 }

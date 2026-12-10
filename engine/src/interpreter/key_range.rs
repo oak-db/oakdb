@@ -1,34 +1,85 @@
-//! Which keys a `SELECT`'s filter can match, so its scan skips the sstables and the rows, that
-//! hold none of them (see `storage::KeyRange`).
+//! Which keys, and which values of each column, a `SELECT`'s filter can match, so its scan skips
+//! the sstables and the rows that hold none of them (see `storage::KeyRange` and
+//! `storage::ColumnRange`).
 //!
-//! Only comparisons of key columns with constants count, joined by `AND` and `OR`; anything else
-//! matches every key. Of a key `(symbol, ts)`, `symbol = 'A' AND ts > 10` matches from `('A', 10)`
+//! Only comparisons of columns with constants count, joined by `AND` and `OR`; anything else
+//! matches everything. Of a key `(symbol, ts)`, `symbol = 'A' AND ts > 10` matches from `('A', 10)`
 //! to `('A', anything)`: each key column fixed by an `=` narrows the range to its value, and the
-//! first that isn't may bound it. A comparison of a later column alone, as `ts > 10`, narrows
-//! nothing, since the keys it matches are spread over every `symbol`.
+//! first that isn't may bound it. A comparison of a later column alone, as `ts > 10`, narrows no
+//! key range, since the keys it matches are spread over every `symbol`, but it does narrow `ts`'s
+//! column range.
 //!
-//! The range may be wider than the filter, never narrower: `<` counts as `<=`, and an `OR` covers
+//! The ranges may be wider than the filter, never narrower: `<` counts as `<=`, and an `OR` covers
 //! everything between its two ranges. The filter still checks every row.
 
 use crate::jit::{Expr, Input};
 use crate::row::{DataType, Value};
-use crate::storage::KeyRange;
+use crate::storage::{ColumnRange, KeyRange};
 
-/// The keys, of key columns `key` of a table of column types `types`, that `filter` can match;
-/// every key if there's no filter. `filter` must already be folded (see `eval::fold`).
-pub(super) fn extract(filter: Option<&Expr>, key: &[usize], types: &[DataType]) -> KeyRange {
-    match filter {
-        Some(filter) => keys(filter, key, types),
-        None => KeyRange::ALL,
+/// The keys, of key columns `key` of a table of column types `types`, and each column's values,
+/// that `filter` can match; everything if there's no filter. `filter` must already be folded (see
+/// `eval::fold`).
+pub(super) fn extract(
+    filter: Option<&Expr>,
+    key: &[usize],
+    types: &[DataType],
+) -> (KeyRange, Vec<ColumnRange>) {
+    let ranges = match filter {
+        Some(filter) => ranges(filter, key, types),
+        None => Ranges::all(types.len()),
+    };
+    (ranges.keys, ranges.columns)
+}
+
+/// The keys and each column's values a filter can match.
+struct Ranges {
+    keys: KeyRange,
+    columns: Vec<ColumnRange>,
+}
+
+impl Ranges {
+    /// Everything, of a table of `n` columns.
+    fn all(n: usize) -> Self {
+        Ranges { keys: KeyRange::ALL, columns: vec![ColumnRange::default(); n] }
+    }
+
+    /// Nothing, of a table of `n` columns.
+    fn empty(n: usize) -> Self {
+        Ranges { keys: KeyRange::Empty, ..Ranges::all(n) }
+    }
+
+    fn intersect(self, other: Ranges) -> Self {
+        let n = self.columns.len();
+        let columns = self.columns.into_iter().zip(other.columns).map(|(a, b)| a.intersect(b));
+        match columns.collect::<Option<Vec<_>>>() {
+            Some(columns) => Ranges { keys: self.keys.intersect(other.keys), columns },
+            None => Ranges::empty(n),
+        }
+    }
+
+    fn hull(self, other: Ranges) -> Self {
+        match (&self.keys, &other.keys) {
+            (KeyRange::Empty, _) => other,
+            (_, KeyRange::Empty) => self,
+            _ => Ranges {
+                keys: self.keys.hull(other.keys),
+                columns: self
+                    .columns
+                    .into_iter()
+                    .zip(other.columns)
+                    .map(|(a, b)| a.hull(b))
+                    .collect(),
+            },
+        }
     }
 }
 
-fn keys(expr: &Expr, key: &[usize], types: &[DataType]) -> KeyRange {
+fn ranges(expr: &Expr, key: &[usize], types: &[DataType]) -> Ranges {
     match expr {
-        Expr::Constant(Value::Bool(false)) => KeyRange::Empty,
+        Expr::Constant(Value::Bool(false)) => Ranges::empty(types.len()),
         Expr::Call { function, arguments, .. } if function == "logical_or" => {
-            let [a, b] = arguments.as_slice() else { return KeyRange::ALL };
-            keys(a, key, types).hull(keys(b, key, types))
+            let [a, b] = arguments.as_slice() else { return Ranges::all(types.len()) };
+            ranges(a, key, types).hull(ranges(b, key, types))
         }
         _ => {
             let mut conjuncts = Vec::new();
@@ -38,33 +89,48 @@ fn keys(expr: &Expr, key: &[usize], types: &[DataType]) -> KeyRange {
     }
 }
 
-/// The keys every one of `conjuncts` can match.
-fn conjunction(conjuncts: &[&Expr], key: &[usize], types: &[DataType]) -> KeyRange {
-    // An `OR`, or `false`, narrows the range on its own.
-    let mut range = KeyRange::ALL;
+/// The keys and values every one of `conjuncts` can match.
+fn conjunction(conjuncts: &[&Expr], key: &[usize], types: &[DataType]) -> Ranges {
+    // An `OR`, or `false`, narrows the ranges on its own.
+    let mut ranges = Ranges::all(types.len());
     for part in conjuncts {
         match part {
-            Expr::Constant(Value::Bool(false)) => return KeyRange::Empty,
-            part if is_call(part, "logical_or") => range = range.intersect(keys(part, key, types)),
+            Expr::Constant(Value::Bool(false)) => return Ranges::empty(types.len()),
+            part if is_call(part, "logical_or") => {
+                ranges = ranges.intersect(self::ranges(part, key, types));
+            }
             _ => {}
         }
     }
+    let mut columns = Vec::with_capacity(types.len());
+    for (c, &data_type) in types.iter().enumerate() {
+        let Some((low, high)) = column_bounds(conjuncts, c, data_type) else {
+            return Ranges::empty(types.len());
+        };
+        columns.push(ColumnRange { low, high });
+    }
+    let keys = key_range(&columns, key);
+    ranges.intersect(Ranges { keys, columns })
+}
+
+/// The keys, of key columns `key`, whose columns are in `columns`, as far as a key range holds
+/// them.
+fn key_range(columns: &[ColumnRange], key: &[usize]) -> KeyRange {
     let mut prefix = Vec::with_capacity(key.len());
     for &c in key {
-        let Some((low, high)) = column_bounds(conjuncts, c, types[c]) else {
-            return KeyRange::Empty;
-        };
-        match (low, high) {
-            (Some(low), Some(high)) if low == high => prefix.push(low),
-            (low, high) => {
+        match &columns[c] {
+            ColumnRange { low: Some(low), high: Some(high) } if low == high => {
+                prefix.push(low.clone());
+            }
+            ColumnRange { low, high } => {
                 let mut from = prefix.clone();
-                from.extend(low);
-                prefix.extend(high);
-                return range.intersect(KeyRange::within(from, prefix));
+                from.extend(low.clone());
+                prefix.extend(high.clone());
+                return KeyRange::within(from, prefix);
             }
         }
     }
-    range.intersect(KeyRange::within(prefix.clone(), prefix))
+    KeyRange::within(prefix.clone(), prefix)
 }
 
 /// The least and greatest value of column `c`, of type `data_type`, that `conjuncts` all let
