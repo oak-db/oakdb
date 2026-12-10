@@ -178,9 +178,9 @@ impl TableState {
     /// Adds `rows`, each a value per column, all to the same memtable.
     pub(super) fn insert(&self, rows: impl IntoIterator<Item = Vec<Value>>) {
         let key_index = self.schema().key_index();
-        self.put(
-            rows.into_iter().map(|cells| (cells[key_index].clone(), Record::Present(Row(cells)))),
-        );
+        self.put(rows.into_iter().map(|cells| {
+            (cells[key_index].clone(), Record::Present(Row(cells.into_boxed_slice())))
+        }));
     }
 
     /// Adds a tombstone for `key`, which hides every older version of its row.
