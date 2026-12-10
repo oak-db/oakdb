@@ -1,4 +1,4 @@
-//! A table's schema: its columns, which one is the key, and how its rows are stored.
+//! A table's schema: its columns, which ones make the key, and how its rows are stored.
 
 use crate::error::{Error, ErrorKind};
 use crate::syntax::Text;
@@ -11,18 +11,19 @@ use std::num::NonZeroU32;
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     columns: Vec<ColumnSchema>,
-    /// The key's index in `columns`.
-    key_index: usize,
+    /// The key's columns, as indices in `columns`, in the key's order: rows sort by the first,
+    /// then the next where that ties, and so on.
+    key: Vec<usize>,
     storage: Storage,
 }
 
 impl TableSchema {
-    /// The schema of `columns`, keyed by the column named `key`.
+    /// The schema of `columns`, keyed by the columns named `key`, in that order.
     ///
     /// # Errors
-    /// If there are no columns, a column name repeats, `key` isn't a column, or a column that isn't
-    /// a number or `TIME` is stored as differences.
-    pub fn new(columns: Vec<ColumnSchema>, key: &str, storage: Storage) -> Result<Self, String> {
+    /// If there are no columns, a column name repeats, the key is empty, names a column twice or
+    /// one that isn't a column, or a column that isn't a number or `TIME` is stored as differences.
+    pub fn new(columns: Vec<ColumnSchema>, key: &[&str], storage: Storage) -> Result<Self, String> {
         if columns.is_empty() {
             return Err("a table must have at least one column".to_string());
         }
@@ -30,9 +31,22 @@ impl TableSchema {
         if let Some(duplicate) = columns.iter().find(|c| !names.insert(&c.name)) {
             return Err(format!("duplicate column '{}'", duplicate.name));
         }
-        let Some(key_index) = columns.iter().position(|c| c.name == key) else {
-            return Err(format!("key '{key}' is not a column"));
-        };
+        if key.is_empty() {
+            return Err("a key must have at least one column".to_string());
+        }
+        let mut seen = HashSet::new();
+        if let Some(repeated) = key.iter().find(|&&name| !seen.insert(name)) {
+            return Err(format!("column '{repeated}' is in the key twice"));
+        }
+        let key = key
+            .iter()
+            .map(|&name| {
+                columns
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| format!("key '{name}' is not a column"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if let Some(column) = columns
             .iter()
             .find(|c| c.delta && !c.data_type().is_number() && !c.data_type().is_time())
@@ -42,7 +56,7 @@ impl TableSchema {
                 column.name, column.column_type
             ));
         }
-        Ok(TableSchema { columns, key_index, storage })
+        Ok(TableSchema { columns, key, storage })
     }
 
     #[must_use]
@@ -51,8 +65,8 @@ impl TableSchema {
     }
 
     #[must_use]
-    pub fn key_index(&self) -> usize {
-        self.key_index
+    pub fn key(&self) -> &[usize] {
+        &self.key
     }
 
     #[must_use]

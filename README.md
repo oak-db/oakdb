@@ -81,7 +81,7 @@ It connects to `127.0.0.1:7878` unless given `-h <host>` and `-p <port>`. It rea
 ## The language
 
 ```sql
-CREATE TABLE trades (ts TIME(ms), symbol TEXT(8), price f64, size u32) KEY ts;
+CREATE TABLE trades (ts TIME(ms), symbol TEXT(8), price f64, size u32) KEY (symbol, ts);
 
 INSERT INTO trades VALUES
     (date('2024-01-15 09:30:00.250'), 'AAPL', 185.20, 100),

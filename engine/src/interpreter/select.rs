@@ -13,7 +13,7 @@ use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Output};
 use crate::jit::{Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{KeyRange, MergedScan};
+use crate::storage::{Key, KeyRange, MergedScan};
 use api::engine::v1 as proto;
 use language::functions::Functions;
 use language::typed;
@@ -104,23 +104,23 @@ pub(super) async fn explain_analyze(
     Ok(profile::report(&scan.profile, &scan.scan.reads(), total.elapsed()))
 }
 
-/// The keys of the rows `select`, a `SELECT` of a table's key column, returns, as a `DELETE` takes
-/// them.
+/// The keys of the rows `select`, a `SELECT` of a table's key columns in the key's order, returns,
+/// as a `DELETE` takes them.
 pub(super) async fn keys(
     table_state: &TableState,
     select: &typed::Select,
     functions: &Functions,
-) -> Result<Vec<Value>, ExecuteError> {
+) -> Result<Vec<Key>, ExecuteError> {
     let mut scan = RowScan::start(table_state, select, functions).await?;
     let mut keys = Vec::new();
     while scan.run_next().await? {
         let CompiledQuery::Rows(query) = &scan.query else {
-            unreachable!("a SELECT of a key column returns rows");
+            unreachable!("a SELECT of key columns returns rows");
         };
         // SAFETY: the batch stays in the scan's blocks until its next `run_next`.
         for row in unsafe { query.rows() } {
             // SAFETY: as above.
-            keys.extend(unsafe { row.values() }.map(Value::from));
+            keys.push(unsafe { row.values() }.map(Value::from).collect());
         }
     }
     Ok(keys)
@@ -350,6 +350,12 @@ impl Plan {
         let columns: Vec<_> =
             select.items.iter().map(|item| output::column(&item.name, item.column_type)).collect();
 
+        let filter =
+            filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
+        let schema = table_state.schema();
+        let types = schema.column_types();
+        let key_range = key_range::extract(filter.as_ref(), schema.key(), &types);
+
         let (output, summary) = if grouped {
             let slots = slots.iter().map(|slot| compiled_slot(slot, &bodies));
             let slots = slots.collect::<Result<_, _>>()?;
@@ -373,12 +379,6 @@ impl Plan {
             }
             None => usize::MAX,
         };
-        let filter =
-            filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
-        let schema = table_state.schema();
-        let types = schema.column_types();
-        let key = schema.key_index();
-        let key_range = key_range::extract(filter.as_ref(), key, types[key]);
         Ok(Plan {
             fields: layout::fields(schema),
             types,

@@ -265,7 +265,8 @@ fn names<'t>(
         }
     }
     match node {
-        // `CREATE TABLE t (...) KEY ts`: the table's, then its key column's.
+        // `CREATE TABLE t (...) KEY ts`: the table's, then its key column's. A `KEY (symbol, ts)`'s
+        // are a `ColumnList`'s.
         NonTerminal::CreateTableStatement => {
             let mut names = children.iter().filter(|child| is(child, NonTerminal::Identifier));
             if let Some(table) = names.next() {

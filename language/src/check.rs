@@ -64,9 +64,10 @@ pub(crate) fn no_table<'t>(context: &impl Context, name: &Name<'t>) -> Result<()
 pub(crate) fn schema<'t>(
     table: &Name<'t>,
     columns: &[ColumnSchema],
-    key: &Name<'t>,
+    key: &[Name<'t>],
     storage: Storage,
 ) -> Result<TableSchema, Error<'t>> {
-    TableSchema::new(columns.to_vec(), &key.name, storage)
+    let key: Vec<&str> = key.iter().map(|name| name.name.as_str()).collect();
+    TableSchema::new(columns.to_vec(), &key, storage)
         .map_err(|message| Error::new(ErrorKind::Invalid, table.text, message))
 }

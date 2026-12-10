@@ -4,7 +4,7 @@ use crate::error::ExecuteError;
 use crate::jit::layout::Layout;
 use crate::row::{Row, Value};
 use crate::storage::{
-    CatalogStore, KeyRange, Memtable, MergedScan, Record, SkipList, Storage, TableSchema,
+    CatalogStore, Key, KeyRange, Memtable, MergedScan, Record, SkipList, Storage, TableSchema,
     TableStore,
 };
 use api::engine::v1::ErrorCode;
@@ -177,19 +177,20 @@ impl TableState {
 
     /// Adds `rows`, each a value per column, all to the same memtable.
     pub(super) fn insert(&self, rows: impl IntoIterator<Item = Vec<Value>>) {
-        let key_index = self.schema().key_index();
+        let key = self.schema().key();
         self.put(rows.into_iter().map(|cells| {
-            (cells[key_index].clone(), Record::Present(Row(cells.into_boxed_slice())))
+            let values: Key = key.iter().map(|&c| cells[c].clone()).collect();
+            (values, Record::Present(Row(cells.into_boxed_slice())))
         }));
     }
 
     /// Adds a tombstone for each of `keys`, which hides every older version of its row.
-    pub(super) fn delete(&self, keys: impl IntoIterator<Item = Value>) {
+    pub(super) fn delete(&self, keys: impl IntoIterator<Item = Key>) {
         self.put(keys.into_iter().map(|key| (key, Record::Tombstone)));
     }
 
     /// Adds `entries` to the memtable, all to the same one.
-    fn put(&self, entries: impl IntoIterator<Item = (Value, Record<Row>)>) {
+    fn put(&self, entries: impl IntoIterator<Item = (Key, Record<Row>)>) {
         let memtables = self.memtables.read().unwrap();
         for (key, value) in entries {
             memtables.live.insert(key, value);

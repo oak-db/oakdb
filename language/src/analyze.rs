@@ -168,7 +168,8 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
     Ok(typed::Select { table, filter, group_by, items, order_by, limit })
 }
 
-/// The `SELECT` of a `DELETE`'s rows: of their key column, where `filter` holds.
+/// The `SELECT` of a `DELETE`'s rows: of their key columns, in the key's order, where `filter`
+/// holds.
 ///
 /// # Errors
 /// If there's no table `table`.
@@ -178,16 +179,20 @@ fn delete_query<'t, C: Context>(
     context: &C,
 ) -> Result<Query<'t>, Error<'t>> {
     let schema = check::table(context, table)?;
-    let key = syntax::SelectItem {
-        expr: syntax::Expr {
-            kind: syntax::ExprKind::Column(schema.columns()[schema.key_index()].name.clone()),
-            text: table.text,
-        },
-        alias: None,
-    };
+    let items = schema
+        .key()
+        .iter()
+        .map(|&c| syntax::SelectItem {
+            expr: syntax::Expr {
+                kind: syntax::ExprKind::Column(schema.columns()[c].name.clone()),
+                text: table.text,
+            },
+            alias: None,
+        })
+        .collect();
     Ok(Query {
         table: table.clone(),
-        projection: syntax::Projection::Named(vec![key]),
+        projection: syntax::Projection::Named(items),
         filter: Some(filter.clone()),
         group_by: Vec::new(),
         order_by: Vec::new(),

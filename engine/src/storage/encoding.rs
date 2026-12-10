@@ -30,16 +30,16 @@ pub(super) fn check_row_widths(entries: &[Entry], columns: usize) -> io::Result<
     Ok(())
 }
 
-/// Calls `write(row, column, value)` for every value. A tombstone writes only its key, and is
-/// marked in `deleted`.
+/// Calls `write(row, column, value)` for every value. A tombstone writes only its key columns, as
+/// `key` lists them, and is marked in `deleted`.
 pub(super) fn write_entries(
     entries: &[Entry],
-    key_index: usize,
+    key: &[usize],
     deleted: &mut [u8],
     mut write: impl FnMut(usize, usize, &Value),
 ) {
-    for (i, (key, value)) in entries.iter().enumerate() {
-        match value {
+    for (i, (key_values, record)) in entries.iter().enumerate() {
+        match record {
             Record::Present(values) => {
                 for (c, value) in values.0.iter().enumerate() {
                     write(i, c, value);
@@ -47,7 +47,9 @@ pub(super) fn write_entries(
             }
             Record::Tombstone => {
                 deleted[i] = 1;
-                write(i, key_index, key);
+                for (&c, value) in key.iter().zip(key_values) {
+                    write(i, c, value);
+                }
             }
         }
     }

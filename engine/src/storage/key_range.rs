@@ -1,6 +1,7 @@
 //! The keys a scan has to return, so it can skip sstables and rows outside them.
 
 use crate::row::Value;
+use std::cmp::Ordering;
 
 /// The keys a scan returns; it may skip any row outside them. It can be wider than the query's
 /// filter, never narrower, since the filter still checks every row returned.
@@ -8,20 +9,24 @@ use crate::row::Value;
 pub enum KeyRange {
     /// No key: the filter is never true.
     Empty,
-    /// The keys from `low` to `high`, both included; `None` for no bound.
-    Within { low: Option<Value>, high: Option<Value> },
+    /// The keys from `low` to `high`, both included. Each is a key's first columns, or fewer: `low`
+    /// `('A')` is every key from `('A', anything)` on, and `high` `('A')` every key up to `('A',
+    /// anything)`. Empty is no bound.
+    Within { low: Vec<Value>, high: Vec<Value> },
 }
 
 impl KeyRange {
     /// Every key.
-    pub const ALL: KeyRange = KeyRange::Within { low: None, high: None };
+    pub const ALL: KeyRange = KeyRange::Within { low: Vec::new(), high: Vec::new() };
 
     /// The keys from `low` to `high` (`Empty` if `low` comes after `high`).
     #[must_use]
-    pub fn within(low: Option<Value>, high: Option<Value>) -> Self {
-        match (&low, &high) {
-            (Some(low), Some(high)) if low > high => KeyRange::Empty,
-            _ => KeyRange::Within { low, high },
+    pub fn within(low: Vec<Value>, high: Vec<Value>) -> Self {
+        // Each bound stands for every key it starts, so they only conflict in the columns both have.
+        if common(&low, &high) == Ordering::Greater {
+            KeyRange::Empty
+        } else {
+            KeyRange::Within { low, high }
         }
     }
 
@@ -31,16 +36,9 @@ impl KeyRange {
         match (self, other) {
             (KeyRange::Empty, _) | (_, KeyRange::Empty) => KeyRange::Empty,
             (KeyRange::Within { low: a, high: b }, KeyRange::Within { low: c, high: d }) => {
-                // The greater lower bound and the lesser upper bound; `None` is no bound, so it
-                // loses.
-                let low = match (a, c) {
-                    (Some(a), Some(c)) => Some(a.max(c)),
-                    (a, c) => a.or(c),
-                };
-                let high = match (b, d) {
-                    (Some(b), Some(d)) => Some(b.min(d)),
-                    (b, d) => b.or(d),
-                };
+                // The greater lower bound and the lesser upper bound.
+                let low = if compare_low(&a, &c) == Ordering::Less { c } else { a };
+                let high = if compare_high(&b, &d) == Ordering::Greater { d } else { b };
                 KeyRange::within(low, high)
             }
         }
@@ -52,18 +50,29 @@ impl KeyRange {
         match (self, other) {
             (KeyRange::Empty, range) | (range, KeyRange::Empty) => range,
             (KeyRange::Within { low: a, high: b }, KeyRange::Within { low: c, high: d }) => {
-                // The lesser lower bound and the greater upper bound; `None` is no bound, so it
-                // wins.
-                let low = match (a, c) {
-                    (Some(a), Some(c)) => Some(a.min(c)),
-                    _ => None,
-                };
-                let high = match (b, d) {
-                    (Some(b), Some(d)) => Some(b.max(d)),
-                    _ => None,
-                };
+                // The lesser lower bound and the greater upper bound.
+                let low = if compare_low(&a, &c) == Ordering::Greater { c } else { a };
+                let high = if compare_high(&b, &d) == Ordering::Less { d } else { b };
                 KeyRange::Within { low, high }
             }
         }
     }
+}
+
+/// How lower bounds `a` and `b` compare: a shorter one that ties starts before the longer, and an
+/// empty one, no bound, before every other.
+fn compare_low(a: &[Value], b: &[Value]) -> Ordering {
+    a.cmp(b)
+}
+
+/// How upper bounds `a` and `b` compare: a shorter one that ties ends after the longer, and an empty
+/// one, no bound, after every other.
+fn compare_high(a: &[Value], b: &[Value]) -> Ordering {
+    common(a, b).then(b.len().cmp(&a.len()))
+}
+
+/// How `a` and `b` compare in the columns both have.
+fn common(a: &[Value], b: &[Value]) -> Ordering {
+    let n = a.len().min(b.len());
+    a[..n].cmp(&b[..n])
 }

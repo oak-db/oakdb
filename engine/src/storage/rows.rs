@@ -40,14 +40,14 @@ pub(super) struct Decoded {
 pub(super) fn lay_out_rows(
     entries: &[Entry],
     layout: &Layout,
-    key_index: usize,
+    key: &[usize],
     mut write: impl FnMut(usize, &Value, &mut [u8]),
 ) -> (Vec<u8>, usize) {
     let deleted_at = HEADER_LEN + entries.len() * layout.size;
     let mut bytes = vec![0; deleted_at + entries.len()];
     bytes[..HEADER_LEN].copy_from_slice(&(entries.len() as u64).to_le_bytes());
     let (rows, deleted) = bytes[HEADER_LEN..].split_at_mut(deleted_at - HEADER_LEN);
-    write_entries(entries, key_index, deleted, |i, c, value| {
+    write_entries(entries, key, deleted, |i, c, value| {
         write(c, value, &mut rows[i * layout.size + layout.offsets[c]..]);
     });
     (bytes, deleted_at)
@@ -66,10 +66,9 @@ pub(super) fn encode(
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut strings = Vec::new();
-    let (mut bytes, deleted_at) =
-        lay_out_rows(entries, layout, schema.key_index(), |c, value, bytes| {
-            encode_field(value, fields[c], bytes, &mut strings);
-        });
+    let (mut bytes, deleted_at) = lay_out_rows(entries, layout, schema.key(), |c, value, bytes| {
+        encode_field(value, fields[c], bytes, &mut strings);
+    });
     let deltas = delta_numbers(layout, &fields, &schema.delta_columns());
     to_differences(&mut bytes[HEADER_LEN..deleted_at], layout.size, &deltas);
     bytes.extend_from_slice(&strings);

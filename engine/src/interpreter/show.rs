@@ -2,7 +2,7 @@
 
 use super::output::{self, column};
 use super::state::{EngineState, TableState};
-use crate::row::{DataType, Row, Value};
+use crate::row::{DataType, Row, Value, ValueRef};
 use api::engine::v1 as proto;
 use language::functions::Overloads;
 
@@ -17,7 +17,8 @@ pub(super) async fn show_tables(state: &EngineState) -> proto::RowSet {
     output::row_set(&text_columns(&["name", "storage"]), &rows)
 }
 
-/// `DESCRIBE TABLE`: one row per column, with its type, and whether it's the key or delta-encoded.
+/// `DESCRIBE TABLE`: one row per column, with its type, and whether it's in the key or
+/// delta-encoded; then a row of the key, as `KEY (symbol, ts)` writes it.
 pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
     let schema = table_state.schema();
     let columns = [
@@ -26,20 +27,20 @@ pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
         column("key", DataType::Bool),
         column("delta", DataType::Bool),
     ];
-    let rows: Vec<Row> = schema
-        .columns()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            Row(Box::new([
-                Value::Text(c.name.clone()),
-                Value::Text(c.column_type.to_string()),
-                Value::Bool(i == schema.key_index()),
-                Value::Bool(c.delta),
-            ]))
-        })
-        .collect();
-    output::row_set(&columns, &rows)
+    let mut batch = output::Batch::new(&columns);
+    for (i, c) in schema.columns().iter().enumerate() {
+        let column_type = c.column_type.to_string();
+        batch.push([
+            Some(ValueRef::Text(&c.name)),
+            Some(ValueRef::Text(&column_type)),
+            Some(ValueRef::Bool(schema.key().contains(&i))),
+            Some(ValueRef::Bool(c.delta)),
+        ]);
+    }
+    let key: Vec<&str> = schema.key().iter().map(|&c| schema.columns()[c].name.as_str()).collect();
+    let key = format!("({})", key.join(", "));
+    batch.push([Some(ValueRef::Text("KEY")), Some(ValueRef::Text(&key)), None, None]);
+    proto::RowSet { schema: Some(output::schema(&columns)), batch: Some(batch.into_proto()) }
 }
 
 /// `SHOW FUNCTIONS`: one row per function, `functions` sorted by name: name, kind, source file and
