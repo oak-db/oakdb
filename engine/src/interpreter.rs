@@ -1,10 +1,10 @@
 mod direct_insert;
 mod eval;
 mod group;
-mod key_range;
 mod order;
 mod output;
 mod profile;
+mod ranges;
 mod select;
 mod show;
 mod state;
