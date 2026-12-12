@@ -1,5 +1,5 @@
 # The engine, which needs LLVM 19: format, lint and test it. It builds on `api` and `language`,
-# so a change to either runs it too.
+# so a change to either runs it too. Also checks the API for breaking changes.
 name: Engine
 
 on:
@@ -37,3 +37,21 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # Changes to engine.v1 must be backward compatible, so every client keeps working: nothing in it
+  # may be removed, renamed, renumbered, retyped or moved to another file. A change that must break
+  # it goes in an engine.v2 instead.
+  api:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+          version: 1.76.0  # pinned, so a new buf release can't change the rules on its own
+      - name: No breaking change to the API
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: buf breaking api --against ".git#ref=$BEFORE,subdir=api"
