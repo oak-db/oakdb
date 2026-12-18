@@ -51,11 +51,14 @@ pub(super) fn lay_out_columns(
 }
 
 /// Encodes `entries` (in key order) as a columnar sstable of a table of `schema`. Also returns each
-/// section's compressed length, for the manifest.
+/// section's length compressed, then decompressed, for the manifest.
 ///
 /// # Errors
 /// If a row doesn't have one value per column, or compressing fails.
-pub(super) fn encode(entries: &[Entry], schema: &TableSchema) -> io::Result<(Vec<u8>, Vec<u64>)> {
+pub(super) fn encode(
+    entries: &[Entry],
+    schema: &TableSchema,
+) -> io::Result<(Vec<u8>, Vec<u64>, Vec<usize>)> {
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut texts = vec![Vec::new(); fields.len()];
@@ -63,12 +66,15 @@ pub(super) fn encode(entries: &[Entry], schema: &TableSchema) -> io::Result<(Vec
         encode_field(value, fields[c], bytes, &mut texts[c]);
     });
     let mut sections = Vec::with_capacity(fields.len() + 1);
+    let mut sizes = Vec::with_capacity(fields.len() + 1);
     let stored = stored_columns(schema, |_| 0);
     for ((mut section, text), column) in columns.into_iter().zip(texts).zip(stored) {
         to_differences(&mut section, layout::field_size(column.field), &[column]);
         section.extend_from_slice(&text);
+        sizes.push(section.len());
         sections.push(compress(&section)?);
     }
+    sizes.push(deleted.len());
     sections.push(compress(&deleted)?);
 
     let lengths_len = sections.len() * size_of::<u64>();
@@ -82,7 +88,7 @@ pub(super) fn encode(entries: &[Entry], schema: &TableSchema) -> io::Result<(Vec
     for section in &sections {
         file.extend_from_slice(section);
     }
-    Ok((file, sections.iter().map(|section| section.len() as u64).collect()))
+    Ok((file, sections.iter().map(|section| section.len() as u64).collect(), sizes))
 }
 
 /// Where each of `sections`, which ascend, sits in a file whose sections' compressed lengths are
@@ -111,14 +117,13 @@ pub(super) fn coalesce<'a>(ranges: impl IntoIterator<Item = &'a Range<u64>>) -> 
     stretches
 }
 
-/// Each of `ranges`' sections, sliced out of `fetched`: the bytes of `stretches`, as `coalesce`
-/// made them of `ranges`.
+/// Where each of `ranges` is in `stretches`, as `coalesce` made them of `ranges`: its stretch, and
+/// its bytes there.
 #[must_use]
-pub(super) fn slice_sections<'a>(
+pub(super) fn in_stretches(
     ranges: &[Range<u64>],
     stretches: &[Range<u64>],
-    fetched: &'a [Vec<u8>],
-) -> Vec<&'a [u8]> {
+) -> Vec<(usize, Range<usize>)> {
     ranges
         .iter()
         .map(|range| {
@@ -129,7 +134,7 @@ pub(super) fn slice_sections<'a>(
             let s = s.expect("every section is in a stretch");
             let (from, to) = (range.start - stretches[s].start, range.end - stretches[s].start);
             #[allow(clippy::cast_possible_truncation)] // within the bytes fetched
-            &fetched[s][from as usize..to as usize]
+            (s, from as usize..to as usize)
         })
         .collect()
 }

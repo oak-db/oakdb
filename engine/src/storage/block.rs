@@ -23,7 +23,7 @@
 //! A table's blocks are all of its storage's shape, so a scan of rows only meets blocks of rows,
 //! and a scan of columns only blocks of columns.
 
-use super::cache::Section;
+use super::cache::{Reservation, Section};
 use super::columns;
 use super::rows::{self, HEADER_LEN};
 use super::{Entry, Storage, TableSchema};
@@ -49,6 +49,8 @@ pub(super) struct Block {
     data: Data,
     /// For a memtable block: the entries its `TEXT` fields point into.
     _memtable_entries: Vec<Entry>,
+    /// For an sstable's block: its room in the cache. Given back last.
+    _reserved: Option<Reservation>,
 }
 
 /// A block's rows: as rows, or held as columns.
@@ -156,7 +158,12 @@ impl Block {
         memtable_entries: Vec<Entry>,
         len: usize,
     ) -> Block {
-        Block { len, fields, key, data, _memtable_entries: memtable_entries }
+        Block { len, fields, key, data, _memtable_entries: memtable_entries, _reserved: None }
+    }
+
+    /// The block, keeping its room in the cache `reserved` while it lives.
+    pub(super) fn reserving(self, reserved: Reservation) -> Block {
+        Block { _reserved: Some(reserved), ..self }
     }
 
     pub(super) fn len(&self) -> usize {

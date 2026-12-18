@@ -2,6 +2,7 @@
 //! time: as pointers into their blocks, or as a run of a columnar block's rows.
 
 use super::block::{Block, KeyRef};
+use super::cache::Reservation;
 use super::key::Bound;
 use super::min_max;
 use super::table::{SSTableEntry, TableStore};
@@ -12,22 +13,40 @@ use std::cmp::Ordering;
 use std::io;
 use std::ops::{AddAssign, Range};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 
 /// One source in a merge: an sstable or a memtable.
 struct Source {
     recency: usize,
     /// Its first key, as the manifest stores it (see `key::Bound`).
     first_key: Bound,
-    /// The sstable to fetch when the scan reaches `first_key`; `None` once fetched, and always for a
-    /// memtable.
-    sstable: Option<SSTableEntry>,
-    /// The rows, once fetched.
+    reading: Reading,
+    /// The rows, once the scan has reached them.
     block: Option<Block>,
     /// The block's next row.
     next_row: usize,
     /// The row after the block's last row in the scan's range.
     end: usize,
+}
+
+/// How far the scan is with an sstable.
+enum Reading {
+    NotStarted(SSTableEntry),
+    Started(ReadTask),
+    /// The scan has reached it. Always so for a memtable.
+    Reached,
+}
+
+/// A task reading an sstable, cancelled if it's dropped before it's done.
+struct ReadTask(JoinHandle<io::Result<(Block, Reads)>>);
+
+impl Drop for ReadTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Source {
@@ -70,18 +89,14 @@ pub struct Reads {
     pub fetched: usize,
     /// The same bytes, decompressed.
     pub decompressed: usize,
-    /// Waiting for S3, or for another query fetching the same.
+    /// Waiting for S3, or for another query fetching the same. Each sstable's, added up, though
+    /// they're read at once; so are `decompress` and `load`.
     pub fetch: Duration,
     pub decompress: Duration,
     /// Checking each block and pointing its strings at their text.
     pub load: Duration,
-}
-
-impl Reads {
-    #[must_use]
-    pub fn total(&self) -> Duration {
-        self.fetch + self.decompress + self.load
-    }
+    /// How long the scan waited for sstables it had reached.
+    pub wait: Duration,
 }
 
 impl AddAssign for Reads {
@@ -96,19 +111,24 @@ impl AddAssign for Reads {
         self.fetch += other.fetch;
         self.decompress += other.decompress;
         self.load += other.load;
+        self.wait += other.wait;
     }
 }
 
 /// An in-progress scan from `TableStore::scan_merged`. Rows come out of `next_batch` a batch at a
 /// time, in ascending key order: as pointers to rows laid out as `TableStore::layout`, or, for a
 /// columnar table, as runs of columns.
-pub struct MergedScan<'a> {
-    store: &'a TableStore,
+pub struct MergedScan {
+    store: Arc<TableStore>,
     /// Every source, sorted by `first_key`. The window `first_open..next_to_open` holds the open
     /// ones: those before it have run out and those after it haven't been reached yet.
     sources: Vec<Source>,
     first_open: usize,
     next_to_open: usize,
+    /// The first source that `read_ahead` hasn't got to.
+    next_to_read: usize,
+    /// A permit per sstable this may read at once.
+    readers: Arc<Semaphore>,
     /// Blocks that ran out during the last batch. It may still point into them, so they're freed
     /// when the next batch starts.
     finished: Vec<Block>,
@@ -125,17 +145,17 @@ pub struct MergedScan<'a> {
     gathered: Vec<Vec<u8>>,
     gathered_deleted: Vec<u8>,
     /// The columns to read from each sstable: those asked for, and the key.
-    needed: Vec<bool>,
+    needed: Arc<[bool]>,
     /// The keys to return (see `rows_in`).
     range: KeyRange,
     reads: Reads,
 }
 
-impl<'a> MergedScan<'a> {
+impl MergedScan {
     /// A scan over `sstables`, listed in flush order, and `memtables`, oldest first, reading the
-    /// columns `needed` marks, of what's in `ranges`.
+    /// columns `needed` marks, of what's in `ranges`. Starts reading the first sstables.
     pub(super) fn new(
-        store: &'a TableStore,
+        store: Arc<TableStore>,
         sstables: Vec<SSTableEntry>,
         memtables: &[Arc<Memtable>],
         needed: &[bool],
@@ -143,29 +163,96 @@ impl<'a> MergedScan<'a> {
     ) -> Self {
         let schema = store.schema();
         let columnar = schema.storage() == Storage::Columnar;
-        let (sources, skipped) = sources(store, sstables, memtables, ranges);
+        let (sources, skipped) = sources(&store, sstables, memtables, ranges);
         // The merge itself reads the key.
         let mut needed = needed.to_vec();
         for &c in schema.key() {
             needed[c] = true;
         }
 
-        MergedScan {
+        let gathered = vec![Vec::new(); schema.columns().len()];
+
+        let mut scan = MergedScan {
             store,
             sources,
             first_open: 0,
             next_to_open: 0,
+            next_to_read: 0,
+            readers: Arc::new(Semaphore::new(Handle::current().metrics().num_workers())),
             finished: Vec::new(),
             columnar,
             pointers: Pointers::default(),
             run_len: 0,
             live: 0,
-            gathered: vec![Vec::new(); schema.columns().len()],
+            gathered,
             gathered_deleted: Vec::new(),
-            needed,
+            needed: needed.into(),
             range: ranges.keys.clone(),
             reads: Reads { skipped, ..Reads::default() },
+        };
+        scan.read_ahead();
+        scan
+    }
+
+    /// Starts reading the next sstables the scan will reach: one per core at once, and only those
+    /// that fit in the cache with all that queries are using.
+    fn read_ahead(&mut self) {
+        while let Some(source) = self.sources.get(self.next_to_read) {
+            if let Reading::NotStarted(entry) = &source.reading {
+                let Ok(reader) = Arc::clone(&self.readers).try_acquire_owned() else {
+                    return;
+                };
+                let size = entry.size(&self.needed);
+                let Some(reserved) = self.store.cache().try_reserve(size) else {
+                    return;
+                };
+                self.start_reading(self.next_to_read, reserved, Some(reader));
+            }
+            self.next_to_read += 1;
         }
+    }
+
+    /// Starts reading source `i`'s sstable in a task, if it hasn't been, with its room in the cache
+    /// `reserved`. The task holds `reader` until it's done.
+    fn start_reading(
+        &mut self,
+        i: usize,
+        reserved: Reservation,
+        reader: Option<OwnedSemaphorePermit>,
+    ) {
+        let reading = &mut self.sources[i].reading;
+        let Reading::NotStarted(entry) = reading else {
+            return;
+        };
+        let (entry, store, needed) =
+            (entry.clone(), Arc::clone(&self.store), Arc::clone(&self.needed));
+        *reading = Reading::Started(ReadTask(tokio::spawn(async move {
+            let _reader = reader;
+            let (block, reads) = store.read_sstable(&entry, &needed).await?;
+            Ok((block.reserving(reserved), reads))
+        })));
+    }
+
+    /// The block of source `i`'s sstable, which the scan has reached, once it's read. `None` if it's
+    /// a memtable.
+    async fn finish_reading(&mut self, i: usize) -> io::Result<Option<Block>> {
+        if let Reading::NotStarted(entry) = &self.sources[i].reading {
+            // There was no room to read it ahead, but the scan can't go on without it.
+            let reserved = self.store.cache().reserve(entry.size(&self.needed));
+            self.start_reading(i, reserved, None);
+        }
+        self.next_to_read = self.next_to_read.max(i + 1);
+        let Reading::Started(mut task) =
+            std::mem::replace(&mut self.sources[i].reading, Reading::Reached)
+        else {
+            return Ok(None);
+        };
+        let waiting = Instant::now();
+        let (block, reads) = (&mut task.0).await.map_err(io::Error::other)??;
+        self.reads += reads;
+        self.reads.wait += waiting.elapsed();
+        self.read_ahead();
+        Ok(Some(block))
     }
 
     /// What the scan has spent reading sstables so far.
@@ -196,6 +283,7 @@ impl<'a> MergedScan<'a> {
         self.pointers.0.clear();
         self.gathered.iter_mut().for_each(Vec::clear);
         self.live = 0;
+        self.read_ahead();
         while self.live < max {
             let (mut smallest, mut runner_up) = self.smallest_newest();
             self.open_reached(&mut smallest, &mut runner_up).await?;
@@ -293,8 +381,7 @@ impl<'a> MergedScan<'a> {
         {
             let i = self.next_to_open;
             self.next_to_open += 1;
-            if let Some(entry) = self.sources[i].sstable.take() {
-                let block = self.store.read_sstable(&entry, &self.needed, &mut self.reads).await?;
+            if let Some(block) = self.finish_reading(i).await? {
                 let rows = rows_in(&block, &self.range);
                 self.sources[i].next_row = rows.start;
                 self.sources[i].end = rows.end;
@@ -416,7 +503,7 @@ fn sources(
         sources.push(Source {
             recency,
             first_key: first.clone(),
-            sstable: Some(entry),
+            reading: Reading::NotStarted(entry),
             block: None,
             next_row: 0,
             end: 0,
@@ -442,7 +529,7 @@ fn sources(
         sources.push(Source {
             recency: flushed + i,
             first_key: Bound::of(block.key(rows.start).values()),
-            sstable: None,
+            reading: Reading::Reached,
             block: Some(block),
             next_row: rows.start,
             end: rows.end,

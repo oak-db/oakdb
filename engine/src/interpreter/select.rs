@@ -127,8 +127,8 @@ pub(super) async fn keys(
 }
 
 /// Runs a `SELECT`'s compiled query over a table scan, a batch at a time.
-struct RowScan<'a> {
-    scan: MergedScan<'a>,
+struct RowScan {
+    scan: MergedScan,
     query: CompiledQuery,
     /// As `Plan`'s.
     summary: Option<Summary>,
@@ -140,29 +140,31 @@ struct RowScan<'a> {
     profile: Profile,
 }
 
-impl<'a> RowScan<'a> {
+impl RowScan {
     async fn start(
-        table_state: &'a TableState,
+        table_state: &TableState,
         select: &typed::Select,
         functions: &Functions,
     ) -> Result<Self, ExecuteError> {
         let mut profile = Profile::default();
         let plan = Plan::new(table_state, select, functions)?;
-        let compiling = Instant::now();
         let query = plan.query(table_state.layout(), table_state.is_columnar());
-        let needed = query.reads();
+
+        // Started first, so its first sstables are read while the query compiles.
+        let starting = Instant::now();
+        let scan = table_state
+            .scan(&query.reads(), &plan.ranges)
+            .await
+            .map_err(|e| ExecuteError::internal("select", e))?;
+        profile.start = starting.elapsed();
+
+        let compiling = Instant::now();
         // Compiling takes milliseconds of CPU, which would hold up the other requests on this async
         // worker.
         let query = tokio::task::block_in_place(|| jit::compile(&query))
             .map_err(|cause| ExecuteError::internal("compile", cause))?;
         profile.compile = compiling.elapsed();
 
-        let starting = Instant::now();
-        let scan = table_state
-            .scan(&needed, &plan.ranges)
-            .await
-            .map_err(|e| ExecuteError::internal("select", e))?;
-        profile.start = starting.elapsed();
         let sorter = (!plan.descending.is_empty())
             .then(|| Sorter::new(plan.descending, plan.limit, &plan.columns));
         let sink = Sink { sorter, remaining: plan.limit };
@@ -231,15 +233,15 @@ impl<'a> RowScan<'a> {
     async fn scan_next(&mut self) -> Result<bool, ExecuteError> {
         // Timed per batch rather than per row, so timing costs next to nothing.
         let scanning = Instant::now();
-        let reading = self.scan.reads().total();
+        let waited = self.scan.reads().wait;
         let more = self
             .scan
             .next_batch(SCAN_BATCH_ROWS)
             .await
             .map_err(|e| ExecuteError::internal("select", e))?;
-        // What the scan took, less reading sstables, which `Reads` accounts for.
-        let read = self.scan.reads().total().saturating_sub(reading);
-        self.profile.merge += scanning.elapsed().saturating_sub(read);
+        // What the scan took, less waiting for sstables, which `Reads` accounts for.
+        let waited = self.scan.reads().wait.saturating_sub(waited);
+        self.profile.merge += scanning.elapsed().saturating_sub(waited);
         Ok(more)
     }
 
@@ -379,6 +381,8 @@ impl Plan {
             }
             None => usize::MAX,
         };
+        // Clients ask for no rows to learn a table's columns, which shouldn't read any sstable.
+        let ranges = if limit == 0 { Ranges::empty(types.len()) } else { ranges };
         Ok(Plan {
             fields: layout::fields(schema),
             types,

@@ -46,7 +46,7 @@ pub(super) fn lay_out_rows(
 }
 
 /// Encodes `entries` (in key order) as a compressed block of rows of a table of `schema`, laid out
-/// as `layout`.
+/// as `layout`. Also returns its size before compressing.
 ///
 /// # Errors
 /// If a row doesn't have one value per column, or compressing fails.
@@ -54,7 +54,7 @@ pub(super) fn encode(
     entries: &[Entry],
     layout: &Layout,
     schema: &TableSchema,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, usize)> {
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut strings = Vec::new();
@@ -64,7 +64,7 @@ pub(super) fn encode(
     let rows = &mut bytes[HEADER_LEN..deleted_at];
     to_differences(rows, layout.size, &stored_columns(schema, |c| layout.offsets[c]));
     bytes.extend_from_slice(&strings);
-    compress(&bytes)
+    Ok((compress(&bytes)?, bytes.len()))
 }
 
 /// Decodes a decompressed block of `len` rows of a table of `schema`, laid out as `layout`, in place
