@@ -46,6 +46,13 @@ pub(super) fn report(profile: &Profile, reads: &Reads, total: Duration) -> Strin
         reads.fetched / 1024,
         reads.decompressed / 1024,
     );
+    let _ = writeln!(
+        out,
+        "from cache     {:>10}   of {} sections ({} KiB)",
+        reads.cached,
+        reads.sections,
+        reads.cached_size / 1024,
+    );
     let _ = writeln!(out, "sstables skipped{:>9}", reads.skipped);
     out.push('\n');
     let other = total.saturating_sub(measured);

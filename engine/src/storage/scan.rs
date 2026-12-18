@@ -10,7 +10,7 @@ use crate::jit::Batch;
 use crate::row::Value;
 use std::cmp::Ordering;
 use std::io;
-use std::ops::Range;
+use std::ops::{AddAssign, Range};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,10 +62,15 @@ pub struct Reads {
     pub sstables: usize,
     /// Sstables not read, as they hold nothing in the scan's `Ranges`.
     pub skipped: usize,
+    /// How many sections those were, how many of them were in the cache, and the bytes of those.
+    pub sections: usize,
+    pub cached: usize,
+    pub cached_size: usize,
     /// Compressed bytes fetched from S3.
     pub fetched: usize,
     /// The same bytes, decompressed.
     pub decompressed: usize,
+    /// Waiting for S3, or for another query fetching the same.
     pub fetch: Duration,
     pub decompress: Duration,
     /// Checking each block and pointing its strings at their text.
@@ -76,6 +81,21 @@ impl Reads {
     #[must_use]
     pub fn total(&self) -> Duration {
         self.fetch + self.decompress + self.load
+    }
+}
+
+impl AddAssign for Reads {
+    fn add_assign(&mut self, other: Reads) {
+        self.sstables += other.sstables;
+        self.skipped += other.skipped;
+        self.sections += other.sections;
+        self.cached += other.cached;
+        self.cached_size += other.cached_size;
+        self.fetched += other.fetched;
+        self.decompressed += other.decompressed;
+        self.fetch += other.fetch;
+        self.decompress += other.decompress;
+        self.load += other.load;
     }
 }
 

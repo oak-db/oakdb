@@ -51,7 +51,7 @@ docker run -p 7878:7878 \
     -e AWS_REGION=us-east-1 \
     -e AWS_ACCESS_KEY_ID=... \
     -e AWS_SECRET_ACCESS_KEY=... \
-    ghcr.io/oak-db/oakdb --s3-bucket my-bucket
+    ghcr.io/oak-db/oakdb --s3-bucket my-bucket --cache-size 4GB
 ```
 
 The engine takes these options:
@@ -61,6 +61,7 @@ The engine takes these options:
 | `-h`, `--host` | `0.0.0.0` | The address to listen on |
 | `-p`, `--port` | `7878` | The port to listen on |
 | `--s3-bucket` | (required) | The bucket that holds the catalog and every table |
+| `--cache-size` | (required) | How much decompressed data to cache in memory, such as `4GB` |
 | `--s3-endpoint` | AWS S3 | An S3-compatible endpoint, such as a local MinIO or SeaweedFS |
 | `--functions` | none | A folder of `.oak` function libraries, loaded at startup |
 

@@ -10,6 +10,7 @@ mod service;
 mod storage;
 
 use api::engine::v1::engine_service_server::EngineServiceServer;
+use bytesize::ByteSize;
 use clap::Parser;
 use interpreter::EngineState;
 use service::Engine;
@@ -17,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use storage::{CatalogStore, ObjectStore};
+use storage::{Cache, CatalogStore, ObjectStore};
 use tonic::transport::Server;
 
 #[derive(Parser)]
@@ -46,6 +47,11 @@ struct Arguments {
     /// Bucket that holds the catalog and every table.
     #[arg(long)]
     s3_bucket: String,
+
+    /// How much decompressed data to cache in memory, such as 4GB; 0 keeps only what running queries
+    /// use, which may go past any size.
+    #[arg(long)]
+    cache_size: ByteSize,
 
     /// Directory of `.oak` function libraries, loaded at startup in name order.
     #[arg(long)]
@@ -87,7 +93,10 @@ async fn serve(args: Arguments) -> ExitCode {
     };
 
     let objects = ObjectStore::connect(&args.s3_bucket, args.s3_endpoint.as_deref()).await;
-    let catalog_store = match CatalogStore::open(objects).await {
+    let cache_size = usize::try_from(args.cache_size.as_u64())
+        .expect("the cache size fits this machine's addresses");
+    let cache = Cache::new(cache_size);
+    let catalog_store = match CatalogStore::open(objects, cache).await {
         Ok(catalog_store) => catalog_store,
         Err(e) => {
             eprintln!(

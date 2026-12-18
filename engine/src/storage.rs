@@ -1,4 +1,5 @@
 mod block;
+mod cache;
 mod catalog;
 mod columns;
 mod compression;
@@ -15,6 +16,7 @@ mod table;
 
 use crate::row::{Row, Value};
 
+pub use cache::Cache;
 pub use catalog::CatalogStore;
 pub use language::schema::{ColumnSchema, ColumnType, Storage, TableSchema};
 pub use object_store::ObjectStore;

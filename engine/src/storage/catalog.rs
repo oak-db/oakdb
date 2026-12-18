@@ -1,8 +1,9 @@
 use super::format::{Reader, Writer};
 use super::table::TableStore;
-use super::{ObjectStore, TableSchema};
+use super::{Cache, ObjectStore, TableSchema};
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// The catalog version this engine writes.
@@ -15,6 +16,7 @@ pub struct CatalogStore {
     objects: ObjectStore,
     /// The names the catalog lists, as last written.
     tables: Mutex<BTreeSet<String>>,
+    cache: Arc<Cache>,
 }
 
 impl CatalogStore {
@@ -22,12 +24,12 @@ impl CatalogStore {
     ///
     /// # Errors
     /// If the catalog can't be read, or isn't one this engine reads (`InvalidData`).
-    pub async fn open(objects: ObjectStore) -> io::Result<Self> {
+    pub async fn open(objects: ObjectStore, cache: Cache) -> io::Result<Self> {
         let tables = match objects.get(CATALOG_KEY).await? {
             Some(bytes) => read_catalog(&bytes)?,
             None => BTreeSet::new(),
         };
-        Ok(CatalogStore { objects, tables: Mutex::new(tables) })
+        Ok(CatalogStore { objects, tables: Mutex::new(tables), cache: Arc::new(cache) })
     }
 
     /// Opens an existing table's store.
@@ -35,7 +37,7 @@ impl CatalogStore {
     /// # Errors
     /// As `TableStore::open`, prefixed with the table's name.
     pub async fn open_table(&self, name: &str) -> io::Result<TableStore> {
-        TableStore::open(self.table_objects(name))
+        TableStore::open(self.table_objects(name), self.cache.for_table())
             .await
             .map_err(|e| io::Error::new(e.kind(), format!("table '{name}': {e}")))
     }
@@ -74,7 +76,8 @@ impl CatalogStore {
             ));
         }
 
-        let store = TableStore::create(self.table_objects(name), schema).await?;
+        let store =
+            TableStore::create(self.table_objects(name), schema, self.cache.for_table()).await?;
 
         let mut with = tables.clone();
         with.insert(name.to_string());
