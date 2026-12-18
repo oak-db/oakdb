@@ -1,7 +1,7 @@
 //! How values are written into an sstable and checked when it's read back, for both formats: rows
 //! (`rows`) and columns (`columns`).
 
-use super::{Entry, Record};
+use super::{Entry, Record, TableSchema};
 use crate::jit::layout::{self, Field, Place};
 use crate::row::{self, DataType, Value};
 use std::io;
@@ -57,7 +57,7 @@ pub(super) fn write_entries(
 
 /// Whether `check_field` has anything to check in `field`: a referenced field, or an inline `TEXT`
 /// or `BLOB`.
-pub(super) fn needs_check(field: Field) -> bool {
+fn needs_check(field: Field) -> bool {
     field.place == Place::Referenced || field.is_inline_bytes()
 }
 
@@ -65,7 +65,7 @@ pub(super) fn needs_check(field: Field) -> bool {
 /// field is two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's
 /// pointed at its bytes instead (see `jit::layout`). An inline `TEXT` or `BLOB` must be no longer
 /// than its field, and a `TEXT`'s bytes must be UTF-8.
-pub(super) fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
+fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
     let is_text = field.data_type == DataType::Text;
     match field.place {
         Place::Inline(n) if field.is_inline_bytes() => {
@@ -117,18 +117,71 @@ fn encode_reference(value: &[u8], bytes: &mut [u8], strings: &mut Vec<u8>) {
     strings.extend_from_slice(value);
 }
 
-/// Replaces each of `numbers` (offset, width) in `rows` (structs of `size` bytes) with its
-/// difference from the previous row's. The first row keeps its value.
-pub(super) fn to_differences(rows: &mut [u8], size: usize, numbers: &[(usize, usize)]) {
-    each_number(rows, size, numbers, |value, before| (value.wrapping_sub(before), value));
+/// Where rows on disk, structs of some size, hold a column. A columnar sstable's section is rows of
+/// a single column.
+pub(super) struct StoredColumn {
+    /// Where in the row its field starts.
+    pub offset: usize,
+    pub field: Field,
+    /// Whether it's a `DELTA` one: each value is stored as its difference from the previous row's.
+    pub delta: bool,
 }
 
-/// Undoes `to_differences`.
-pub(super) fn from_differences(rows: &mut [u8], size: usize, numbers: &[(usize, usize)]) {
-    each_number(rows, size, numbers, |difference, before| {
+/// Each column of a table of `schema`, stored at `offset(column)` in its rows.
+pub(super) fn stored_columns(
+    schema: &TableSchema,
+    offset: impl Fn(usize) -> usize,
+) -> Vec<StoredColumn> {
+    let delta_columns = schema.delta_columns();
+    let fields = layout::fields(schema).into_iter().enumerate();
+    fields
+        .map(|(c, field)| StoredColumn {
+            offset: offset(c),
+            field,
+            delta: delta_columns.contains(&c),
+        })
+        .collect()
+}
+
+/// Replaces the values of the `DELTA` ones of `columns` in `rows` (structs of `size` bytes) with
+/// their differences from the previous row's. The first row keeps its value.
+pub(super) fn to_differences(rows: &mut [u8], size: usize, columns: &[StoredColumn]) {
+    let numbers = delta_numbers(columns);
+    each_number(rows, size, &numbers, |value, before| (value.wrapping_sub(before), value));
+}
+
+/// Decodes `rows` (structs of `size` bytes, of `columns`) read from disk, in place: undoes
+/// `to_differences`, and checks each field, pointing a referenced one at its bytes in `referenced`.
+/// Those must not move afterwards, or the pointers dangle.
+///
+/// # Errors
+/// As `check_field`.
+pub(super) fn decode_rows(
+    rows: &mut [u8],
+    size: usize,
+    columns: &[StoredColumn],
+    referenced: &[u8],
+) -> io::Result<()> {
+    each_number(rows, size, &delta_numbers(columns), |difference, before| {
         let value = difference.wrapping_add(before);
         (value, value)
     });
+    let checked: Vec<&StoredColumn> =
+        columns.iter().filter(|column| needs_check(column.field)).collect();
+    if !checked.is_empty() {
+        for row in rows.chunks_exact_mut(size) {
+            for column in &checked {
+                check_field(&mut row[column.offset..], column.field, referenced)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The (offset, width) in a row of each of the `DELTA` ones of `columns`.
+fn delta_numbers(columns: &[StoredColumn]) -> Vec<(usize, usize)> {
+    let delta = columns.iter().filter(|column| column.delta);
+    delta.map(|column| (column.offset, layout::field_size(column.field))).collect()
 }
 
 /// For each of `numbers` (offset, width) of every row of `rows` (structs of `size` bytes), calls
@@ -141,6 +194,9 @@ fn each_number(
     numbers: &[(usize, usize)],
     replace: impl Fn(u64, u64) -> (u64, u64),
 ) {
+    if numbers.is_empty() {
+        return;
+    }
     let mut before = vec![0; numbers.len()];
     for row in rows.chunks_exact_mut(size) {
         for (before, &(offset, width)) in before.iter_mut().zip(numbers) {

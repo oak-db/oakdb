@@ -17,15 +17,14 @@
 //!
 //! A `DELTA` column's values are differences, as in a block of rows (see `rows`).
 
-use super::compression::{compress, decompress};
+use super::compression::compress;
 use super::encoding::{
-    check_field, check_row_widths, corrupt, encode_field, from_differences, needs_check,
-    to_differences, write_entries,
+    check_row_widths, corrupt, decode_rows, encode_field, stored_columns, to_differences,
+    write_entries,
 };
 use super::{Entry, TableSchema};
 use crate::jit::layout::{self, Field};
 use crate::row::Value;
-use std::cmp::Ordering;
 use std::io;
 use std::mem::{size_of, size_of_val};
 use std::ops::Range;
@@ -63,13 +62,10 @@ pub(super) fn encode(entries: &[Entry], schema: &TableSchema) -> io::Result<(Vec
     let (columns, deleted) = lay_out_columns(entries, &fields, schema.key(), |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut texts[c]);
     });
-    let delta_columns = schema.delta_columns();
     let mut sections = Vec::with_capacity(fields.len() + 1);
-    for (c, (mut section, text)) in columns.into_iter().zip(texts).enumerate() {
-        if delta_columns.contains(&c) {
-            let size = layout::field_size(fields[c]);
-            to_differences(&mut section, size, &[(0, size)]);
-        }
+    let stored = stored_columns(schema, |_| 0);
+    for ((mut section, text), column) in columns.into_iter().zip(texts).zip(stored) {
+        to_differences(&mut section, layout::field_size(column.field), &[column]);
         section.extend_from_slice(&text);
         sections.push(compress(&section)?);
     }
@@ -89,32 +85,16 @@ pub(super) fn encode(entries: &[Entry], schema: &TableSchema) -> io::Result<(Vec
     Ok((file, sections.iter().map(|section| section.len() as u64).collect()))
 }
 
-/// A columnar sstable's sections, decompressed.
-pub(super) struct Columns {
-    /// How many rows it holds.
-    pub len: usize,
-    /// Each column's section, or `None` for one that wasn't read.
-    pub sections: Vec<Option<Vec<u8>>>,
-    /// The deleted section: a flag per row, 1 for a tombstone.
-    pub deleted: Vec<u8>,
-}
-
-/// Where each of the sections needed, of a file whose sections' compressed lengths are `lengths`,
-/// sits in the file: those of the columns `needed` marks, and the deleted section, which is the
-/// last and always needed. There's a length for each of `needed`'s columns, then the deleted
-/// section's.
+/// Where each of `sections`, which ascend, sits in a file whose sections' compressed lengths are
+/// `lengths`.
 #[must_use]
-pub(super) fn section_ranges(lengths: &[u64], needed: &[bool]) -> Vec<(usize, Range<u64>)> {
-    let deleted = lengths.len() - 1;
-    let mut at = (HEADER_LEN + size_of_val(lengths)) as u64;
-    let mut ranges = Vec::new();
-    for (i, &length) in lengths.iter().enumerate() {
-        if i == deleted || needed[i] {
-            ranges.push((i, at..at + length));
-        }
-        at += length;
-    }
-    ranges
+pub(super) fn section_ranges(lengths: &[u64], sections: &[usize]) -> Vec<Range<u64>> {
+    let first = (HEADER_LEN + size_of_val(lengths)) as u64;
+    let range = |&i: &usize| {
+        let at = first + lengths[..i].iter().sum::<u64>();
+        at..at + lengths[i]
+    };
+    sections.iter().map(range).collect()
 }
 
 /// `ranges`, which ascend, merged where one ends where the next starts: the stretches of the file
@@ -131,17 +111,17 @@ pub(super) fn coalesce<'a>(ranges: impl IntoIterator<Item = &'a Range<u64>>) -> 
     stretches
 }
 
-/// Each of `ranges`' sections, with its index, sliced out of `fetched`: the bytes of `stretches`,
-/// as `coalesce` made them of `ranges`.
+/// Each of `ranges`' sections, sliced out of `fetched`: the bytes of `stretches`, as `coalesce`
+/// made them of `ranges`.
 #[must_use]
 pub(super) fn slice_sections<'a>(
-    ranges: &[(usize, Range<u64>)],
+    ranges: &[Range<u64>],
     stretches: &[Range<u64>],
     fetched: &'a [Vec<u8>],
-) -> Vec<(usize, &'a [u8])> {
+) -> Vec<&'a [u8]> {
     ranges
         .iter()
-        .map(|(i, range)| {
+        .map(|range| {
             // Each section is in the stretch that covers it.
             let s = stretches
                 .iter()
@@ -149,72 +129,32 @@ pub(super) fn slice_sections<'a>(
             let s = s.expect("every section is in a stretch");
             let (from, to) = (range.start - stretches[s].start, range.end - stretches[s].start);
             #[allow(clippy::cast_possible_truncation)] // within the bytes fetched
-            (*i, &fetched[s][from as usize..to as usize])
+            &fetched[s][from as usize..to as usize]
         })
         .collect()
 }
 
-impl Columns {
-    /// Decompresses `sections`, each with its index in the file, of a sstable of `len` rows and
-    /// `columns` columns. The deleted section, the last, must be among them.
-    ///
-    /// # Errors
-    /// If a section fails its checksum, or an index is past the deleted section's.
-    pub(super) fn from_sections(
-        len: usize,
-        columns: usize,
-        sections: &[(usize, &[u8])],
-    ) -> io::Result<Columns> {
-        let mut read = Columns { len, sections: vec![None; columns], deleted: Vec::new() };
-        for &(i, compressed) in sections {
-            let section = decompress(compressed)?;
-            match i.cmp(&columns) {
-                Ordering::Less => read.sections[i] = Some(section),
-                Ordering::Equal => read.deleted = section,
-                Ordering::Greater => return Err(corrupt("a section is past the deleted one")),
-            }
+/// Decodes section `i` of a columnar sstable of `len` rows of a table of `schema`, decompressed, in
+/// place: a column's (see `decode_rows`), or the deleted one, the last, which is only checked.
+/// `section` must not move afterwards, or the pointers to its strings dangle.
+///
+/// # Errors
+/// If it's missing rows, the deleted one isn't a flag per row, or a string in it is out of bounds
+/// or not UTF-8.
+pub(super) fn decode(
+    section: &mut [u8],
+    i: usize,
+    len: usize,
+    schema: &TableSchema,
+) -> io::Result<()> {
+    let Some(column) = stored_columns(schema, |_| 0).into_iter().nth(i) else {
+        if section.len() != len {
+            return Err(corrupt("the deleted section isn't a flag per row"));
         }
-        Ok(read)
-    }
-
-    /// Checks the sections of a table of `schema`: each has its rows, and the key's was read. Undoes
-    /// their deltas and points their strings at their text; sections never move again.
-    ///
-    /// # Errors
-    /// If a section is missing rows, a string in one is out of bounds or not UTF-8, or a key
-    /// column's wasn't read.
-    pub(super) fn check(&mut self, schema: &TableSchema) -> io::Result<()> {
-        let fields = layout::fields(schema);
-        if self.deleted.len() != self.len || self.sections.len() != fields.len() {
-            return Err(corrupt("a section is missing rows"));
-        }
-        if schema.key().iter().any(|&c| self.sections[c].is_none()) {
-            return Err(io::Error::other("a key column's section wasn't read"));
-        }
-        let delta_columns = schema.delta_columns();
-        for (c, section) in self.sections.iter_mut().enumerate() {
-            let Some(section) = section else {
-                continue;
-            };
-            let size = layout::field_size(fields[c]);
-            let fields_len = self.len.checked_mul(size).filter(|&len| len <= section.len());
-            let (bytes, text) = section
-                .split_at_mut(fields_len.ok_or_else(|| corrupt("a section is missing rows"))?);
-            if delta_columns.contains(&c) {
-                from_differences(bytes, size, &[(0, size)]);
-            }
-            if needs_check(fields[c]) {
-                for field in bytes.chunks_exact_mut(size) {
-                    check_field(field, fields[c], text)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// How many bytes were decompressed.
-    #[must_use]
-    pub(super) fn decompressed(&self) -> usize {
-        self.sections.iter().flatten().map(Vec::len).sum::<usize>() + self.deleted.len()
-    }
+        return Ok(());
+    };
+    let size = layout::field_size(column.field);
+    let split = len.checked_mul(size).and_then(|at| section.split_at_mut_checked(at));
+    let (rows, text) = split.ok_or_else(|| corrupt("a section is missing rows"))?;
+    decode_rows(rows, size, &[column], text)
 }

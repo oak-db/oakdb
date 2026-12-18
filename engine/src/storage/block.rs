@@ -23,14 +23,15 @@
 //! A table's blocks are all of its storage's shape, so a scan of rows only meets blocks of rows,
 //! and a scan of columns only blocks of columns.
 
-use super::columns::{self, Columns};
+use super::cache::Section;
+use super::columns;
 use super::rows::{self, HEADER_LEN};
 use super::{Entry, Storage, TableSchema};
 use crate::jit::layout::{self, Field, Layout};
 use crate::row::{Value, ValueRef};
 use std::cmp::Ordering;
-use std::io;
-use std::ops::Range;
+use std::collections::BTreeMap;
+use std::ops::{Deref, Range};
 
 // Fields are little-endian in memory and on disk. Compiled code reads blocks in place, so the
 // engine needs a little-endian CPU.
@@ -56,7 +57,7 @@ enum Data {
     /// strings. It's one buffer, as the sstable is: it's read in place, and its `TEXT` fields point
     /// into its strings, so it can't be split or moved.
     Rows {
-        bytes: Vec<u8>,
+        bytes: Bytes,
         deleted_at: usize,
         /// Where a row puts each column's field.
         layout: Layout,
@@ -65,40 +66,56 @@ enum Data {
     /// table's memtable.
     Columns {
         /// Each column's values, then its text; `None` for one that wasn't read.
-        sections: Vec<Option<Vec<u8>>>,
-        deleted: Vec<u8>,
+        sections: Vec<Option<Bytes>>,
+        deleted: Bytes,
     },
 }
 
+/// What a block reads: an sstable's section, shared with other queries, or a memtable's rows, laid
+/// out for it alone.
+enum Bytes {
+    Cached(Section),
+    Own(Vec<u8>),
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Cached(section) => section,
+            Bytes::Own(bytes) => bytes,
+        }
+    }
+}
+
 impl Block {
-    /// A block over a decompressed row sstable of a table of `schema`, laid out as `layout`, read
-    /// in place (see `rows::decode`).
-    ///
-    /// # Errors
-    /// If `bytes` isn't a block of rows laid out as `layout`, or a string in it is out of bounds or
-    /// not UTF-8.
+    /// A block over a row sstable's section, of `len` rows of a table of `schema`, laid out as
+    /// `layout` and decoded (see `rows::decode`).
     pub(super) fn from_rows(
-        mut bytes: Vec<u8>,
+        section: Section,
+        len: usize,
         layout: &Layout,
         schema: &TableSchema,
-    ) -> io::Result<Block> {
-        let decoded = rows::decode(&mut bytes, layout, schema)?;
-        // Moving `bytes` keeps its buffer where it is, so the pointers `decode` wrote stay valid.
-        let data = Data::Rows { bytes, deleted_at: decoded.deleted_at, layout: layout.clone() };
-        Ok(Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), decoded.len))
+    ) -> Block {
+        let deleted_at = HEADER_LEN + len * layout.size;
+        let data = Data::Rows { bytes: Bytes::Cached(section), deleted_at, layout: layout.clone() };
+        Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), len)
     }
 
-    /// A block over a columnar sstable's sections, of a table of `schema`. Columns that weren't
-    /// read can't be read.
-    ///
-    /// # Errors
-    /// As `Columns::check`: a section is missing rows, a string in one is out of bounds or not
-    /// UTF-8, or the key's wasn't read.
-    pub(super) fn from_columns(mut columns: Columns, schema: &TableSchema) -> io::Result<Block> {
-        columns.check(schema)?;
-        let len = columns.len;
-        let data = Data::Columns { sections: columns.sections, deleted: columns.deleted };
-        Ok(Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), len))
+    /// A block over a columnar sstable's sections, of `len` rows of a table of `schema`, by their
+    /// place in it and decoded (see `columns::decode`). The key's and the deleted one must be among
+    /// them; the other columns can't be read if they aren't.
+    pub(super) fn from_columns(
+        mut sections: BTreeMap<usize, Section>,
+        len: usize,
+        schema: &TableSchema,
+    ) -> Block {
+        let fields = layout::fields(schema);
+        let deleted = sections.remove(&fields.len()).expect("the deleted section is always read");
+        let columns = (0..fields.len()).map(|c| sections.remove(&c).map(Bytes::Cached)).collect();
+        let data = Data::Columns { sections: columns, deleted: Bytes::Cached(deleted) };
+        Block::new(fields, schema.key().to_vec(), data, Vec::new(), len)
     }
 
     /// A block over a memtable snapshot of a table of `schema` (in key order): as rows, or as
@@ -117,14 +134,15 @@ impl Block {
                     columns::lay_out_columns(&entries, &fields, key, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
-                Data::Columns { sections: sections.into_iter().map(Some).collect(), deleted }
+                let sections = sections.into_iter().map(|section| Some(Bytes::Own(section)));
+                Data::Columns { sections: sections.collect(), deleted: Bytes::Own(deleted) }
             }
             Storage::Tabular => {
                 let (bytes, deleted_at) =
                     rows::lay_out_rows(&entries, layout, key, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
-                Data::Rows { bytes, deleted_at, layout: layout.clone() }
+                Data::Rows { bytes: Bytes::Own(bytes), deleted_at, layout: layout.clone() }
             }
         };
         let len = entries.len();
@@ -240,8 +258,8 @@ impl Block {
 
     /// Row `i`'s value of column `c`, which was read.
     fn value(&self, i: usize, c: usize) -> ValueRef<'_> {
-        let field = self.field(i, c).expect("`from_columns` checked the key was read");
-        // SAFETY: a TEXT field points at UTF-8 that `rows::decode` or `Columns::check` checked, or
+        let field = self.field(i, c).expect("the key is always read");
+        // SAFETY: a TEXT field points at UTF-8 that `rows::decode` or `columns::decode` checked, or
         // into `_memtable_entries`, and either lives as long as `self`. They checked an inline TEXT
         // in place, and `from_memtable` wrote one from a `String`.
         unsafe { layout::read_ref(self.fields[c], field) }
