@@ -111,7 +111,7 @@ impl EngineState {
     pub(super) async fn drop_table(&self, name: &str) -> Result<(), ExecuteError> {
         let table = self.registry.write().await.remove(name);
         if let Err(e) =
-            self.catalog.drop_table(name, table.as_ref().map(|table| &table.store)).await
+            self.catalog.drop_table(name, table.as_ref().map(|table| &*table.store)).await
         {
             if let Some(table) = table {
                 self.registry.write().await.insert(name.to_string(), table);
@@ -136,7 +136,7 @@ pub(super) struct TableState {
     memtables: RwLock<Memtables>,
     /// Held by the one flush running.
     flushing: tokio::sync::Mutex<()>,
-    store: TableStore,
+    store: Arc<TableStore>,
 }
 
 struct Memtables {
@@ -153,7 +153,7 @@ impl TableState {
             name,
             memtables: RwLock::new(Memtables { live: Arc::new(SkipList::new()), frozen: None }),
             flushing: tokio::sync::Mutex::new(()),
-            store,
+            store: Arc::new(store),
         }
     }
 
@@ -202,11 +202,7 @@ impl TableState {
     ///
     /// # Errors
     /// As `TableStore::scan_merged`.
-    pub(super) async fn scan(
-        &self,
-        needed: &[bool],
-        ranges: &Ranges,
-    ) -> io::Result<MergedScan<'_>> {
+    pub(super) async fn scan(&self, needed: &[bool], ranges: &Ranges) -> io::Result<MergedScan> {
         let memtables = self.memtables();
         self.store.scan_merged(&memtables, needed, ranges).await
     }

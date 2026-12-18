@@ -4,13 +4,13 @@ use crate::storage::Reads;
 use std::fmt::Write;
 use std::time::Duration;
 
-/// A `SELECT`'s time outside reading sstables, and its row counts.
+/// A `SELECT`'s time outside waiting for sstables, and its row counts.
 #[derive(Debug, Default)]
 pub(super) struct Profile {
     pub compile: Duration,
     /// Snapshotting the memtable and listing the sstables.
     pub start: Duration,
-    /// Pulling rows out of the scan, less reading sstables: the merge.
+    /// Pulling rows out of the scan, less waiting for sstables: the merge.
     pub merge: Duration,
     /// The compiled loop.
     pub run: Duration,
@@ -22,14 +22,13 @@ pub(super) struct Profile {
 }
 
 /// One line per step, in the order a row meets them, then the rest of `total`, the query's wall
-/// time, that no step accounts for.
+/// time, that no step accounts for. Then what reading sstables took, which adds up to more than the
+/// query waited for it, as they're read at once.
 pub(super) fn report(profile: &Profile, reads: &Reads, total: Duration) -> String {
     let steps = [
-        ("compile", profile.compile),
         ("start scan", profile.start),
-        ("fetch", reads.fetch),
-        ("decompress", reads.decompress),
-        ("load", reads.load),
+        ("compile", profile.compile),
+        ("read wait", reads.wait),
         ("merge", profile.merge),
         ("run loop", profile.run),
         ("output", profile.output),
@@ -61,5 +60,11 @@ pub(super) fn report(profile: &Profile, reads: &Reads, total: Duration) -> Strin
         let _ = writeln!(out, "{step:<14} {:>10.3} ms {share:>6.1}%", time.as_secs_f64() * 1000.0);
     }
     let _ = writeln!(out, "{:<14} {:>10.3} ms", "total", total.as_secs_f64() * 1000.0);
+    out.push_str("\nreading sstables, added up over every thread:\n");
+    for (step, time) in
+        [("fetch", reads.fetch), ("decompress", reads.decompress), ("load", reads.load)]
+    {
+        let _ = writeln!(out, "{step:<14} {:>10.3} ms", time.as_secs_f64() * 1000.0);
+    }
     out
 }

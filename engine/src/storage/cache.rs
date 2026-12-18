@@ -36,8 +36,10 @@ struct Contents {
     idle: BTreeMap<u64, Key>,
     /// Counts the times a section was let go of.
     clock: u64,
-    /// How many bytes the sections take.
+    /// How many bytes the sections take, with those being loaded.
     size: usize,
+    /// How many bytes queries have reserved (see `Reservation`).
+    reserved: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -93,11 +95,24 @@ impl Drop for Section {
     }
 }
 
+/// Room in the cache for the sections a query reads of an sstable, until it's done with them.
+pub(super) struct Reservation {
+    size: usize,
+    cache: Arc<Cache>,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.cache.contents().reserved -= self.size;
+    }
+}
+
 /// Sections a query is loading, which no other loads meanwhile. Those it hasn't loaded when it's
 /// dropped are left for another to.
 struct Claim {
     cache: Arc<Cache>,
-    keys: Vec<Key>,
+    /// The sections, and their sizes.
+    keys: Vec<(Key, usize)>,
     /// What those waiting listen to (see `Slot::Loading`). Closes when dropped, after `drop` here.
     loading: watch::Sender<String>,
 }
@@ -107,14 +122,13 @@ impl Claim {
     fn fill(mut self, loaded: Vec<Vec<u8>>, found: &mut BTreeMap<usize, Section>) {
         debug_assert_eq!(self.keys.len(), loaded.len(), "every section claimed is loaded");
         let mut contents = self.cache.contents();
-        for (key, bytes) in self.keys.drain(..).zip(loaded) {
+        for ((key, size), bytes) in self.keys.drain(..).zip(loaded) {
+            debug_assert_eq!(size, bytes.len(), "decompressing checks the size");
             let bytes = Arc::new(bytes);
-            contents.size += bytes.len();
             let slot = Slot::Loaded { bytes: Arc::clone(&bytes), users: 1, idle_since: 0 };
             contents.slots.insert(key.clone(), slot);
             found.insert(key.section, Section { key, bytes, cache: Arc::clone(&self.cache) });
         }
-        self.cache.evict(contents);
     }
 
     /// Fails the queries waiting too, as loading failed with `error`: with S3 down, each would
@@ -129,8 +143,9 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut contents = self.cache.contents();
-        for key in &self.keys {
+        for (key, size) in &self.keys {
             contents.slots.remove(key);
+            contents.size -= size;
         }
     }
 }
@@ -171,7 +186,25 @@ impl Cache {
 }
 
 impl TableCache {
-    /// The `sections` of the table's `sstable`, by their place in it, adding what reading them took
+    /// Reserves `size` bytes, or `None` if the queries would then hold more than the cache's size.
+    pub(super) fn try_reserve(&self, size: usize) -> Option<Reservation> {
+        let mut contents = self.cache.contents();
+        let reserved = contents.reserved.checked_add(size)?;
+        if reserved > self.cache.max_size {
+            return None;
+        }
+        contents.reserved = reserved;
+        Some(Reservation { size, cache: Arc::clone(&self.cache) })
+    }
+
+    /// Reserves `size` bytes, even past the cache's size: for what a query can't go on without.
+    pub(super) fn reserve(&self, size: usize) -> Reservation {
+        self.cache.contents().reserved += size;
+        Reservation { size, cache: Arc::clone(&self.cache) }
+    }
+
+    /// The `sections` of the table's `sstable`, by their place in it, each given with its
+    /// decompressed size, adding what reading them took
     /// to `reads`. `load` loads those it's given, in order: the ones that aren't in the cache, nor
     /// being loaded by another query.
     ///
@@ -181,7 +214,7 @@ impl TableCache {
     pub(super) async fn sections<L>(
         &self,
         sstable: &str,
-        sections: &[usize],
+        sections: &[(usize, usize)],
         reads: &mut Reads,
         load: impl Fn(Vec<usize>) -> L,
     ) -> io::Result<BTreeMap<usize, Section>>
@@ -195,7 +228,7 @@ impl TableCache {
             // Its own come first, before waiting for another's: no two queries can then wait for
             // each other.
             if !claim.keys.is_empty() {
-                let missing = claim.keys.iter().map(|key| key.section).collect();
+                let missing = claim.keys.iter().map(|(key, _)| key.section).collect();
                 let (loaded, took) = load(missing).await.inspect_err(|e| claim.fail(e))?;
                 *reads += took;
                 claim.fill(loaded, &mut found);
@@ -218,7 +251,7 @@ impl TableCache {
     fn find_or_claim(
         &self,
         sstable: &str,
-        sections: &[usize],
+        sections: &[(usize, usize)],
         found: &mut BTreeMap<usize, Section>,
         reads: &mut Reads,
     ) -> (Claim, Option<watch::Receiver<String>>) {
@@ -226,8 +259,8 @@ impl TableCache {
         let mut claim = Claim { cache: Arc::clone(&self.cache), keys: Vec::new(), loading: sender };
         let mut loading = None;
         let mut contents = self.cache.contents();
-        let Contents { slots, idle, .. } = &mut *contents;
-        for &section in sections {
+        let Contents { slots, idle, size: cached, .. } = &mut *contents;
+        for &(section, size) in sections {
             if found.contains_key(&section) {
                 continue;
             }
@@ -246,10 +279,13 @@ impl TableCache {
                 Some(Slot::Loading(other)) => loading = Some(other.clone()),
                 None => {
                     slots.insert(key.clone(), Slot::Loading(receiver.clone()));
-                    claim.keys.push(key);
+                    claim.keys.push((key, size));
+                    *cached += size;
                 }
             }
         }
+        // Makes room for what's claimed before it's loaded.
+        self.cache.evict(contents);
         (claim, loading)
     }
 }
