@@ -13,7 +13,7 @@ use crate::functions::Bodies;
 use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{Key, MergedScan, Ranges};
+use crate::storage::{ColumnRange, Key, MergedScan, Ranges};
 use api::engine::v1 as proto;
 use language::functions::Functions;
 use language::typed;
@@ -258,7 +258,8 @@ struct Plan {
     summary: Option<Summary>,
     /// The bodies of the functions its values call that have one.
     bodies: Bodies,
-    /// Whether each `ORDER BY` value sorts largest first; empty without one.
+    /// Whether each `ORDER BY` value sorts largest first; empty without one, or if the scan's
+    /// order is already the one it asks for.
     descending: Vec<bool>,
     /// The result's columns, named as written, or as `AS` says.
     columns: Vec<output::ResultColumn>,
@@ -319,6 +320,12 @@ impl Plan {
         let schema = table_state.schema();
         let types = schema.column_types();
         let ranges = ranges::extract(filter.as_ref(), schema.key(), &types);
+        let mut descending: Vec<bool> =
+            select.order_by.iter().map(|order| order.descending).collect();
+        if !grouped && in_key_order(&values[columns.len()..], &descending, schema.key(), &ranges) {
+            values.truncate(columns.len());
+            descending.clear();
+        }
 
         let (output, summary) = if grouped {
             let slots = slots.iter().map(|slot| compiled_slot(slot, &bodies));
@@ -353,7 +360,7 @@ impl Plan {
             output,
             summary,
             bodies,
-            descending: select.order_by.iter().map(|order| order.descending).collect(),
+            descending,
             columns,
             limit,
         })
@@ -371,6 +378,28 @@ impl Plan {
             bodies: &self.bodies,
         }
     }
+}
+
+/// Whether rows in the order of their key columns, `key`, are already sorted by `values`, each
+/// `descending` or not. A column that `ranges` fix to one value doesn't affect the order.
+fn in_key_order(values: &[jit::Expr], descending: &[bool], key: &[usize], ranges: &Ranges) -> bool {
+    let fixed = |c: usize| {
+        let ColumnRange { low, high } = &ranges.columns[c];
+        low.is_some() && low == high
+    };
+    let mut key = key.iter().filter(|&&c| !fixed(c));
+    for (value, descending) in values.iter().zip(descending) {
+        let jit::Expr::Input(jit::Input::Column(c)) = value else { return false };
+        if fixed(*c) {
+            continue;
+        }
+        match key.next() {
+            Some(next) if next == c && !descending => {}
+            Some(_) => return false,
+            None => return true, // no two rows have the same key, so nothing is left to sort
+        }
+    }
+    true
 }
 
 /// Each of `exprs`, folded (see `eval::fold`).
