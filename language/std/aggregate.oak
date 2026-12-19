@@ -4,7 +4,8 @@
 // One declared with START and STEP keeps its own value: START is its value after the group's first
 // row, and STEP after each later one, where every aggregate it names has its value before the row.
 // A group keeps each aggregate once for the same arguments, however many calls read it. MERGE
-// combines two groups, LEFT's rows before RIGHT's; nothing runs it yet.
+// combines two groups, LEFT's rows before RIGHT's: the engine aggregates parts of a table at once,
+// then combines them. Without one, it aggregates them one at a time.
 
 /// How many rows the group has.
 AGGREGATE count() -> i64 {

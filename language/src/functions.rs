@@ -181,7 +181,6 @@ pub enum Body {
     Accumulator {
         start: typed::Expr<ValueInput>,
         step: typed::Expr<StepInput>,
-        // Typed and checked, but nothing runs it yet.
         merge: Option<Box<typed::Expr<MergeInput>>>,
         empty: Option<Box<typed::Expr<NoInput>>>,
     },

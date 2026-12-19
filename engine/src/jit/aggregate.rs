@@ -15,20 +15,21 @@
 //! ```
 //!
 //! A branch, not a select: a `STEP` may fail on the first row, as dividing by `count() - 1`.
+//!
+//! Two groups' states merge into one with each kept slot's `MERGE`, compiled too (see
+//! `emit_merge`), and each quantile's values one after the other.
 
-use super::expr::RowContext;
-use super::expr::{self, Emit};
+use super::expr::{self, Emit, Errors, RowAccess, RowContext};
 use super::ir::Ir;
 use super::layout::{self, Field, Layout};
-use super::orc::{Batch, Compiled};
-use crate::error::EvaluationError;
+use super::query::MERGE_SYMBOL;
 use crate::functions::{AggregateFunction, emit_cast, quantile_q};
-use crate::jit::{Expr, Slot};
+use crate::jit::{Expr, Query, Slot};
 use crate::row::{DataType, Value};
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::core::{
-    LLVMAppendBasicBlockInContext, LLVMBuildBr, LLVMBuildCondBr, LLVMGetBasicBlockParent,
-    LLVMGetInsertBlock, LLVMPositionBuilderAtEnd,
+    LLVMAddFunction, LLVMAppendBasicBlockInContext, LLVMBuildBr, LLVMBuildCondBr, LLVMBuildRet,
+    LLVMGetBasicBlockParent, LLVMGetInsertBlock, LLVMGetParam, LLVMPositionBuilderAtEnd,
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 
@@ -162,6 +163,84 @@ unsafe fn emit_native(
     }
 }
 
+/// Emits the function `MERGE_SYMBOL`, which updates the state `left`, of `slots`, to what it would
+/// be had it gone on to the rows of `right`. Both have seen rows. It leaves native slots alone.
+/// Returns whether it did: not if a kept slot has no `MERGE`.
+///
+/// ```text
+/// u64 merge(struct state *left, const struct state *right, arena) {
+///     each kept slot of *left = its MERGE, of every slot's value in both before it;
+/// }
+/// ```
+pub(super) unsafe fn emit_merge(
+    ir: &Ir,
+    query: &Query,
+    slots: &[Slot],
+    state_type: LLVMTypeRef,
+) -> bool {
+    if slots.iter().any(|slot| slot.kept.as_ref().is_some_and(|kept| kept.merge.is_none())) {
+        return false;
+    }
+    unsafe {
+        let function_type = ir.function_type(ir.i64, &[ir.pointer, ir.pointer, ir.pointer]);
+        let function = LLVMAddFunction(ir.module, MERGE_SYMBOL.as_ptr(), function_type);
+        let (left, right) = (LLVMGetParam(function, 0), LLVMGetParam(function, 1));
+        let entry = LLVMAppendBasicBlockInContext(ir.context, function, c"entry".as_ptr());
+        LLVMPositionBuilderAtEnd(ir.builder, entry);
+        let errors = Errors::new(ir);
+
+        // `Slot(2 * k)` is the left's slot `k`, and `Slot(2 * k + 1)` the right's.
+        let types = &field_types(ir, slots, query.types)[1..];
+        let field = |state, k| ir.struct_field(state_type, state, 1 + k);
+        let mut before = Vec::with_capacity(2 * slots.len());
+        for (k, &ty) in types.iter().enumerate() {
+            before.extend([ir.load(ty, field(left, k)), ir.load(ty, field(right, k))]);
+        }
+        let context = RowContext {
+            ir,
+            column_types: query.types,
+            fields: query.fields,
+            // A `MERGE` reads no row.
+            access: RowAccess::Columns { bases: Vec::new(), i: ir.const_i64(0) },
+            errors: &errors,
+            slots: &before,
+            parameters: &[],
+            bodies: query.bodies,
+            arena: LLVMGetParam(function, 2),
+        };
+        for (k, slot) in slots.iter().enumerate() {
+            if let Some(merge) = slot.kept.as_ref().and_then(|kept| kept.merge.as_ref()) {
+                ir.store(merge.emit(&context), field(left, k));
+            }
+        }
+        LLVMBuildRet(ir.builder, errors.result(ir, ir.const_i64(0)));
+    }
+    true
+}
+
+/// Moves each quantile's values in `right` to the end of `left`'s, which leaves `right` with
+/// none. Both are states laid out as `layout`, of a group that has rows.
+///
+/// # Safety
+/// As `release`, for both.
+pub(super) unsafe fn append_values(
+    accumulators: &[Accumulator],
+    layout: &Layout,
+    left: &mut [u8],
+    right: &mut [u8],
+) {
+    for (accumulator, &offset) in accumulators.iter().zip(&layout.offsets[1..]) {
+        if let Accumulator::Quantile { .. } = accumulator {
+            // SAFETY: a group with a row has values (see `push_value`), and nothing else uses them.
+            unsafe {
+                let (left, right) =
+                    (quantile_values(&left[offset..]), quantile_values(&right[offset..]));
+                (*left).append(&mut *right);
+            }
+        }
+    }
+}
+
 /// Pushes `x` onto `values` and returns it; if `values` is null, makes a new list. The compiled loop
 /// calls it at its address in this process.
 ///
@@ -175,49 +254,6 @@ unsafe extern "C" fn push_value(values: *mut Vec<f64>, x: f64) -> *mut Vec<f64> 
     // SAFETY: the caller vouches for it.
     unsafe { (*values).push(x) };
     values
-}
-
-/// A query compiled to aggregate the rows that pass as one group, over every batch it runs on.
-pub struct OneGroupQuery {
-    compiled: Compiled,
-    accumulators: Vec<Accumulator>,
-    /// The `seen` byte and the accumulators, laid out as `compiled.output()`.
-    state: Vec<u8>,
-}
-
-impl OneGroupQuery {
-    /// The query `compiled` keeps `slots`, over columns of `column_types`.
-    pub(super) fn new(compiled: Compiled, slots: &[Slot], column_types: &[DataType]) -> Self {
-        let accumulators = slots.iter().map(|slot| Accumulator::of(slot, column_types)).collect();
-        let state = vec![0; compiled.output().size];
-        OneGroupQuery { compiled, accumulators, state }
-    }
-
-    /// Runs the query over `batch`'s rows, adding those that pass to the aggregates. Returns how
-    /// many passed.
-    ///
-    /// # Errors
-    /// If computing a value failed on some row, which leaves the aggregates with nothing to
-    /// finish as.
-    ///
-    /// # Safety
-    /// `batch` must be as `Batch` says, for the query's input.
-    pub unsafe fn run(&mut self, batch: Batch) -> Result<usize, EvaluationError> {
-        // SAFETY: the caller vouches for the batch, and `state` holds the accumulators.
-        unsafe { self.compiled.run(batch, self.state.as_mut_ptr()) }
-    }
-
-    /// What the aggregates finish as, over every row that passed so far.
-    pub fn finish(&self) -> Vec<Option<Value>> {
-        finish(&self.accumulators, self.compiled.output(), &self.state)
-    }
-}
-
-impl Drop for OneGroupQuery {
-    fn drop(&mut self) {
-        // SAFETY: the accumulators are as the loop left them, and released only here.
-        unsafe { release(&self.accumulators, self.compiled.output(), &mut self.state) };
-    }
 }
 
 /// Frees each quantile's values in `state`, laid out as `layout`, and sets its pointer back to

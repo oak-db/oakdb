@@ -1,5 +1,5 @@
-//! A query that aggregates the rows that pass per group: the rows for which its keys, some values
-//! of a row, all come to the same.
+//! A query that aggregates the rows that pass: per group, the rows for which its keys, some values
+//! of a row, all come to the same; or all as one group.
 //!
 //! The compiled loop computes a row's keys and asks `group` here for its group's accumulators,
 //! which it then updates in place as a query of aggregates does its own:
@@ -9,8 +9,11 @@
 //! struct state *acc = group(groups, &key);
 //! ... update each field of *acc ...
 //! ```
+//!
+//! Without keys, every row is of one group, whose state the loop updates directly.
 
 use super::aggregate::{self, Accumulator};
+use super::arena::Arena;
 use super::expr::RowContext;
 use super::expr::{Emit, value_types};
 use super::layout::{self, Field, Layout};
@@ -20,31 +23,57 @@ use crate::jit::{Expr, Slot};
 use crate::row::{self, DataType, Value, ValueRef};
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use std::slice;
+use std::sync::Arc;
 
-/// A query compiled to aggregate the rows that pass per group, over every batch it runs on.
-pub struct GroupQuery {
+/// A query compiled to aggregate the rows that pass: per group, or all as one. Tasks may share it,
+/// each with `Aggregates` of its own.
+pub struct AggregateQuery {
     compiled: Compiled,
     accumulators: Vec<Accumulator>,
-    /// Boxed, as the compiled loop is handed its address.
-    groups: Box<Groups>,
+    /// The types of a group's keys, and how the loop lays them out for `group`. `None` if every row
+    /// is of one group.
+    key: Option<(Vec<DataType>, Layout)>,
 }
 
-impl GroupQuery {
-    /// The query `compiled` groups rows by `keys`, which it hands `group` laid out as `key_layout`,
-    /// and keeps `slots` for each group, over columns of `column_types`.
+impl AggregateQuery {
+    /// The query `compiled` groups rows by `key`, the values it hands `group` and their layout, and
+    /// keeps `slots` for each group, over columns of `column_types`.
     pub(super) fn new(
         compiled: Compiled,
-        key_layout: Layout,
-        keys: &[Expr],
+        key: Option<(&[Expr], Layout)>,
         slots: &[Slot],
         column_types: &[DataType],
     ) -> Self {
-        let accumulators: Vec<Accumulator> =
-            slots.iter().map(|slot| Accumulator::of(slot, column_types)).collect();
-        let initial_state = vec![0; compiled.output().size];
-        let groups =
-            Box::new(Groups::new(value_types(keys, column_types), key_layout, initial_state));
-        GroupQuery { compiled, accumulators, groups }
+        let accumulators = slots.iter().map(|slot| Accumulator::of(slot, column_types)).collect();
+        let key = key.map(|(keys, layout)| (value_types(keys, column_types), layout));
+        AggregateQuery { compiled, accumulators, key }
+    }
+
+    /// Whether what it aggregates can be merged: each of its aggregates has a `MERGE`.
+    #[must_use]
+    pub fn merges(&self) -> bool {
+        self.compiled.merges()
+    }
+}
+
+/// What a query has aggregated of the rows it has run over so far.
+pub struct Aggregates {
+    query: Arc<AggregateQuery>,
+    /// Boxed, as the compiled loop is handed its address.
+    groups: Box<Groups>,
+    arena: Arena,
+}
+
+impl Aggregates {
+    /// Those of `query` over no rows.
+    #[must_use]
+    pub fn new(query: Arc<AggregateQuery>) -> Self {
+        let initial_state = vec![0; query.compiled.output().size];
+        let groups = match &query.key {
+            Some((types, layout)) => Groups::new(types.clone(), layout.clone(), initial_state),
+            None => Groups::one(initial_state),
+        };
+        Aggregates { query, groups: Box::new(groups), arena: Arena::default() }
     }
 
     /// Runs the query over `batch`'s rows, adding those that pass to their groups' aggregates.
@@ -57,38 +86,70 @@ impl GroupQuery {
     /// # Safety
     /// `batch` must be as `Batch` says, for the query's input.
     pub unsafe fn run(&mut self, batch: Batch) -> Result<usize, EvaluationError> {
-        let groups: *mut Groups = &raw mut *self.groups;
-        // SAFETY: the caller vouches for the batch, and the loop only hands `groups` to `group`,
-        // with keys laid out as it expects.
-        unsafe { self.compiled.run(batch, groups.cast()) }
+        let out = if self.query.key.is_some() {
+            let groups: *mut Groups = &raw mut *self.groups;
+            groups.cast()
+        } else {
+            self.groups.state_mut(0).as_mut_ptr()
+        };
+        // SAFETY: the caller vouches for the batch. The loop only hands the groups to `group`, with
+        // keys laid out as it expects, and without keys, writes to the one group's state.
+        unsafe { self.query.compiled.run(batch, out, &mut self.arena) }
+    }
+
+    /// Adds `later`, what the same query aggregated of rows that come after these. Its new groups
+    /// come after the others.
+    ///
+    /// # Errors
+    /// As `run`.
+    ///
+    /// # Panics
+    /// If the query's aggregates can't be merged (see `AggregateQuery::merges`).
+    pub fn merge(&mut self, mut later: Aggregates) -> Result<(), EvaluationError> {
+        let AggregateQuery { compiled, accumulators, .. } = &*self.query;
+        let layout = compiled.output();
+        let seen = layout.offsets[0];
+        for g in 0..later.groups.len() {
+            let into = self.groups.find_or_start(later.groups.key(g), later.groups.hashes[g]);
+            let (left, right) = (self.groups.state_mut(into), later.groups.state_mut(g));
+            if left[seen] == 0 {
+                // Nothing to merge with: it's the later one's, which has nothing to release then.
+                left.swap_with_slice(right);
+            } else if right[seen] != 0 {
+                // SAFETY: both are states of this query, as the loop left them, with rows.
+                unsafe {
+                    compiled.merge(left.as_mut_ptr(), right.as_ptr(), &mut self.arena)?;
+                    aggregate::append_values(accumulators, layout, left, right);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What each group finishes as, over every row that passed so far: its keys, then its
     /// aggregates. Groups come in the order of their first row, so they're in key order when
     /// grouping by the table's key.
     pub fn finish(&self) -> impl Iterator<Item = Vec<Option<Value>>> {
-        let groups = &*self.groups;
-        (0..groups.hashes.len()).map(move |g| {
-            let mut values = decode(&groups.key_types, groups.key(g));
-            values.extend(aggregate::finish(
-                &self.accumulators,
-                self.compiled.output(),
-                groups.state(g),
-            ));
+        let AggregateQuery { compiled, accumulators, .. } = &*self.query;
+        (0..self.groups.len()).map(move |g| {
+            let mut values = decode(&self.groups.key_types, self.groups.key(g));
+            values.extend(aggregate::finish(accumulators, compiled.output(), self.groups.state(g)));
             values
         })
     }
 }
 
-impl Drop for GroupQuery {
+impl Drop for Aggregates {
     fn drop(&mut self) {
-        if !self.accumulators.iter().any(|a| matches!(a, Accumulator::Quantile { .. })) {
+        let AggregateQuery { compiled, accumulators, .. } = &*self.query;
+        if !accumulators.iter().any(|a| matches!(a, Accumulator::Quantile { .. })) {
             return;
         }
-        let layout = self.compiled.output();
-        for g in 0..self.groups.hashes.len() {
+        for g in 0..self.groups.len() {
             // SAFETY: each group's accumulators are as the loop left them, and released only here.
-            unsafe { aggregate::release(&self.accumulators, layout, self.groups.state_mut(g)) };
+            unsafe {
+                aggregate::release(accumulators, compiled.output(), self.groups.state_mut(g));
+            }
         }
     }
 }
@@ -142,6 +203,19 @@ impl Groups {
         }
     }
 
+    /// The one group of a query without keys, with the accumulators `initial_state`.
+    fn one(initial_state: Vec<u8>) -> Self {
+        let no_key = Layout { offsets: Vec::new(), size: 0 };
+        let mut groups = Groups::new(Vec::new(), no_key, initial_state);
+        groups.find_or_start(&[], hash(&[]));
+        groups
+    }
+
+    /// How many groups there are.
+    fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
     /// The key values in `key`, laid out as `key_layout`.
     ///
     /// # Safety
@@ -172,9 +246,8 @@ impl Groups {
         &mut self.states[g * size..(g + 1) * size]
     }
 
-    /// The group whose key encodes as `encoded`; a new one if there's none yet.
-    fn find_or_start(&mut self, encoded: &[u8]) -> usize {
-        let hash = hash(encoded);
+    /// The group whose key encodes as `encoded`, of hash `hash`; a new one if there's none yet.
+    fn find_or_start(&mut self, encoded: &[u8], hash: u64) -> usize {
         let mask = self.slots.len() - 1;
         let mut slot = slot_of(hash, mask);
         loop {
@@ -187,13 +260,13 @@ impl Groups {
             }
             slot = (slot + 1) & mask;
         }
-        let g = self.hashes.len();
+        let g = self.len();
         self.slots[slot] = g;
         self.keys.extend_from_slice(encoded);
         self.key_ends.push(self.keys.len());
         self.hashes.push(hash);
         self.states.extend_from_slice(&self.initial_state);
-        if self.hashes.len() * 2 > self.slots.len() {
+        if self.len() * 2 > self.slots.len() {
             self.grow();
         }
         g
@@ -255,7 +328,7 @@ fn encode<'a>(values: impl Iterator<Item = ValueRef<'a>>, encoded: &mut Vec<u8>)
 /// The state of the group of `key`, started if it's new: its `seen` byte and accumulators. They stay there only until the next call, which may move them.
 ///
 /// # Safety
-/// `groups` must be a `GroupQuery`'s, used by nothing else meanwhile, and `key` a key laid out as
+/// `groups` must be an `Aggregates`', used by nothing else meanwhile, and `key` a key laid out as
 /// its `key_layout`, for a row that's still alive.
 unsafe extern "C" fn group(groups: *mut Groups, key: *const u8) -> *mut u8 {
     // SAFETY: the caller vouches for both.
@@ -268,7 +341,7 @@ unsafe extern "C" fn group(groups: *mut Groups, key: *const u8) -> *mut u8 {
     encode(unsafe { groups.values(key) }, &mut encoded);
     let g = match groups.last {
         Some(last) if groups.key(last) == encoded.as_slice() => last,
-        _ => groups.find_or_start(&encoded),
+        _ => groups.find_or_start(&encoded, hash(&encoded)),
     };
     groups.scratch = encoded;
     groups.last = Some(g);

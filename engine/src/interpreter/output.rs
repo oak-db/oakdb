@@ -95,6 +95,11 @@ impl Batch {
         self.rows
     }
 
+    /// How many columns it has.
+    pub fn width(&self) -> usize {
+        self.columns.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows == 0
     }
@@ -128,11 +133,40 @@ impl Batch {
 
     /// Adds the `row`-th row of `other`, a batch of the same columns.
     pub fn push_row_of(&mut self, other: &Batch, row: usize) {
-        self.push((0..other.columns.len()).map(|column| other.value_at(column, row)));
+        self.push(other.row(row));
     }
 
-    /// The value at `row` of `column`. 8- and 16-bit integers come back as 32-bit ones, and strings
-    /// as `TEXT`.
+    /// Adds the rows of `later`, a batch of the same columns.
+    pub fn append(&mut self, later: Batch) {
+        let before = u32::try_from(self.rows).expect("a batch has fewer than 2^32 rows");
+        for (column, later) in self.columns.iter_mut().zip(later.columns) {
+            column.null_rows.extend(later.null_rows.iter().map(|row| before + row));
+            let values = column.values.as_mut().expect("every column has values");
+            append_values(values, later.values.expect("every column has values"));
+        }
+        self.rows += later.rows;
+        self.size += later.size;
+    }
+
+    /// Its first `rows` rows.
+    pub fn first(self, rows: usize) -> Self {
+        if self.rows <= rows {
+            return self;
+        }
+        let mut first = self.like();
+        for row in 0..rows {
+            first.push_row_of(&self, row);
+        }
+        first
+    }
+
+    /// The values of the `row`-th row.
+    pub fn row(&self, row: usize) -> impl Iterator<Item = Option<ValueRef<'_>>> {
+        (0..self.columns.len()).map(move |column| self.value_at(column, row))
+    }
+
+    /// The value at `row` of `column`.
+    #[allow(clippy::cast_possible_truncation)] // 8- and 16-bit integers fit what they came from.
     fn value_at(&self, column: usize, row: usize) -> Option<ValueRef<'_>> {
         let column_type = self.types[column];
         let column = &self.columns[column];
@@ -143,8 +177,16 @@ impl Batch {
         Some(match column.values.as_ref().expect("every column has values") {
             Values::F64s(c) => ValueRef::F64(c.values[row]),
             Values::F32s(c) => ValueRef::F32(c.values[row]),
-            Values::I32s(c) => ValueRef::I32(c.values[row]),
-            Values::U32s(c) => ValueRef::U32(c.values[row]),
+            Values::I32s(c) => match column_type {
+                DataType::I8 => ValueRef::I8(c.values[row] as i8),
+                DataType::I16 => ValueRef::I16(c.values[row] as i16),
+                _ => ValueRef::I32(c.values[row]),
+            },
+            Values::U32s(c) => match column_type {
+                DataType::U8 => ValueRef::U8(c.values[row] as u8),
+                DataType::U16 => ValueRef::U16(c.values[row] as u16),
+                _ => ValueRef::U32(c.values[row]),
+            },
             Values::I64s(c) => ValueRef::I64(c.values[row]),
             Values::U64s(c) => match column_type {
                 DataType::Time(unit) => ValueRef::Time { time: c.values[row], unit },
@@ -174,6 +216,22 @@ fn push_zero(values: &mut Values) {
         Values::Bools(c) => c.values.push(false),
         Values::Strings(c) => c.values.push(String::new()),
         Values::Bytes(c) => c.values.push(Vec::new()),
+    }
+}
+
+/// Moves the values of `later` to the end of `values`, a column of the same type.
+fn append_values(values: &mut Values, later: Values) {
+    match (values, later) {
+        (Values::F64s(c), Values::F64s(mut l)) => c.values.append(&mut l.values),
+        (Values::F32s(c), Values::F32s(mut l)) => c.values.append(&mut l.values),
+        (Values::I32s(c), Values::I32s(mut l)) => c.values.append(&mut l.values),
+        (Values::U32s(c), Values::U32s(mut l)) => c.values.append(&mut l.values),
+        (Values::I64s(c), Values::I64s(mut l)) => c.values.append(&mut l.values),
+        (Values::U64s(c), Values::U64s(mut l)) => c.values.append(&mut l.values),
+        (Values::Bools(c), Values::Bools(mut l)) => c.values.append(&mut l.values),
+        (Values::Strings(c), Values::Strings(mut l)) => c.values.append(&mut l.values),
+        (Values::Bytes(c), Values::Bytes(mut l)) => c.values.append(&mut l.values),
+        _ => unreachable!("batches of the same columns"),
     }
 }
 
@@ -290,12 +348,27 @@ impl Batches {
         &mut self.last
     }
 
+    /// The full batches, in order, leaving the one being filled.
+    pub fn take_full(&mut self) -> Vec<Batch> {
+        std::mem::take(&mut self.full)
+    }
+
+    /// Adds the rows of `batch`.
+    pub fn append(&mut self, batch: Batch) {
+        if self.last.size.saturating_add(batch.size) <= self.max_bytes {
+            self.last.append(batch);
+        } else {
+            self.full.push(std::mem::replace(&mut self.last, batch));
+        }
+    }
+
     /// The batches with rows so far, in order, leaving none.
     pub fn take(&mut self) -> Vec<Batch> {
         let next = self.last.like();
         let last = std::mem::replace(&mut self.last, next);
-        let mut batches = std::mem::take(&mut self.full);
-        batches.extend((!last.is_empty()).then_some(last));
+        let mut batches = self.take_full();
+        batches.push(last);
+        batches.retain(|batch| !batch.is_empty());
         batches
     }
 

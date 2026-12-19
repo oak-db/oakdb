@@ -234,7 +234,7 @@ impl TableStore {
     /// marks, and the key, are sure to be read: a columnar sstable leaves the others as zeroes.
     ///
     /// Rows outside `ranges` may be left out, and sstables with none in it aren't read. The others
-    /// are read ahead of the rows (see `MergedScan::read_ahead`).
+    /// are read ahead of the parts (see `MergedScan::read_ahead`).
     ///
     /// The memtables must be taken before this lists the sstables: a flush that finishes in between
     /// then leaves its rows in both, rather than in neither.

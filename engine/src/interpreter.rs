@@ -3,6 +3,7 @@ mod eval;
 mod group;
 mod order;
 mod output;
+mod parts;
 mod profile;
 mod ranges;
 mod select;

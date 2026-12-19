@@ -20,8 +20,7 @@ mod orc;
 mod query;
 mod rows;
 
-pub use aggregate::OneGroupQuery;
-pub use groups::GroupQuery;
+pub use groups::{AggregateQuery, Aggregates};
 pub use orc::Batch;
 
 /// A value the engine computes or compiles, of a row or of a group (see `interpreter::group`).
@@ -34,7 +33,8 @@ pub enum Input {
     Column(usize),
     /// In a group's values, the group's `i`-th key.
     Key(usize),
-    /// In a group's values, slot `k`'s value; in a slot's `STEP`, its value before the row.
+    /// In a group's values, slot `k`'s value; in a slot's `STEP`, its value before the row; in its
+    /// `MERGE`, see `Kept::merge`.
     Slot(usize),
     /// In a function's body, its `i`-th parameter.
     Parameter(usize),
@@ -62,10 +62,13 @@ pub struct Slot {
 pub struct Kept {
     pub start: Expr,
     pub step: Expr,
+    /// Its value over two groups' rows, without which they can't be merged. `Slot(2 * k)` is slot
+    /// `k`'s value over the earlier group, and `Slot(2 * k + 1)` over the later.
+    pub merge: Option<Expr>,
     /// Its value over no rows, a constant; without one, it's `NULL`.
     pub empty: Option<Expr>,
 }
-pub use rows::RowQuery;
+pub use rows::{RowQuery, Rows};
 
 use crate::functions::Bodies;
 use crate::row::DataType;
@@ -76,7 +79,7 @@ use llvm_sys::support::LLVMParseCommandLineOptions;
 use llvm_sys::target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget};
 use machine::TargetMachine;
 use orc::Compiled;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 /// What to compile.
 pub struct Query<'a> {
@@ -136,9 +139,8 @@ pub enum Output {
 
 /// A compiled `Query`, ready to run over batches, by what it outputs.
 pub enum CompiledQuery {
-    Rows(RowQuery),
-    OneGroup(OneGroupQuery),
-    Groups(GroupQuery),
+    Rows(Arc<RowQuery>),
+    Aggregates(Arc<AggregateQuery>),
 }
 
 /// Guards the initialisation of LLVM's code generator for this machine.
@@ -165,13 +167,23 @@ pub fn init() {
 pub fn compile(query: &Query) -> Result<CompiledQuery, String> {
     let (compiled, key_layout) = Compiled::new(query)?;
     Ok(match query.output {
-        Output::Rows(exprs) => CompiledQuery::Rows(RowQuery::new(compiled, exprs, query.types)),
-        Output::OneGroup(slots) => {
-            CompiledQuery::OneGroup(OneGroupQuery::new(compiled, slots, query.types))
+        Output::Rows(exprs) => {
+            CompiledQuery::Rows(Arc::new(RowQuery::new(compiled, exprs, query.types)))
         }
+        Output::OneGroup(slots) => CompiledQuery::Aggregates(Arc::new(AggregateQuery::new(
+            compiled,
+            None,
+            slots,
+            query.types,
+        ))),
         Output::Groups { keys, slots } => {
-            let key_layout = key_layout.expect("a query of groups has a key");
-            CompiledQuery::Groups(GroupQuery::new(compiled, key_layout, keys, slots, query.types))
+            let key = Some((keys.as_slice(), key_layout.expect("a query of groups has a key")));
+            CompiledQuery::Aggregates(Arc::new(AggregateQuery::new(
+                compiled,
+                key,
+                slots,
+                query.types,
+            )))
         }
     })
 }
