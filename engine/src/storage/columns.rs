@@ -20,8 +20,8 @@
 
 use super::compression::compress;
 use super::encoding::{
-    check_row_widths, corrupt, decode_rows, encode_field, stored_columns, to_differences,
-    write_entries,
+    StoredColumn, check_row_widths, corrupt, decode_rows, encode_field, stored_columns,
+    to_differences, write_entries,
 };
 use super::{Entry, TableSchema};
 use crate::jit::layout::{self, Field};
@@ -51,45 +51,68 @@ pub(super) fn lay_out_columns(
     (sections, deleted)
 }
 
-/// Encodes `entries` (in key order) as a columnar sstable of a table of `schema`. Also returns each
-/// section's length compressed, then decompressed, for the manifest.
+/// A section of an sstable, laid out but not compressed.
+pub(super) struct Section {
+    /// Its values, as `lay_out_columns` lays them out.
+    values: Vec<u8>,
+    /// What its values refer to.
+    text: Vec<u8>,
+    /// Its column, unless it's the deleted section.
+    column: Option<StoredColumn>,
+}
+
+impl Section {
+    /// The section as the file holds it, and its size before compressing.
+    ///
+    /// # Errors
+    /// If compressing fails.
+    pub fn compress(self) -> io::Result<(Vec<u8>, usize)> {
+        let Section { values: mut bytes, text, column } = self;
+        if let Some(column) = column {
+            to_differences(&mut bytes, layout::field_size(column.field), &[column]);
+        }
+        bytes.extend_from_slice(&text);
+        drop(text); // compressing takes memory of its own
+        Ok((compress(&bytes)?, bytes.len()))
+    }
+}
+
+/// `entries` (in key order) as the sections of a columnar sstable of a table of `schema`, in the
+/// file's order.
 ///
 /// # Errors
-/// If a row doesn't have one value per column, or compressing fails.
-pub(super) fn encode(
-    entries: &[Entry],
-    schema: &TableSchema,
-) -> io::Result<(Vec<u8>, Vec<u64>, Vec<usize>)> {
+/// If a row doesn't have one value per column.
+pub(super) fn sections(entries: &[Entry], schema: &TableSchema) -> io::Result<Vec<Section>> {
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut texts = vec![Vec::new(); fields.len()];
     let (columns, deleted) = lay_out_columns(entries, &fields, schema.key(), |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut texts[c]);
     });
-    let mut sections = Vec::with_capacity(fields.len() + 1);
-    let mut sizes = Vec::with_capacity(fields.len() + 1);
     let stored = stored_columns(schema, |_| 0);
-    for ((mut section, text), column) in columns.into_iter().zip(texts).zip(stored) {
-        to_differences(&mut section, layout::field_size(column.field), &[column]);
-        section.extend_from_slice(&text);
-        sizes.push(section.len());
-        sections.push(compress(&section)?);
-    }
-    sizes.push(deleted.len());
-    sections.push(compress(&deleted)?);
+    let columns = columns.into_iter().zip(texts).zip(stored);
+    let mut sections: Vec<Section> = columns
+        .map(|((values, text), column)| Section { values, text, column: Some(column) })
+        .collect();
+    sections.push(Section { values: deleted, text: Vec::new(), column: None });
+    Ok(sections)
+}
 
+/// The file of a columnar sstable of `rows` rows, of its compressed `sections`.
+#[must_use]
+pub(super) fn file(rows: usize, sections: &[Vec<u8>]) -> Vec<u8> {
     let lengths_len = sections.len() * size_of::<u64>();
     let mut file =
         Vec::with_capacity(HEADER_LEN + lengths_len + sections.iter().map(Vec::len).sum::<usize>());
-    file.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    file.extend_from_slice(&(fields.len() as u64).to_le_bytes());
-    for section in &sections {
+    file.extend_from_slice(&(rows as u64).to_le_bytes());
+    file.extend_from_slice(&(sections.len() as u64 - 1).to_le_bytes()); // all but the deleted one
+    for section in sections {
         file.extend_from_slice(&(section.len() as u64).to_le_bytes());
     }
-    for section in &sections {
+    for section in sections {
         file.extend_from_slice(section);
     }
-    Ok((file, sections.iter().map(|section| section.len() as u64).collect(), sizes))
+    file
 }
 
 /// Where each of `sections`, which ascend, sits in a file whose sections' compressed lengths are

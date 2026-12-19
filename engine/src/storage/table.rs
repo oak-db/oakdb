@@ -1,6 +1,6 @@
 use super::block::Block;
 use super::cache::TableCache;
-use super::columns;
+use super::columns::{self, Section};
 use super::compression::decompress;
 use super::format::{Reader, Writer};
 use super::key::Bound;
@@ -11,12 +11,14 @@ use super::{Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
 use crate::jit::{self, layout::Layout};
 use crate::row::Value;
 use futures_util::future::try_join_all;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::runtime::Handle;
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, block_in_place, spawn_blocking};
 
 const MANIFEST_KEY: &str = "manifest";
 
@@ -192,11 +194,9 @@ impl TableStore {
         let last_key = Bound::of(last_key.iter().map(Value::as_ref));
         let entry_count = entries.len() as u64;
 
-        // Encoding a large memtable takes seconds; keep it off the async worker.
-        let (encoded, min_max) = tokio::task::block_in_place(|| {
-            let encoded = encode(&entries, &self.schema, &self.layout)?;
-            io::Result::Ok((encoded, min_max::of(&entries, &self.schema)))
-        })?;
+        // Going through a large memtable takes a while; keep it off the async worker.
+        let min_max = block_in_place(|| min_max::of(&entries, &self.schema));
+        let encoded = encode(entries, &self.schema, &self.layout).await?;
 
         // Held until the manifest lists the sstable, so `destroy` can't miss it.
         let mut sstables = self.sstables.lock().await;
@@ -469,18 +469,44 @@ struct Encoded {
 }
 
 /// `entries`, in ascending key order, as an sstable of a table of `schema`, whose rows are laid out
-/// as `layout`.
-fn encode(entries: &[Entry], schema: &TableSchema, layout: &Layout) -> io::Result<Encoded> {
+/// as `layout`. They're freed before a columnar one is compressed, which takes memory of its own.
+async fn encode(entries: Vec<Entry>, schema: &TableSchema, layout: &Layout) -> io::Result<Encoded> {
     Ok(match schema.storage() {
         Storage::Tabular => {
-            let (bytes, size) = rows::encode(entries, layout, schema)?;
+            let (bytes, size) = block_in_place(|| rows::encode(&entries, layout, schema))?;
             Encoded { format_version: ROWS_V1, bytes, sections: Vec::new(), sizes: vec![size] }
         }
         Storage::Columnar => {
-            let (bytes, sections, sizes) = columns::encode(entries, schema)?;
-            Encoded { format_version: COLUMNS_V1, bytes, sections, sizes }
+            let rows = entries.len();
+            let sections = block_in_place(move || columns::sections(&entries, schema))?;
+            let (sections, sizes) = compress_sections(sections).await?;
+            Encoded {
+                format_version: COLUMNS_V1,
+                bytes: columns::file(rows, &sections),
+                sections: sections.iter().map(|section| section.len() as u64).collect(),
+                sizes,
+            }
         }
     })
+}
+
+/// Compresses `sections`, as many at once as there are cores, and returns them in the same order,
+/// with each one's size before. Each takes seconds, so they run on tokio's blocking threads, which
+/// leaves its workers to other statements.
+async fn compress_sections(sections: Vec<Section>) -> io::Result<(Vec<Vec<u8>>, Vec<usize>)> {
+    let cores = Handle::current().metrics().num_workers();
+    let mut compressed: Vec<(usize, (Vec<u8>, usize))> =
+        stream::iter(sections.into_iter().enumerate())
+            .map(|(i, section)| async move {
+                let compressed =
+                    spawn_blocking(|| section.compress()).await.map_err(io::Error::other)?;
+                io::Result::Ok((i, compressed?))
+            })
+            .buffer_unordered(cores)
+            .try_collect()
+            .await?;
+    compressed.sort_unstable_by_key(|&(i, _)| i);
+    Ok(compressed.into_iter().map(|(_, section)| section).unzip())
 }
 
 fn row_layout(schema: &TableSchema) -> io::Result<Layout> {
