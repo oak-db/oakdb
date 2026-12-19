@@ -28,6 +28,11 @@ impl Sorter {
         Sorter { descending, limit, keys: Vec::new(), rows: Batch::new(columns) }
     }
 
+    /// How many columns its rows have.
+    pub fn columns(&self) -> usize {
+        self.rows.width()
+    }
+
     /// Adds a row of `values`, as `Batch::push` takes them, to sort by `keys`: one per value sorted
     /// by.
     pub fn push<'a>(
@@ -49,6 +54,15 @@ impl Sorter {
         }
     }
 
+    /// Adds the rows of `later`, which tie after these.
+    pub fn append(&mut self, mut later: Sorter) {
+        self.keys.append(&mut later.keys);
+        self.rows.append(later.rows);
+        if self.rows.len() >= self.limit.saturating_mul(2).max(MIN_ROWS_HELD) {
+            self.keep_first();
+        }
+    }
+
     /// The result's rows, sorted, up to the limit.
     pub fn into_sorted(mut self) -> Batch {
         self.keep_first();
@@ -61,6 +75,7 @@ impl Sorter {
         let width = self.descending.len();
         let keys = |row: usize| &self.keys[row * width..(row + 1) * width];
         let mut rows: Vec<usize> = (0..self.rows.len()).collect();
+        // Takes rows sorted in stretches, as parts of a scan are, for little more than merging them.
         rows.sort_by(|&a, &b| self.compare(keys(a), keys(b)));
         rows.truncate(self.limit);
         rows
@@ -68,7 +83,7 @@ impl Sorter {
 
     /// Drops the rows past the limit, which can't be in the result whatever is added. Those left
     /// are held sorted, so ones that tie with rows added later still come first.
-    fn keep_first(&mut self) {
+    pub fn keep_first(&mut self) {
         let width = self.descending.len();
         let order = self.order();
         let mut keys = Vec::with_capacity(order.len() * width);

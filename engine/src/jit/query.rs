@@ -29,8 +29,14 @@ use std::ptr;
 pub(super) type QueryFn =
     unsafe extern "C" fn(input: *const *const u8, len: u64, out: *mut u8, arena: *mut Arena) -> u64;
 
-/// The name `build` gives the loop's function.
+/// The compiled merge of two groups' accumulators, as `aggregate::emit_merge` emits it. Returns the
+/// errors, if there are any, as the loop does.
+pub(super) type MergeFn =
+    unsafe extern "C" fn(left: *mut u8, right: *const u8, arena: *mut Arena) -> u64;
+
+/// The names `build` gives the functions.
 pub(super) const QUERY_SYMBOL: &CStr = c"query";
+pub(super) const MERGE_SYMBOL: &CStr = c"merge";
 
 /// The layouts of what the loop writes: `out`, and for groups the key.
 pub(super) struct Layouts {
@@ -38,6 +44,8 @@ pub(super) struct Layouts {
     pub output: Layout,
     /// For groups, the fields of the key the loop hands `groups::group`.
     pub key: Option<Layout>,
+    /// Whether there's a `MERGE_SYMBOL`.
+    pub merges: bool,
 }
 
 /// Emits `query` into `module` as the function `QUERY_SYMBOL`, over pointers to `struct row`, one
@@ -90,6 +98,8 @@ pub(super) struct Layouts {
 ///             continue;
 /// ```
 ///
+/// For aggregates and groups, it also emits `MERGE_SYMBOL`, if each has a `MERGE`.
+///
 /// Gives `module` `machine`'s triple and data layout first, and optimises it for `machine` after.
 /// Returns where `module`'s data layout put what the loop writes.
 ///
@@ -121,9 +131,16 @@ pub(super) unsafe fn build(
             ),
         };
         emit_loop(&ir, query, row, out, key);
+        let merges = match query.output {
+            Output::Rows(_) => false,
+            Output::OneGroup(slots) | Output::Groups { slots, .. } => {
+                aggregate::emit_merge(&ir, query, slots, out)
+            }
+        };
         verify(module)?;
         machine.optimise(module)?;
-        Ok(Layouts { output: Layout::of(module, out), key: key.map(|key| Layout::of(module, key)) })
+        let (output, key) = (Layout::of(module, out), key.map(|key| Layout::of(module, key)));
+        Ok(Layouts { output, key, merges })
     }
 }
 

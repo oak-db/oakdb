@@ -3,12 +3,13 @@
 //! - a computed aggregate is its body, expanded down to natives and kept aggregates, and its `WHEN`
 //!   becomes one of the value's conditions;
 //! - a kept aggregate's `STEP` reads other aggregates (`sum`'s reads `count()`), which get slots
-//!   too;
+//!   too, as do those its `MERGE` reads;
 //! - an aggregate is kept once however often it's read: `stddev(x)` and `variance(x)` share
 //!   `variance(x)`'s slots.
 
 use crate::jit::{self, Input, Kept, Slot};
 use language::functions::{Body, Function, Functions};
+use language::syntax::Side;
 use language::typed::{self, Aggregate, StepInput, ValueInput};
 
 /// `expr`, a value that reads no aggregate, as the engine reads it.
@@ -78,12 +79,13 @@ impl Slots {
         value
     }
 
-    /// The index of `aggregate`'s slot, added if there's none yet, with the slots its `STEP` reads.
+    /// The index of `aggregate`'s slot, added if there's none yet, with the slots its `STEP` and
+    /// `MERGE` read.
     fn slot(&mut self, functions: &Functions, aggregate: &Aggregate) -> usize {
         if let Some(k) = self.aggregates.iter().position(|kept| kept == aggregate) {
             return k;
         }
-        // Added before its step's slots, so that its step finds it for its own value.
+        // Added before the slots it reads, so that it finds its own value there.
         let k = self.slots.len();
         self.aggregates.push(aggregate.clone());
         let arguments: Vec<jit::Expr> = aggregate.arguments.iter().map(row).collect();
@@ -95,7 +97,7 @@ impl Slots {
             },
             kept: None,
         });
-        if let Some(Body::Accumulator { start, step, empty, .. }) =
+        if let Some(Body::Accumulator { start, step, merge, empty }) =
             &version(functions, aggregate).body
         {
             let step = step.map_inputs(&mut |input| match input {
@@ -105,10 +107,20 @@ impl Slots {
                     jit::Expr::Input(Input::Slot(self.slot(functions, &inner)))
                 }
             });
+            let merge = merge.as_deref().map(|merge| {
+                merge.map_inputs(&mut |input| {
+                    let inner = input.aggregate.with_arguments(&aggregate.arguments);
+                    let k = self.slot(functions, &inner);
+                    jit::Expr::Input(Input::Slot(match input.side {
+                        Side::Left => 2 * k,
+                        Side::Right => 2 * k + 1,
+                    }))
+                })
+            });
             let start = row(&start.with_arguments(&aggregate.arguments));
             let empty =
                 empty.as_deref().map(|empty| empty.map_inputs(&mut |never| match *never {}));
-            self.slots[k].kept = Some(Kept { start, step, empty });
+            self.slots[k].kept = Some(Kept { start, step, merge, empty });
         }
         k
     }

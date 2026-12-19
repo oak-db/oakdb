@@ -2,6 +2,7 @@
 
 use crate::storage::Reads;
 use std::fmt::Write;
+use std::ops::AddAssign;
 use std::time::Duration;
 
 /// A `SELECT`'s time outside waiting for sstables, and its row counts.
@@ -10,34 +11,61 @@ pub(super) struct Profile {
     pub compile: Duration,
     /// Snapshotting the memtable and listing the sstables.
     pub start: Duration,
-    /// Pulling rows out of the scan, less waiting for sstables: the merge.
+    /// Waiting for the tasks that run the parts (see `Parts`).
+    pub part_wait: Duration,
+    /// Combining what the parts come to, and computing the group or sorted rows from it.
+    pub combine: Duration,
+    pub parts: Ran,
+}
+
+/// What running parts took, each one's added up, and their row counts.
+#[derive(Debug, Default)]
+pub(super) struct Ran {
+    /// Merging the sources' rows.
     pub merge: Duration,
     /// The compiled loop.
     pub run: Duration,
-    /// Writing the loop's output into the reply's columns.
+    /// Writing the loop's output into columns, and sorting it for an `ORDER BY`.
     pub output: Duration,
     pub scanned: usize,
     /// Rows that passed the filter.
     pub passed: usize,
 }
 
-/// One line per step, in the order a row meets them, then the rest of `total`, the query's wall
-/// time, that no step accounts for. Then what reading sstables took, which adds up to more than the
-/// query waited for it, as they're read at once.
+impl AddAssign for Ran {
+    fn add_assign(&mut self, other: Ran) {
+        self.merge += other.merge;
+        self.run += other.run;
+        self.output += other.output;
+        self.scanned += other.scanned;
+        self.passed += other.passed;
+    }
+}
+
+/// One line per step, then the rest of `total`, the query's wall time, that no step accounts for.
+/// Then what reading sstables and running the parts took, which adds up to more than the query
+/// waited for them, as they're done at once.
 pub(super) fn report(profile: &Profile, reads: &Reads, total: Duration) -> String {
     let steps = [
         ("start scan", profile.start),
         ("compile", profile.compile),
         ("read wait", reads.wait),
-        ("merge", profile.merge),
-        ("run loop", profile.run),
-        ("output", profile.output),
+        ("part wait", profile.part_wait),
+        ("combine", profile.combine),
+    ];
+    let at_once = [
+        ("fetch", reads.fetch),
+        ("decompress", reads.decompress),
+        ("load", reads.load),
+        ("merge", profile.parts.merge),
+        ("run loop", profile.parts.run),
+        ("output", profile.parts.output),
     ];
     let measured: Duration = steps.iter().map(|(_, time)| *time).sum();
 
     let mut out = String::new();
-    let _ = writeln!(out, "rows scanned   {:>10}", profile.scanned);
-    let _ = writeln!(out, "rows passed    {:>10}", profile.passed);
+    let _ = writeln!(out, "rows scanned   {:>10}", profile.parts.scanned);
+    let _ = writeln!(out, "rows passed    {:>10}", profile.parts.passed);
     let _ = writeln!(
         out,
         "sstables read  {:>10}   ({} KiB fetched, {} KiB decompressed)",
@@ -60,10 +88,8 @@ pub(super) fn report(profile: &Profile, reads: &Reads, total: Duration) -> Strin
         let _ = writeln!(out, "{step:<14} {:>10.3} ms {share:>6.1}%", time.as_secs_f64() * 1000.0);
     }
     let _ = writeln!(out, "{:<14} {:>10.3} ms", "total", total.as_secs_f64() * 1000.0);
-    out.push_str("\nreading sstables, added up over every thread:\n");
-    for (step, time) in
-        [("fetch", reads.fetch), ("decompress", reads.decompress), ("load", reads.load)]
-    {
+    out.push_str("\nadded up over every thread:\n");
+    for (step, time) in at_once {
         let _ = writeln!(out, "{step:<14} {:>10.3} ms", time.as_secs_f64() * 1000.0);
     }
     out

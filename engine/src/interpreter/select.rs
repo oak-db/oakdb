@@ -4,14 +4,14 @@ use super::eval::{self, Inputs};
 use super::group;
 use super::order::Sorter;
 use super::output::{self, Batches, MAX_RESULT_BYTES, ResultStream};
+use super::parts::{Output, Parts, Query};
 use super::profile::{self, Profile};
 use super::ranges;
 use super::state::TableState;
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
 use crate::jit::layout::{self, Field, Layout};
-use crate::jit::{self, CompiledQuery, Output};
-use crate::jit::{Kept, Slot};
+use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
 use crate::storage::{Key, MergedScan, Ranges};
 use api::engine::v1 as proto;
@@ -21,8 +21,8 @@ use proto::StatementResult;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-/// Rows a `SELECT` scans, and its compiled loop runs over, at a time.
-const SCAN_BATCH_ROWS: usize = 10_000;
+/// Rows a part merges, and the compiled loop runs over, at a time.
+pub(super) const SCAN_BATCH_ROWS: usize = 10_000;
 
 /// Runs `select` and returns its result set, whole.
 ///
@@ -112,25 +112,23 @@ pub(super) async fn keys(
     functions: &Functions,
 ) -> Result<Vec<Key>, ExecuteError> {
     let mut scan = RowScan::start(table_state, select, functions).await?;
+    let mut batches = Batches::streamed(&scan.columns);
     let mut keys = Vec::new();
-    while scan.run_next().await? {
-        let CompiledQuery::Rows(query) = &scan.query else {
-            unreachable!("a SELECT of key columns returns rows");
-        };
-        // SAFETY: the batch stays in the scan's blocks until its next `run_next`.
-        for row in unsafe { query.rows() } {
-            // SAFETY: as above.
-            keys.push(unsafe { row.values() }.map(Value::from).collect());
+    while scan.next_batch(&mut batches).await? {
+        for batch in batches.take() {
+            keys.extend((0..batch.len()).map(|row| -> Key {
+                batch.row(row).map(|key| key.expect("a key isn't NULL").into()).collect()
+            }));
         }
     }
     Ok(keys)
 }
 
-/// Runs a `SELECT`'s compiled query over a table scan, a batch at a time.
+/// Runs a `SELECT`'s compiled query over a table scan.
 struct RowScan {
     scan: MergedScan,
-    query: CompiledQuery,
-    /// As `Plan`'s.
+    parts: Parts,
+    /// For aggregates, the row to compute from them.
     summary: Option<Summary>,
     /// As `Plan`'s.
     bodies: Bodies,
@@ -165,108 +163,70 @@ impl RowScan {
             .map_err(|cause| ExecuteError::internal("compile", cause))?;
         profile.compile = compiling.elapsed();
 
+        let query = match query {
+            CompiledQuery::Rows(query) => Query::Rows {
+                query,
+                columns: plan.columns.clone(),
+                descending: plan.descending.clone(),
+                limit: plan.limit,
+            },
+            CompiledQuery::Aggregates(query) => Query::Aggregates(query),
+        };
         let sorter = (!plan.descending.is_empty())
             .then(|| Sorter::new(plan.descending, plan.limit, &plan.columns));
-        let sink = Sink { sorter, remaining: plan.limit };
         Ok(RowScan {
             scan,
-            query,
+            parts: Parts::new(query),
             summary: plan.summary,
             bodies: plan.bodies,
-            sink,
+            sink: Sink { sorter, remaining: plan.limit },
             columns: plan.columns,
             profile,
         })
     }
 
-    /// Scans the next `SCAN_BATCH_ROWS` rows and runs the query over them: those that pass go to the
-    /// sink, or into the aggregates. Returns `false` once the scan is done, or the result has all
-    /// the rows a `LIMIT` lets it, so the rest of the table is never read.
+    /// Adds the next rows to `batches`, if it has any before the scan is done. Returns `false` once
+    /// it is, or the result has all the rows a `LIMIT` lets it, so the rest of the table is never
+    /// read.
     async fn next_batch(&mut self, batches: &mut Batches) -> Result<bool, ExecuteError> {
-        if !self.run_next().await? {
+        let Some(batch) = self.parts.next(&mut self.scan, &mut self.profile).await? else {
             return Ok(false);
-        }
-        // Groups have their rows only once the scan is done.
-        if let CompiledQuery::Rows(query) = &self.query {
-            let outputting = Instant::now();
-            let visible = self.columns.len();
-            // SAFETY: the batch stays in the scan's blocks until its next `next_batch`.
-            for row in unsafe { query.rows() } {
-                if !self.sink.takes_more() {
-                    break;
-                }
-                // SAFETY: as above.
-                let (values, keys) = unsafe { (row.values(), row.values()) };
-                let keys = keys.skip(visible).map(|key| Some(Value::from(key)));
-                self.sink.push(batches, values.take(visible).map(Some), keys);
-            }
-            self.profile.output += outputting.elapsed();
-        }
-        Ok(!self.sink.limit_reached())
+        };
+        let batch = batch.first(self.sink.remaining);
+        self.sink.remaining -= batch.len();
+        batches.append(batch);
+        Ok(self.sink.remaining > 0)
     }
 
-    /// Scans the next `SCAN_BATCH_ROWS` rows and runs the query over them. Returns `false` once the
-    /// scan is done, or the result has all the rows a `LIMIT` lets it.
-    async fn run_next(&mut self) -> Result<bool, ExecuteError> {
-        if self.sink.limit_reached() || !self.scan_next().await? {
-            return Ok(false);
-        }
-        let (rows, scanned) = self.scan.batch();
-
-        let running = Instant::now();
-        // SAFETY: the scan's batch is of rows laid out as the table's blocks, or of its columns,
-        // which the query was compiled to read.
-        let passed = unsafe {
-            match &mut self.query {
-                CompiledQuery::Rows(query) => query.run(rows),
-                CompiledQuery::OneGroup(query) => query.run(rows),
-                CompiledQuery::Groups(query) => query.run(rows),
-            }
-        }?;
-        self.profile.run += running.elapsed();
-        self.profile.scanned += scanned;
-        self.profile.passed += passed;
-        Ok(true)
-    }
-
-    /// Moves the scan to its next batch, timing the merge. Returns `false` once the scan is done.
-    async fn scan_next(&mut self) -> Result<bool, ExecuteError> {
-        // Timed per batch rather than per row, so timing costs next to nothing.
-        let scanning = Instant::now();
-        let waited = self.scan.reads().wait;
-        let more = self
-            .scan
-            .next_batch(SCAN_BATCH_ROWS)
-            .await
-            .map_err(|e| ExecuteError::internal("select", e))?;
-        // What the scan took, less waiting for sstables, which `Reads` accounts for.
-        let waited = self.scan.reads().wait.saturating_sub(waited);
-        self.profile.merge += scanning.elapsed().saturating_sub(waited);
-        Ok(more)
-    }
-
-    /// After the scan: adds the aggregate or group rows, then the sorted rows of an `ORDER BY`.
+    /// After the scan: adds the aggregate, group or sorted rows.
     fn finish(&mut self, batches: &mut Batches) -> Result<(), ExecuteError> {
-        let outputting = Instant::now();
-        match &self.query {
-            CompiledQuery::Rows(_) => {}
-            CompiledQuery::OneGroup(query) => {
-                let summary = self.summary.as_ref().expect("a group has a summary");
-                push_group(summary, &self.bodies, &mut self.sink, batches, &query.finish())?;
-            }
-            CompiledQuery::Groups(query) => {
-                let summary = self.summary.as_ref().expect("groups have a summary");
-                for finished in query.finish() {
+        let finishing = Instant::now();
+        match self.parts.finish() {
+            Output::Rows { .. } => {}
+            Output::Sorted { sorter, .. } => push_sorted(sorter, batches),
+            Output::Aggregates(aggregates) => {
+                let summary = self.summary.as_ref().expect("aggregates have a summary");
+                for finished in aggregates.finish() {
                     if !self.sink.takes_more() {
                         break;
                     }
                     push_group(summary, &self.bodies, &mut self.sink, batches, &finished)?;
                 }
+                if let Some(sorter) = self.sink.sorter.take() {
+                    push_sorted(sorter, batches);
+                }
             }
         }
-        self.sink.finish(batches);
-        self.profile.output += outputting.elapsed();
+        self.profile.combine += finishing.elapsed();
         Ok(())
+    }
+}
+
+/// Adds the rows of `sorter` to `batches`, sorted, up to the limit.
+fn push_sorted(sorter: Sorter, batches: &mut Batches) {
+    let rows = sorter.into_sorted();
+    for row in 0..rows.len() {
+        batches.push_row_of(&rows, row);
     }
 }
 
@@ -293,7 +253,7 @@ struct Plan {
     filter: Option<jit::Expr>,
     /// What `filter` can let through, which is all the scan reads.
     ranges: Ranges,
-    output: Output,
+    output: jit::Output,
     /// For aggregates, the row to compute from them.
     summary: Option<Summary>,
     /// The bodies of the functions its values call that have one.
@@ -339,7 +299,9 @@ impl Plan {
             .chain(&keys)
             .chain(&filter)
             .chain(slots.iter().flat_map(|slot| &slot.aggregate.arguments))
-            .chain(kept.flat_map(|kept| [&kept.start, &kept.step].into_iter().chain(&kept.empty)))
+            .chain(kept.flat_map(|kept| {
+                [&kept.start, &kept.step].into_iter().chain(&kept.merge).chain(&kept.empty)
+            }))
             .chain(limit.iter().map(|(limit, _)| limit));
         let bodies = eval::bodies(functions, read)?;
 
@@ -362,15 +324,15 @@ impl Plan {
             let slots = slots.iter().map(|slot| compiled_slot(slot, &bodies));
             let slots = slots.collect::<Result<_, _>>()?;
             let output = if keys.is_empty() {
-                Output::OneGroup(slots)
+                jit::Output::OneGroup(slots)
             } else {
                 let folded = keys.iter().map(|key| eval::fold(key, "GROUP BY", &bodies));
-                Output::Groups { keys: folded.collect::<Result<_, _>>()?, slots }
+                jit::Output::Groups { keys: folded.collect::<Result<_, _>>()?, slots }
             };
             let keys = keys.len();
             (output, Some(Summary { values, conditions, visible: columns.len(), keys }))
         } else {
-            (Output::Rows(values), None)
+            (jit::Output::Rows(values), None)
         };
         let limit = match &limit {
             Some((rows, written)) => {
@@ -420,8 +382,8 @@ fn fold_all(
     exprs.iter().map(|expr| eval::fold(expr, written, bodies)).collect()
 }
 
-/// `slot` with its constant parts computed: its arguments, and a kept one's `START`, `STEP` and
-/// `EMPTY`.
+/// `slot` with its constant parts computed: its arguments, and a kept one's `START`, `STEP`,
+/// `MERGE` and `EMPTY`.
 ///
 /// # Errors
 /// If computing one fails, naming the aggregate.
@@ -438,9 +400,11 @@ fn compiled_slot(slot: &Slot, bodies: &Bodies) -> Result<Slot, ExecuteError> {
         Some(empty) => Some(jit::Expr::Constant(eval::constant(empty, name, bodies)?)),
         None => None,
     };
+    let merge = kept.merge.as_ref().map(|merge| eval::fold(merge, name, bodies)).transpose()?;
     let kept = Kept {
         start: eval::fold(&kept.start, name, bodies)?,
         step: eval::fold(&kept.step, name, bodies)?,
+        merge,
         empty,
     };
     Ok(Slot { aggregate, kept: Some(kept) })
@@ -486,7 +450,7 @@ impl Summary {
     }
 }
 
-/// Takes result rows: straight into the batches, up to the `LIMIT`, or into the sorter for an
+/// Takes the rows of groups: straight into the batches, up to the `LIMIT`, or into the sorter for an
 /// `ORDER BY`.
 struct Sink {
     sorter: Option<Sorter>,
@@ -496,11 +460,6 @@ struct Sink {
 }
 
 impl Sink {
-    /// Whether the result has all the rows a `LIMIT` lets it, so there's nothing more to scan for.
-    fn limit_reached(&self) -> bool {
-        self.remaining == 0
-    }
-
     /// Whether to keep pushing rows. Always when sorting: a later row may sort first.
     fn takes_more(&self) -> bool {
         self.sorter.is_some() || self.remaining > 0
@@ -520,16 +479,6 @@ impl Sink {
             debug_assert!(self.remaining > 0, "a row past the limit");
             batches.push(values);
             self.remaining -= 1;
-        }
-    }
-
-    /// Once every row is in, adds the sorted rows to `batches`, up to the limit.
-    fn finish(&mut self, batches: &mut Batches) {
-        if let Some(sorter) = self.sorter.take() {
-            let sorted = sorter.into_sorted();
-            for row in 0..sorted.len() {
-                batches.push_row_of(&sorted, row);
-            }
         }
     }
 }
