@@ -15,7 +15,8 @@
 //!     [deleted: rows * u8]            -- 1 for a tombstone, whose key is all it holds
 //! ```
 //!
-//! A `DELTA` column's values are differences, as in a block of rows (see `rows`).
+//! A `DELTA` column's values, and where a `TEXT`'s start, are differences, as in a block of rows
+//! (see `rows`).
 
 use super::compression::compress;
 use super::encoding::{

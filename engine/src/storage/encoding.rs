@@ -61,10 +61,10 @@ fn needs_check(field: Field) -> bool {
     field.place == Place::Referenced || field.is_inline_bytes()
 }
 
-/// Checks a field read from disk, at the start of `bytes`, if `needs_check`. On disk, a referenced
-/// field is two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's
-/// pointed at its bytes instead (see `jit::layout`). An inline `TEXT` or `BLOB` must be no longer
-/// than its field, and a `TEXT`'s bytes must be UTF-8.
+/// Checks a field read from disk, at the start of `bytes`, if `needs_check`. A referenced field is
+/// two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's pointed at its
+/// bytes instead (see `jit::layout`). An inline `TEXT` or `BLOB` must be no longer than its field,
+/// and a `TEXT`'s bytes must be UTF-8.
 fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
     let is_text = field.data_type == DataType::Text;
     match field.place {
@@ -143,10 +143,11 @@ pub(super) fn stored_columns(
         .collect()
 }
 
-/// Replaces the values of the `DELTA` ones of `columns` in `rows` (structs of `size` bytes) with
-/// their differences from the previous row's. The first row keeps its value.
+/// Replaces the numbers of `columns` stored as differences (see `difference_numbers`) in `rows`
+/// (structs of `size` bytes) with their differences from the previous row's. The first row keeps
+/// its own.
 pub(super) fn to_differences(rows: &mut [u8], size: usize, columns: &[StoredColumn]) {
-    let numbers = delta_numbers(columns);
+    let numbers = difference_numbers(columns);
     each_number(rows, size, &numbers, |value, before| (value.wrapping_sub(before), value));
 }
 
@@ -162,7 +163,7 @@ pub(super) fn decode_rows(
     columns: &[StoredColumn],
     referenced: &[u8],
 ) -> io::Result<()> {
-    each_number(rows, size, &delta_numbers(columns), |difference, before| {
+    each_number(rows, size, &difference_numbers(columns), |difference, before| {
         let value = difference.wrapping_add(before);
         (value, value)
     });
@@ -178,10 +179,16 @@ pub(super) fn decode_rows(
     Ok(())
 }
 
-/// The (offset, width) in a row of each of the `DELTA` ones of `columns`.
-fn delta_numbers(columns: &[StoredColumn]) -> Vec<(usize, usize)> {
-    let delta = columns.iter().filter(|column| column.delta);
-    delta.map(|column| (column.offset, layout::field_size(column.field))).collect()
+/// The (offset, width) in a row of each number of `columns` stored as differences: the `DELTA`
+/// ones' values, and where each referenced value's bytes start.
+fn difference_numbers(columns: &[StoredColumn]) -> Vec<(usize, usize)> {
+    columns
+        .iter()
+        .filter_map(|column| match column.field.place {
+            Place::Referenced => Some((column.offset, size_of::<u64>())),
+            Place::Inline(width) => column.delta.then_some((column.offset, width)),
+        })
+        .collect()
 }
 
 /// For each of `numbers` (offset, width) of every row of `rows` (structs of `size` bytes), calls

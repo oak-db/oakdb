@@ -11,7 +11,8 @@
 //! ```
 //!
 //! A `DELTA` column stores each value as its difference from the previous row's; `decode` undoes
-//! this. Steady values, as timestamps, become small repeating numbers that compress well.
+//! this. Steady values, as timestamps, become small repeating numbers that compress well. Where a
+//! string's bytes start is always stored this way, as it only grows.
 
 use super::compression::compress;
 use super::encoding::{

@@ -25,19 +25,19 @@ const CURRENT_MANIFEST_VERSION: u32 = 7;
 
 // The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
 // this one number space, and a number never changes meaning: a new version of either takes a fresh
-// one.
+// one. 0 and 1 were the first version of each.
 
 /// Rows (see `block`).
-const ROWS_V0: u32 = 0;
+const ROWS_V1: u32 = 2;
 /// Columns (see `columns`).
-const COLUMNS_V0: u32 = 1;
+const COLUMNS_V1: u32 = 3;
 
 /// The manifest's record of one sstable.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SSTableEntry {
     /// Its object's key, relative to the table's own prefix (e.g. `0.sst`).
     pub object_key: String,
-    /// The format it was written in: `ROWS_V0` or `COLUMNS_V0`.
+    /// The format it was written in: `ROWS_V1` or `COLUMNS_V1`.
     pub format_version: u32,
     /// How many rows it holds, tombstones included.
     pub entry_count: u64,
@@ -261,8 +261,8 @@ impl TableStore {
         let mut reads = Reads { sstables: 1, ..Reads::default() };
         // An sstable is read as the format it was written in, whatever the table's storage is now.
         let block = match entry.format_version {
-            ROWS_V0 => self.read_rows(entry, &mut reads).await,
-            COLUMNS_V0 => self.read_columns(entry, needed, &mut reads).await,
+            ROWS_V1 => self.read_rows(entry, &mut reads).await,
+            COLUMNS_V1 => self.read_columns(entry, needed, &mut reads).await,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -474,11 +474,11 @@ fn encode(entries: &[Entry], schema: &TableSchema, layout: &Layout) -> io::Resul
     Ok(match schema.storage() {
         Storage::Tabular => {
             let (bytes, size) = rows::encode(entries, layout, schema)?;
-            Encoded { format_version: ROWS_V0, bytes, sections: Vec::new(), sizes: vec![size] }
+            Encoded { format_version: ROWS_V1, bytes, sections: Vec::new(), sizes: vec![size] }
         }
         Storage::Columnar => {
             let (bytes, sections, sizes) = columns::encode(entries, schema)?;
-            Encoded { format_version: COLUMNS_V0, bytes, sections, sizes }
+            Encoded { format_version: COLUMNS_V1, bytes, sections, sizes }
         }
     })
 }
