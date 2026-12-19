@@ -81,12 +81,12 @@ pub struct StatementContext {
 
 impl StatementContext {
     /// The table `name`, if the statement names it and it exists.
-    fn find(&self, name: &str) -> Option<&TableState> {
-        self.tables.iter().find(|table| table.name() == name).map(AsRef::as_ref)
+    fn find(&self, name: &str) -> Option<&Arc<TableState>> {
+        self.tables.iter().find(|table| table.name() == name)
     }
 
     /// The table `name`. The analysis checked it exists.
-    fn table_state(&self, name: &str) -> &TableState {
+    fn table_state(&self, name: &str) -> &Arc<TableState> {
         self.find(name).expect("the analysis found every table the statement names")
     }
 }

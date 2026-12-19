@@ -215,12 +215,18 @@ impl TableState {
     }
 
     /// Writes the memtable out as an sstable, one flush at a time. Puts go to a new memtable
-    /// meanwhile.
+    /// meanwhile. Once started, it goes on even if its client leaves: what it's compressing can't
+    /// be stopped, and would add up with the next flush's.
     ///
     /// # Errors
     /// If the sstable or the manifest can't be written. The rows are then kept, to write out first
     /// next time.
-    pub(super) async fn flush(&self) -> io::Result<()> {
+    pub(super) async fn flush(self: &Arc<Self>) -> io::Result<()> {
+        let table = Arc::clone(self);
+        tokio::spawn(async move { table.flush_memtable().await }).await.map_err(io::Error::other)?
+    }
+
+    async fn flush_memtable(&self) -> io::Result<()> {
         let _flushing = self.flushing.lock().await;
         let failed = self.memtables.read().unwrap().frozen.clone();
         if let Some(frozen) = failed {
