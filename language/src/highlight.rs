@@ -136,6 +136,9 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::Zigzag
         | Token::Xor
         | Token::ByteSplit
+        | Token::Rle
+        | Token::Bitpack
+        | Token::Dictionary
         | Token::Compress
         | Token::Uncompressed
         | Token::Lz4

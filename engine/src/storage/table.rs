@@ -236,8 +236,9 @@ impl TableStore {
             .ok_or_else(|| io::Error::other("the manifest references it, but it's missing"))?;
         let mut reads = Reads { fetched: stored.len(), fetch: start.elapsed(), ..Reads::default() };
 
-        let (bytes, took) = load_section(&stored, section, |bytes| {
-            rows::decode(bytes, len, &self.layout, &self.schema, &entry.codecs)
+        let (bytes, took) = load_section(&stored, section, |mut bytes| {
+            rows::decode(&mut bytes, len, &self.layout, &self.schema, &entry.codecs)?;
+            Ok(bytes)
         })?;
         reads += took;
         Ok((vec![bytes], reads))
@@ -276,7 +277,7 @@ impl TableStore {
             let (section, column) = (entry.sections[i], stored.get(i).cloned());
             loading.spawn(async move {
                 let loaded = load_section(&fetched[stretch][range], section, |bytes| {
-                    columns::decode(bytes, column, len)
+                    columns::decode(bytes, column, len, section.size)
                 });
                 (i, loaded)
             });
@@ -309,21 +310,24 @@ impl TableStore {
     }
 }
 
-/// Checks and decompresses a `section`, `stored` so, and decodes it with `decode`, in place. Also
-/// returns what that took.
+/// Checks and decompresses a `section`, `stored` so, and decodes it with `decode`. Also returns
+/// what that took.
 fn load_section(
     stored: &[u8],
     section: SectionEntry,
-    decode: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    decode: impl FnOnce(Vec<u8>) -> io::Result<Vec<u8>>,
 ) -> io::Result<(Vec<u8>, Reads)> {
     let start = Instant::now();
     if checksum(stored) != section.checksum {
         return Err(corrupt("its checksum doesn't match"));
     }
-    let mut bytes = decompress(stored, section.compression, section.size)?;
+    let bytes = decompress(stored, section.compression, section.packed)?;
     let decompress = start.elapsed();
     let start = Instant::now();
-    decode(&mut bytes)?;
+    let bytes = decode(bytes)?;
+    if bytes.len() != section.size {
+        return Err(corrupt("it doesn't have the size the manifest says"));
+    }
     let load = start.elapsed();
     let reads = Reads { decompressed: bytes.len(), decompress, load, ..Reads::default() };
     Ok((bytes, reads))
@@ -351,7 +355,9 @@ async fn encode(entries: Vec<Entry>, schema: &TableSchema, layout: &Layout) -> i
         Storage::Tabular => {
             let compression = schema.compression();
             let (bytes, section) = block_in_place(|| {
-                store(rows::encode(&entries, layout, schema, &codecs)?, compression)
+                let rows = rows::encode(&entries, layout, schema, &codecs)?;
+                let size = rows.len();
+                store(rows, size, compression)
             })?;
             let sections = vec![section];
             Encoded { format_version: ROWS_V1, bytes, codecs, sections }
@@ -378,7 +384,10 @@ async fn compress_sections(
         stream::iter(sections.into_iter().enumerate())
             .map(|(i, section)| async move {
                 let compression = section.compression;
-                let compress = move || store(section.encode(), compression);
+                let compress = move || {
+                    let (bytes, size) = section.encode();
+                    store(bytes, size, compression)
+                };
                 let compressed = spawn_blocking(compress).await.map_err(io::Error::other)?;
                 io::Result::Ok((i, compressed?))
             })
@@ -389,13 +398,18 @@ async fn compress_sections(
     Ok(compressed.into_iter().map(|(_, section)| section).unzip())
 }
 
-/// `bytes` compressed with `compression`, as the file holds them, and what the manifest says of
-/// them.
-fn store(bytes: Vec<u8>, compression: Compression) -> io::Result<(Vec<u8>, SectionEntry)> {
-    let size = bytes.len();
+/// `bytes`, of a section of `size` bytes unpacked, compressed with `compression`, as the file holds
+/// them, and what the manifest says of them.
+fn store(
+    bytes: Vec<u8>,
+    size: usize,
+    compression: Compression,
+) -> io::Result<(Vec<u8>, SectionEntry)> {
+    let packed = bytes.len();
     let stored = compress(bytes, compression)?;
     let section = SectionEntry {
         stored: stored.len() as u64,
+        packed,
         size,
         compression,
         checksum: checksum(&stored),

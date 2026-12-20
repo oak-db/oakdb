@@ -226,9 +226,7 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     // `CodecClause ::= [ CODEC ( CodecList ) ]`
     let codecs = match children(codecs, NonTerminal::CodecClause) {
         [] => Vec::new(),
-        [_codec, _lparen, codecs, _rparen] => {
-            list(codecs, NonTerminal::CodecList, |c| Ok(build_codec(c)))?
-        }
+        [_codec, _lparen, codecs, _rparen] => build_codec_list(codecs),
         _ => malformed(NonTerminal::CodecClause),
     };
     Ok(ColumnSchema {
@@ -239,17 +237,37 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     })
 }
 
-/// `CodecName ::= DELTA | ZIGZAG | XOR | BYTE_SPLIT`
+/// `CodecList ::= Transforms | Transforms , PackerName | PackerName`
+fn build_codec_list(node: &SyntaxTree) -> Vec<Codec> {
+    // `Transforms ::= TransformName | Transforms , TransformName`
+    let transforms =
+        |node| children(node, NonTerminal::Transforms).iter().step_by(2).map(build_codec);
+    match children(node, NonTerminal::CodecList) {
+        [packer @ SyntaxTree::Node(NonTerminal::PackerName, _)] => vec![build_codec(packer)],
+        [names] => transforms(names).collect(),
+        [names, _comma, packer] => transforms(names).chain([build_codec(packer)]).collect(),
+        _ => malformed(NonTerminal::CodecList),
+    }
+}
+
+/// `TransformName ::= DELTA | ZIGZAG | XOR`
+/// `PackerName ::= BYTE_SPLIT | RLE | BITPACK | DICTIONARY`
 fn build_codec(node: &SyntaxTree) -> Codec {
-    let [SyntaxTree::Leaf(keyword)] = children(node, NonTerminal::CodecName) else {
-        malformed(NonTerminal::CodecName);
+    let keyword = match node {
+        SyntaxTree::Node(kind @ (NonTerminal::TransformName | NonTerminal::PackerName), _) => {
+            token(node, *kind)
+        }
+        _ => malformed(NonTerminal::CodecList),
     };
     match keyword.token {
         Token::Delta => Codec::Delta,
         Token::Zigzag => Codec::Zigzag,
         Token::Xor => Codec::Xor,
         Token::ByteSplit => Codec::ByteSplit,
-        _ => malformed(NonTerminal::CodecName),
+        Token::Rle => Codec::Rle,
+        Token::Bitpack => Codec::Bitpack,
+        Token::Dictionary => Codec::Dictionary,
+        _ => malformed(NonTerminal::CodecList),
     }
 }
 
