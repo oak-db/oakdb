@@ -34,11 +34,18 @@
 //! DeleteStatement      ::= DELETE FROM Identifier WHERE Expr ;
 //! FlushStatement       ::= FLUSH Identifier ;
 //!
-//! CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList ) KEY Identifier StorageClause ;
-//!                        | CREATE TABLE Identifier ( ColumnDefList ) KEY ( ColumnList ) StorageClause ;
+//! CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList ) KEY Identifier StorageClause CompressClause ;
+//!                        | CREATE TABLE Identifier ( ColumnDefList ) KEY ( ColumnList ) StorageClause CompressClause ;
 //! StorageClause        ::= [ TABULAR | COLUMNAR ]
 //! ColumnDefList        ::= ColumnDef | ColumnDefList , ColumnDef
-//! ColumnDef            ::= Identifier ColumnType [ DELTA ]
+//! ColumnDef            ::= Identifier ColumnType CodecClause ColumnCompressClause
+//! CodecClause          ::= [ CODEC ( CodecList ) ]
+//! CodecList            ::= CodecName | CodecList , CodecName
+//! CodecName            ::= DELTA
+//! CompressClause       ::= [ COMPRESS Compressor ]
+//! ColumnCompressClause ::= [ COMPRESS Compressor | COMPRESS DEFAULT ]   -- DEFAULT: the table's
+//! Compressor           ::= NONE | LZ4 [ ( DecimalLiteral ) ] | ZSTD [ ( DecimalLiteral ) ]
+//!                                                       -- LZ4's level from 1 to 12, zstd's to 22
 //! ColumnType           ::= DataType
 //!                        | TEXT ( DecimalLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
 //!                        | BLOB ( DecimalLiteral ) [ INLINE ]   -- a BLOB of at most n bytes
@@ -113,7 +120,8 @@
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
-//!                        | KEY | DELTA | INLINE | ASC | DESC
+//!                        | KEY | INLINE | ASC | DESC
+//!                        | CODEC | DELTA | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
 //!                        | STEP | MERGE | EMPTY | WHEN | LEFT | RIGHT
 //!                        | SIGNED | UNSIGNED | INTEGER | FLOAT | NUMBER | STRING | ORDERED | ANY
@@ -241,6 +249,7 @@ pub(super) fn productions() -> Vec<Production> {
                 T(Key),
                 NT(Identifier),
                 NT(StorageClause),
+                NT(CompressClause),
                 T(Semicolon),
             ],
         ),
@@ -258,6 +267,7 @@ pub(super) fn productions() -> Vec<Production> {
                 NT(ColumnList),
                 T(RParen),
                 NT(StorageClause),
+                NT(CompressClause),
                 T(Semicolon),
             ],
         ),
@@ -266,8 +276,25 @@ pub(super) fn productions() -> Vec<Production> {
         rule(StorageClause, [T(Columnar)]),
         rule(ColumnDefList, [NT(ColumnDef)]),
         rule(ColumnDefList, [NT(ColumnDefList), T(Comma), NT(ColumnDef)]),
-        rule(ColumnDef, [NT(Identifier), NT(ColumnType)]),
-        rule(ColumnDef, [NT(Identifier), NT(ColumnType), T(Delta)]),
+        rule(
+            ColumnDef,
+            [NT(Identifier), NT(ColumnType), NT(CodecClause), NT(ColumnCompressClause)],
+        ),
+        rule(CodecClause, []),
+        rule(CodecClause, [T(Codec), T(LParen), NT(CodecList), T(RParen)]),
+        rule(CodecList, [NT(CodecName)]),
+        rule(CodecList, [NT(CodecList), T(Comma), NT(CodecName)]),
+        rule(CodecName, [T(Delta)]),
+        rule(CompressClause, []),
+        rule(CompressClause, [T(Compress), NT(Compressor)]),
+        rule(ColumnCompressClause, []),
+        rule(ColumnCompressClause, [T(Compress), NT(Compressor)]),
+        rule(ColumnCompressClause, [T(Compress), T(TableDefault)]),
+        rule(Compressor, [T(Uncompressed)]),
+        rule(Compressor, [T(Lz4)]),
+        rule(Compressor, [T(Lz4), T(LParen), T(DecimalLiteral), T(RParen)]),
+        rule(Compressor, [T(Zstd)]),
+        rule(Compressor, [T(Zstd), T(LParen), T(DecimalLiteral), T(RParen)]),
         rule(ColumnType, [NT(DataType)]),
         rule(ColumnType, [T(TypeText), T(LParen), T(DecimalLiteral), T(RParen)]),
         rule(ColumnType, [T(TypeText), T(LParen), T(DecimalLiteral), T(RParen), T(Inline)]),

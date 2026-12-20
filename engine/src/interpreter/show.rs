@@ -3,6 +3,7 @@
 use super::output::{self, column};
 use super::state::{EngineState, TableState};
 use crate::row::{DataType, Row, Value, ValueRef};
+use crate::storage::Storage;
 use api::engine::v1 as proto;
 use language::functions::Overloads;
 
@@ -17,29 +18,45 @@ pub(super) async fn show_tables(state: &EngineState) -> proto::RowSet {
     output::row_set(&text_columns(&["name", "storage"]), &rows)
 }
 
-/// `DESCRIBE TABLE`: one row per column, with its type, and whether it's in the key or
-/// delta-encoded; then a row of the key, as `KEY (symbol, ts)` writes it.
+/// `DESCRIBE TABLE`: one row per column, with its type, whether it's in the key, and how it's
+/// stored. Then a row of the key, as `KEY (symbol, ts)` writes it, and one of the table's storage
+/// and compression. A row table's columns are compressed together, so they have none of their own.
 pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
     let schema = table_state.schema();
     let columns = [
         column("name", DataType::Text),
         column("type", DataType::Text),
         column("key", DataType::Bool),
-        column("delta", DataType::Bool),
+        column("codec", DataType::Text),
+        column("compress", DataType::Text),
     ];
     let mut batch = output::Batch::new(&columns);
+    let columnar = schema.storage() == Storage::Columnar;
     for (i, c) in schema.columns().iter().enumerate() {
         let column_type = c.column_type.to_string();
+        let codecs: Vec<String> = c.codecs.iter().map(ToString::to_string).collect();
+        let codecs = codecs.join(", ");
+        let compression = c.compression.unwrap_or(schema.compression()).to_string();
         batch.push([
             Some(ValueRef::Text(&c.name)),
             Some(ValueRef::Text(&column_type)),
             Some(ValueRef::Bool(schema.key().contains(&i))),
-            Some(ValueRef::Bool(c.delta)),
+            (!codecs.is_empty()).then_some(ValueRef::Text(&codecs)),
+            columnar.then_some(ValueRef::Text(&compression)),
         ]);
     }
     let key: Vec<&str> = schema.key().iter().map(|&c| schema.columns()[c].name.as_str()).collect();
     let key = format!("({})", key.join(", "));
-    batch.push([Some(ValueRef::Text("KEY")), Some(ValueRef::Text(&key)), None, None]);
+    batch.push([Some(ValueRef::Text("KEY")), Some(ValueRef::Text(&key)), None, None, None]);
+    let storage = schema.storage().to_string();
+    let compression = schema.compression().to_string();
+    batch.push([
+        Some(ValueRef::Text("TABLE")),
+        Some(ValueRef::Text(&storage)),
+        None,
+        None,
+        Some(ValueRef::Text(&compression)),
+    ]);
     proto::RowSet { schema: Some(output::schema(&columns)), batch: Some(batch.into_proto()) }
 }
 

@@ -26,7 +26,7 @@ pub(crate) use query::check as query;
 
 use crate::analyze::Context;
 use crate::error::{Error, ErrorKind};
-use crate::schema::{ColumnSchema, Storage, TableSchema};
+use crate::schema::{ColumnSchema, Compression, Storage, TableSchema};
 use crate::syntax::Name;
 
 /// The schema of the table `name`, which must be one of `context`'s.
@@ -66,8 +66,9 @@ pub(crate) fn schema<'t>(
     columns: &[ColumnSchema],
     key: &[Name<'t>],
     storage: Storage,
+    compression: Compression,
 ) -> Result<TableSchema, Error<'t>> {
     let key: Vec<&str> = key.iter().map(|name| name.name.as_str()).collect();
-    TableSchema::new(columns.to_vec(), &key, storage)
+    TableSchema::new(columns.to_vec(), &key, storage, compression)
         .map_err(|message| Error::new(ErrorKind::Invalid, table.text, message))
 }

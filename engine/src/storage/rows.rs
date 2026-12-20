@@ -1,6 +1,6 @@
-//! An sstable stored by row, for a `TABULAR` table: a block of rows, compressed whole.
+//! An sstable stored by row, for a `TABULAR` table: a block of rows, compressed whole, if it is.
 //!
-//! Decompressed, it's laid out the way compiled code reads rows, so a scan reads it in place (see
+//! Before that, it's laid out the way compiled code reads rows, so a scan reads it in place (see
 //! `block`):
 //!
 //! ```text
@@ -14,12 +14,11 @@
 //! this. Steady values, as timestamps, become small repeating numbers that compress well. Where a
 //! string's bytes start is always stored this way, as it only grows.
 
-use super::compression::compress;
 use super::encoding::{
     check_row_widths, corrupt, decode_rows, encode_field, stored_columns, to_differences,
     write_entries,
 };
-use super::{Entry, TableSchema};
+use super::{Codec, Entry, TableSchema};
 use crate::jit::layout::{self, Layout};
 use crate::row::Value;
 use std::io;
@@ -46,16 +45,17 @@ pub(super) fn lay_out_rows(
     (bytes, deleted_at)
 }
 
-/// Encodes `entries` (in key order) as a compressed block of rows of a table of `schema`, laid out
-/// as `layout`. Also returns its size before compressing.
+/// Encodes `entries` (in key order) as a block of rows of a table of `schema`, laid out as
+/// `layout`, each column with its `codecs`, to compress.
 ///
 /// # Errors
-/// If a row doesn't have one value per column, or compressing fails.
+/// If a row doesn't have one value per column.
 pub(super) fn encode(
     entries: &[Entry],
     layout: &Layout,
     schema: &TableSchema,
-) -> io::Result<(Vec<u8>, usize)> {
+    codecs: &[Vec<Codec>],
+) -> io::Result<Vec<u8>> {
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut strings = Vec::new();
@@ -63,13 +63,14 @@ pub(super) fn encode(
         encode_field(value, fields[c], bytes, &mut strings);
     });
     let rows = &mut bytes[HEADER_LEN..deleted_at];
-    to_differences(rows, layout.size, &stored_columns(schema, |c| layout.offsets[c]));
+    to_differences(rows, layout.size, &stored_columns(schema, codecs, |c| layout.offsets[c]));
     bytes.extend_from_slice(&strings);
-    Ok((compress(&bytes)?, bytes.len()))
+    Ok(bytes)
 }
 
-/// Decodes a decompressed block of `len` rows of a table of `schema`, laid out as `layout`, in place
-/// (see `decode_rows`). `bytes` must not move afterwards, or the pointers to its strings dangle.
+/// Decodes a decompressed block of `len` rows of a table of `schema`, laid out as `layout`,
+/// each column with its `codecs`, in place (see `decode_rows`). `bytes` must not move afterwards, or
+/// the pointers to its strings dangle.
 ///
 /// # Errors
 /// If `bytes` isn't a block of `len` rows laid out as `layout`, or a string in it is out of bounds
@@ -79,6 +80,7 @@ pub(super) fn decode(
     len: usize,
     layout: &Layout,
     schema: &TableSchema,
+    codecs: &[Vec<Codec>],
 ) -> io::Result<()> {
     let Some((header, rest)) = bytes.split_at_mut_checked(HEADER_LEN) else {
         return Err(corrupt("no header"));
@@ -89,5 +91,5 @@ pub(super) fn decode(
     let split = len.checked_mul(layout.size).and_then(|at| rest.split_at_mut_checked(at));
     let (rows, rest) = split.ok_or_else(|| corrupt("it's missing rows"))?;
     let strings = rest.get(len..).ok_or_else(|| corrupt("it's missing deleted flags"))?;
-    decode_rows(rows, layout.size, &stored_columns(schema, |c| layout.offsets[c]), strings)
+    decode_rows(rows, layout.size, &stored_columns(schema, codecs, |c| layout.offsets[c]), strings)
 }

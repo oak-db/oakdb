@@ -130,8 +130,14 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::Table
         | Token::Tables
         | Token::Key
-        | Token::Delta
         | Token::Inline
+        | Token::Codec
+        | Token::Delta
+        | Token::Compress
+        | Token::Uncompressed
+        | Token::Lz4
+        | Token::Zstd
+        | Token::TableDefault
         | Token::Tabular
         | Token::Columnar
         | Token::Function

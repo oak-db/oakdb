@@ -61,9 +61,9 @@ pub fn statement<'t, C: Context>(
         syntax::StatementKind::Delete { table, filter } => {
             typed::Statement::Delete(select(&delete_query(table, filter, context)?, context)?)
         }
-        syntax::StatementKind::CreateTable { table, columns, key, storage } => {
+        syntax::StatementKind::CreateTable { table, columns, key, storage, compression } => {
             check::no_table(context, table)?;
-            let schema = check::schema(table, columns, key, *storage)?;
+            let schema = check::schema(table, columns, key, *storage, *compression)?;
             typed::Statement::CreateTable { table: table.name.clone(), schema }
         }
         syntax::StatementKind::Flush { table } => {
