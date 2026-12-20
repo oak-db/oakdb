@@ -174,9 +174,9 @@ async fn run(
                 if let Some(schema) = rows.schema {
                     let headers_of = schema.columns.iter().map(|column| Header {
                         name: column.name.clone(),
-                        time_unit: match column.data_type() {
-                            Some(DataType::Time(unit)) if !epoch => Some(unit),
-                            _ => None,
+                        shown_as: match column.data_type() {
+                            Some(DataType::Time(_)) if epoch => None,
+                            data_type => data_type,
                         },
                     });
                     headers = Some(headers_of.collect::<Vec<_>>());

@@ -1,6 +1,6 @@
 //! Builds values: `ExprList` down to `Factor`. Every operator becomes a call of its function.
 
-use super::{build_data_type, children, list, malformed, optional, token};
+use super::{build_data_type, children, function_token, list, malformed, optional, token};
 use crate::error::{Error, ErrorKind};
 use crate::parser::{MAX_DEPTH, SyntaxTree};
 use crate::symbols::{NonTerminal, Token};
@@ -105,8 +105,8 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
 /// `Factor ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral | HexLiteral`
 /// `         | StringLiteral | TRUE | FALSE`
 /// `         | Identifier                    -- a column`
-/// `         | Identifier ( Arguments )      -- a function`
-/// `         | Identifier :: < TypeList > ( Arguments )`
+/// `         | FunctionName ( Arguments )    -- a function`
+/// `         | FunctionName :: < TypeList > ( Arguments )`
 /// `         | ( Expr )`
 /// `         | ( DataType ) Factor           -- a cast`
 /// `         | Side . Identifier [ ( Arguments ) ]`
@@ -163,7 +163,7 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
             Ok(syntax::Expr { kind: ExprKind::Side { side, value: Box::new(value) }, text })
         }
         [function @ SyntaxTree::Node(..), _lparen, arguments, SyntaxTree::Leaf(rparen)] => {
-            let name = token(function, NonTerminal::Identifier);
+            let name = function_token(function);
             let arguments = build_arguments(arguments)?;
             Ok(call(name.text.as_str(), Vec::new(), arguments, name.text.to(rparen.text)))
         }
@@ -177,7 +177,7 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
             arguments,
             SyntaxTree::Leaf(rparen),
         ] => {
-            let name = token(function, NonTerminal::Identifier);
+            let name = function_token(function);
             let types = list(types, NonTerminal::TypeList, |t| Ok(build_data_type(t)))?;
             let arguments = build_arguments(arguments)?;
             Ok(call(name.text.as_str(), types, arguments, name.text.to(rparen.text)))

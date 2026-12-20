@@ -13,15 +13,16 @@ use llvm_sys::core::{
     LLVMBuildFSub, LLVMBuildICmp, LLVMBuildInBoundsGEP2, LLVMBuildInsertValue, LLVMBuildLShr,
     LLVMBuildLoad2, LLVMBuildMul, LLVMBuildNot, LLVMBuildOr, LLVMBuildSDiv, LLVMBuildSRem,
     LLVMBuildSelect, LLVMBuildShl, LLVMBuildStore, LLVMBuildStructGEP2, LLVMBuildSub,
-    LLVMBuildUDiv, LLVMBuildURem, LLVMBuildXor, LLVMConstInt, LLVMConstIntToPtr, LLVMConstReal,
-    LLVMConstStringInContext2, LLVMContextCreate, LLVMContextDispose, LLVMCreateBuilderInContext,
-    LLVMCreateEnumAttribute, LLVMDisposeBuilder, LLVMDisposeModule, LLVMDoubleTypeInContext,
-    LLVMFloatTypeInContext, LLVMFunctionType, LLVMGetEnumAttributeKindForName,
-    LLVMGetIntrinsicDeclaration, LLVMGetNamedFunction, LLVMGetUndef, LLVMInt1TypeInContext,
-    LLVMInt8TypeInContext, LLVMInt16TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext,
-    LLVMIntrinsicGetType, LLVMLookupIntrinsicID, LLVMModuleCreateWithNameInContext,
-    LLVMPointerTypeInContext, LLVMSetAlignment, LLVMSetGlobalConstant, LLVMSetInitializer,
-    LLVMSetLinkage, LLVMStructTypeInContext, LLVMTypeOf, LLVMVoidTypeInContext,
+    LLVMBuildUDiv, LLVMBuildURem, LLVMBuildXor, LLVMConstInt, LLVMConstIntOfArbitraryPrecision,
+    LLVMConstIntToPtr, LLVMConstReal, LLVMConstStringInContext2, LLVMContextCreate,
+    LLVMContextDispose, LLVMCreateBuilderInContext, LLVMCreateEnumAttribute, LLVMDisposeBuilder,
+    LLVMDisposeModule, LLVMDoubleTypeInContext, LLVMFloatTypeInContext, LLVMFunctionType,
+    LLVMGetEnumAttributeKindForName, LLVMGetIntrinsicDeclaration, LLVMGetNamedFunction,
+    LLVMGetUndef, LLVMInt1TypeInContext, LLVMInt8TypeInContext, LLVMInt16TypeInContext,
+    LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMInt128TypeInContext, LLVMIntrinsicGetType,
+    LLVMLookupIntrinsicID, LLVMModuleCreateWithNameInContext, LLVMPointerTypeInContext,
+    LLVMSetAlignment, LLVMSetGlobalConstant, LLVMSetInitializer, LLVMSetLinkage,
+    LLVMStructTypeInContext, LLVMTypeOf, LLVMVoidTypeInContext,
 };
 use llvm_sys::prelude::{LLVMBuilderRef, LLVMContextRef, LLVMModuleRef, LLVMTypeRef, LLVMValueRef};
 use llvm_sys::{LLVMIntPredicate, LLVMLinkage, LLVMOpcode, LLVMRealPredicate};
@@ -66,6 +67,7 @@ pub(crate) struct Ir {
     pub i16: LLVMTypeRef,
     pub i32: LLVMTypeRef,
     pub i64: LLVMTypeRef,
+    pub i128: LLVMTypeRef,
     pub float: LLVMTypeRef,
     pub double: LLVMTypeRef,
     pub pointer: LLVMTypeRef,
@@ -97,6 +99,7 @@ impl Ir {
                 i16: LLVMInt16TypeInContext(context),
                 i32: LLVMInt32TypeInContext(context),
                 i64: LLVMInt64TypeInContext(context),
+                i128: LLVMInt128TypeInContext(context),
                 float: LLVMFloatTypeInContext(context),
                 double: LLVMDoubleTypeInContext(context),
                 pointer: LLVMPointerTypeInContext(context, 0),
@@ -114,6 +117,7 @@ impl Ir {
             (_, Some(8)) => self.i8,
             (_, Some(16)) => self.i16,
             (_, Some(32)) => self.i32,
+            (_, Some(128)) => self.i128,
             (_, Some(_)) => self.i64,
             // SAFETY: its fields are types of this context.
             (_, None) => unsafe { self.struct_type(&[self.pointer, self.i64]) },
@@ -138,7 +142,7 @@ impl Ir {
         unsafe { self.const_int(self.i64, n) }
     }
 
-    /// The constant `value`, of its type: a number, `BOOL` or `TIME`.
+    /// The constant `value`, of its type: a number, `BOOL`, `TIME` or `UUID`.
     ///
     /// # Panics
     /// For a string, as `type_of`.
@@ -161,6 +165,12 @@ impl Ir {
                     self.const_int(ty, value)
                 }
                 ValueRef::Bool(value) => self.const_int(ty, value.into()),
+                ValueRef::Uuid(value) => {
+                    // The C API takes a constant this wide as 64-bit words, the lowest first.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let words = [value as u64, (value >> 64) as u64];
+                    LLVMConstIntOfArbitraryPrecision(ty, 2, words.as_ptr())
+                }
                 ValueRef::Text(_) | ValueRef::Blob(_) => {
                     unreachable!("a string or bytes have no width")
                 }

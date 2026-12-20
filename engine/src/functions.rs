@@ -22,6 +22,7 @@ mod logic;
 mod math;
 mod number;
 mod text;
+mod uuid;
 
 pub(crate) use aggregate::{AggregateFunction, quantile_q};
 pub(crate) use cast::emit_cast;
@@ -120,6 +121,7 @@ fn native(name: &str, signature: &Signature) -> Option<&'static dyn Function> {
         ("bucket", [Time(_), _]) => &calendar::Bucket,
         ("now", []) => &calendar::Now,
         ("date", [_]) => &calendar::Date,
+        ("uuid", [_]) => &uuid::Uuid,
         ("cast", [Time(_)]) => &calendar::Cast,
         ("cast", [_]) => by_number!(signature.result, cast::Cast)?,
         _ => return None,

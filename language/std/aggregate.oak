@@ -40,28 +40,28 @@ AGGREGATE sum<F: float>(x F) -> f64 {
 };
 
 /// The least x of the group's rows.
-AGGREGATE min<T: number | time>(x T) -> T {
+AGGREGATE min<T: number | time | uuid>(x T) -> T {
     START x
     STEP least(min, x)
     MERGE least(LEFT.min, RIGHT.min)
 };
 
 /// The greatest x of the group's rows.
-AGGREGATE max<T: number | time>(x T) -> T {
+AGGREGATE max<T: number | time | uuid>(x T) -> T {
     START x
     STEP greatest(max, x)
     MERGE greatest(LEFT.max, RIGHT.max)
 };
 
 /// The x of the group's first row, in the table's key order.
-AGGREGATE first<T: number | bool | time>(x T) -> T {
+AGGREGATE first<T: number | bool | time | uuid>(x T) -> T {
     START x
     STEP first
     MERGE LEFT.first
 };
 
 /// The x of the group's last row, in the table's key order.
-AGGREGATE last<T: number | bool | time>(x T) -> T {
+AGGREGATE last<T: number | bool | time | uuid>(x T) -> T {
     START x
     STEP x
     MERGE RIGHT.last

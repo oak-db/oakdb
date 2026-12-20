@@ -40,6 +40,7 @@ impl ExecuteError {
             EvaluationError::OutOfRange => ErrorCode::OutOfRange,
             EvaluationError::DivisionByZero
             | EvaluationError::NotADate
+            | EvaluationError::NotAUuid
             | EvaluationError::TooLarge => ErrorCode::Invalid,
         };
         ExecuteError::new(code, message)
@@ -95,6 +96,8 @@ pub enum EvaluationError {
     OutOfRange,
     /// `date`'s text isn't a date its `TIME`'s unit holds.
     NotADate,
+    /// `uuid`'s text isn't a UUID.
+    NotAUuid,
     /// A computed TEXT or BLOB passed the arena's limits.
     TooLarge,
 }
@@ -110,6 +113,10 @@ impl fmt::Display for EvaluationError {
                  computed at once {} MB",
                 MAX_VALUE >> 20,
                 MAX_BATCH >> 20
+            ),
+            EvaluationError::NotAUuid => write!(
+                f,
+                "it isn't a UUID: one is written as 32 hex digits, with or without dashes"
             ),
             EvaluationError::NotADate => write!(
                 f,

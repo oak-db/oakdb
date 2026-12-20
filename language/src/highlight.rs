@@ -164,6 +164,7 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::TypeTime
         | Token::TypeText
         | Token::TypeBlob
+        | Token::TypeUuid
         | Token::SetSigned
         | Token::SetUnsigned
         | Token::SetInteger
@@ -248,7 +249,7 @@ fn names<'t>(
             Some((NonTerminal::Identifier, Class::Table, false))
         }
         NonTerminal::DescribeFunctionStatement => {
-            Some((NonTerminal::Identifier, Class::Function, false))
+            Some((NonTerminal::FunctionName, Class::Function, false))
         }
         NonTerminal::ColumnDef | NonTerminal::SelectItem => {
             Some((NonTerminal::Identifier, Class::Column, true))
@@ -299,7 +300,7 @@ fn names<'t>(
                 mark(name, if in_body { Class::Parameter } else { Class::Column }, false);
             }
             // A call: the `<` and `>` of `now::<time(s)>()` are punctuation too.
-            [name, rest @ ..] if is(name, NonTerminal::Identifier) => {
+            [name, rest @ ..] if is(name, NonTerminal::FunctionName) => {
                 mark(name, Class::Function, false);
                 unmark_leaves(rest, highlights);
             }

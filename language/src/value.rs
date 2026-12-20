@@ -22,6 +22,7 @@ pub enum Value {
         time: u64,
         unit: TimeUnit,
     },
+    Uuid(u128),
     Text(String),
     Blob(Vec<u8>),
 }
@@ -42,6 +43,7 @@ pub enum ValueRef<'a> {
     F64(f64),
     Bool(bool),
     Time { time: u64, unit: TimeUnit },
+    Uuid(u128),
     Text(&'a str),
     Blob(&'a [u8]),
 }
@@ -67,6 +69,7 @@ impl Value {
             Value::F64(x) => ValueRef::F64(*x),
             Value::Bool(x) => ValueRef::Bool(*x),
             Value::Time { time, unit } => ValueRef::Time { time: *time, unit: *unit },
+            Value::Uuid(x) => ValueRef::Uuid(*x),
             Value::Text(text) => ValueRef::Text(text),
             Value::Blob(bytes) => ValueRef::Blob(bytes),
         }
@@ -89,6 +92,7 @@ impl ValueRef<'_> {
             ValueRef::F64(_) => DataType::F64,
             ValueRef::Bool(_) => DataType::Bool,
             ValueRef::Time { unit, .. } => DataType::Time(unit),
+            ValueRef::Uuid(_) => DataType::Uuid,
             ValueRef::Text(_) => DataType::Text,
             ValueRef::Blob(_) => DataType::Blob,
         }
@@ -133,6 +137,7 @@ impl From<ValueRef<'_>> for Value {
             ValueRef::F64(x) => Value::F64(x),
             ValueRef::Bool(x) => Value::Bool(x),
             ValueRef::Time { time, unit } => Value::Time { time, unit },
+            ValueRef::Uuid(x) => Value::Uuid(x),
             ValueRef::Text(text) => Value::Text(text.to_string()),
             ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
         }
@@ -163,6 +168,7 @@ impl Ord for ValueRef<'_> {
             {
                 a.cmp(b)
             }
+            (ValueRef::Uuid(a), ValueRef::Uuid(b)) => a.cmp(b),
             (ValueRef::Text(a), ValueRef::Text(b)) => a.cmp(b),
             (ValueRef::Blob(a), ValueRef::Blob(b)) => a.cmp(b),
             _ => panic!("compared a {} with a {}", self.data_type(), other.data_type()),

@@ -2,14 +2,15 @@
 
 use api::engine::v1::column::Values;
 use api::engine::v1::{Batch, Column};
-use language::types::TimeUnit;
+use language::types::DataType;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A result's column, as its header shows it.
 pub struct Header {
     pub name: String,
-    /// The unit of its values, `TIME`s to show as dates; `None` to show its values as they are.
-    pub time_unit: Option<TimeUnit>,
+    /// The type to show its values as, if their encoding doesn't say: a `TIME`, as dates, or a
+    /// `UUID`.
+    pub shown_as: Option<DataType>,
 }
 
 /// A result set's text, as boxes:
@@ -35,7 +36,7 @@ pub fn render(headers: &[Header], batches: &[Batch], width: Option<usize>) -> St
                 .columns
                 .iter()
                 .zip(headers)
-                .map(|(values, header)| Cell::new(values, row, header.time_unit));
+                .map(|(values, header)| Cell::new(values, row, header.shown_as));
             body.push(cells.collect());
         }
     }
@@ -87,8 +88,8 @@ fn rows(batch: &Batch) -> usize {
 }
 
 impl Cell {
-    /// The `row`-th value of `column`, a date if it's a `TIME` of `time_unit`.
-    fn new(column: &Column, row: usize, time_unit: Option<TimeUnit>) -> Self {
+    /// The `row`-th value of `column`, `shown_as` its header's type.
+    fn new(column: &Column, row: usize, shown_as: Option<DataType>) -> Self {
         let is_null =
             u32::try_from(row).is_ok_and(|row| column.null_rows.binary_search(&row).is_ok());
         let (text, right) = match &column.values {
@@ -99,12 +100,18 @@ impl Cell {
             Some(Values::I32s(c)) => (c.values[row].to_string(), true),
             Some(Values::U32s(c)) => (c.values[row].to_string(), true),
             Some(Values::I64s(c)) => (c.values[row].to_string(), true),
-            Some(Values::U64s(c)) if let Some(unit) = time_unit => {
+            Some(Values::U64s(c)) if let Some(DataType::Time(unit)) = shown_as => {
                 (language::time::format(c.values[row], unit), false)
             }
             Some(Values::U64s(c)) => (c.values[row].to_string(), true),
             Some(Values::Bools(c)) => (c.values[row].to_string(), false),
             Some(Values::Strings(c)) => (c.values[row].clone(), false),
+            Some(Values::Bytes(c))
+                if shown_as == Some(DataType::Uuid)
+                    && let Ok(uuid) = c.values[row].as_slice().try_into() =>
+            {
+                (language::uuid::format(u128::from_be_bytes(uuid)), false)
+            }
             // Its size, not its bytes, which aren't text.
             Some(Values::Bytes(c)) => (format!("<blob {}>", size(c.values[row].len())), false),
             None => (String::new(), false),
