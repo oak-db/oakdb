@@ -1,5 +1,5 @@
-//! The database engine: a gRPC server that runs statements against tables it stores in S3,
-//! compiling each `SELECT` to native code.
+//! The database engine: a gRPC server that runs statements against tables it stores on disk
+//! or in S3, compiling each `SELECT` to native code.
 
 mod error;
 mod functions;
@@ -23,11 +23,11 @@ use tonic::transport::Server;
 
 #[derive(Parser)]
 #[command(
-    about = "Runs the database engine, serving statements over gRPC and storing tables in S3",
-    long_about = "Runs the database engine, serving statements over gRPC and storing tables in S3.\n\n\
-                  S3 is reached with the AWS SDK's usual settings: AWS_REGION must be set, and the \
-                  credentials are taken from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or the \
-                  SDK's other sources.",
+    about = "Runs the database engine, serving statements over gRPC and storing tables on disk or in S3",
+    long_about = "Runs the database engine, serving statements over gRPC and storing tables on disk or in S3.\n\n\
+                  For S3, AWS_REGION is the bucket's region, us-east-1 by default. The credentials \
+                  are AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or else those of the AWS \
+                  machine or container it runs on.",
     // The help menu is available only with '--help' as '-h' is reserved for 'host'.
     disable_help_flag = true
 )]
@@ -40,13 +40,13 @@ struct Arguments {
     #[arg(long, short = 'p', default_value_t = 7878)]
     port: u16,
 
-    /// S3-compatible endpoint where tables are stored; defaults to AWS S3.
+    /// Where the catalog and every table are stored: a folder, or `s3://<bucket>`.
+    #[arg(long)]
+    storage: String,
+
+    /// S3-compatible endpoint to use instead of AWS S3.
     #[arg(long)]
     s3_endpoint: Option<String>,
-
-    /// Bucket that holds the catalog and every table.
-    #[arg(long)]
-    s3_bucket: String,
 
     /// How much decompressed data to cache in memory, such as 4GB; 0 keeps only what running queries
     /// use, which may go past any size.
@@ -92,18 +92,20 @@ async fn serve(args: Arguments) -> ExitCode {
         }
     };
 
-    let objects = ObjectStore::connect(&args.s3_bucket, args.s3_endpoint.as_deref()).await;
+    let objects = match ObjectStore::open(&args.storage, args.s3_endpoint.as_deref()) {
+        Ok(objects) => objects,
+        Err(e) => {
+            eprintln!("error: could not open the storage '{}': {e}", args.storage);
+            return ExitCode::FAILURE;
+        }
+    };
     let cache_size = usize::try_from(args.cache_size.as_u64())
         .expect("the cache size fits this machine's addresses");
     let cache = Cache::new(cache_size);
     let catalog_store = match CatalogStore::open(objects, cache).await {
         Ok(catalog_store) => catalog_store,
         Err(e) => {
-            eprintln!(
-                "error: could not read the catalog from bucket '{}' at {}: {e}",
-                args.s3_bucket,
-                args.s3_endpoint.as_deref().unwrap_or("AWS S3")
-            );
+            eprintln!("error: could not open the catalog in '{}': {e}", args.storage);
             return ExitCode::FAILURE;
         }
     };

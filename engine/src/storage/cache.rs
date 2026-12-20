@@ -53,8 +53,8 @@ struct Key {
 }
 
 enum Slot {
-    /// A query is loading it. The channel gets why if S3 fails it, and closes once it's done or has
-    /// given up.
+    /// A query is loading it. The channel gets why if the storage fails it, and closes once
+    /// it's done or has given up.
     Loading(watch::Receiver<String>),
     Loaded {
         bytes: Arc<Vec<u8>>,
@@ -131,8 +131,8 @@ impl Claim {
         }
     }
 
-    /// Fails the queries waiting too, as loading failed with `error`: with S3 down, each would
-    /// otherwise try in turn. Not if a section is corrupt, as it may not be one they need.
+    /// Fails the queries waiting too, as loading failed with `error`: with the storage down, each
+    /// would otherwise try in turn. Not if a section is corrupt, as it may not be one they need.
     fn fail(&self, error: &io::Error) {
         if error.kind() != io::ErrorKind::InvalidData {
             self.loading.send_replace(error.to_string());

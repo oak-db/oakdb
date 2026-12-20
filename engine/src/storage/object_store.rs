@@ -1,119 +1,175 @@
-use aws_sdk_s3::Client;
-use aws_sdk_s3::operation::get_object::GetObjectError;
-use aws_sdk_s3::primitives::ByteStream;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::buffered::BufWriter;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store::{ClientOptions, Error, ObjectStoreExt, RetryConfig};
+use std::fs::{self, File, TryLockError};
 use std::io;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
-/// One S3 bucket, or a prefix inside it.
-/// Every clone shares the same client (same configuration and connection pool).
+/// How long S3 may take to send more of a reply, or to take a part of an upload.
+const S3_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many times a request that S3 failed is tried again.
+const S3_RETRIES: usize = 3;
+
+/// The bytes of each part of an upload, the fewest S3 takes. A smaller object goes up in one request.
+const UPLOAD_PART: usize = 5 << 20;
+
+/// Where tables are stored: a folder, an S3 bucket, or a prefix inside either.
+/// Every clone shares the same connections.
 #[derive(Clone)]
 pub struct ObjectStore {
-    client: Client,
-    bucket: String,
+    objects: Arc<dyn object_store::ObjectStore>,
     /// Prepended to every key.
     prefix: String,
+    /// The folder's lock, held for as long as a clone is left.
+    _lock: Option<Arc<File>>,
 }
 
 impl ObjectStore {
-    /// A store for `bucket`, with credentials and region from the environment, as the AWS SDK finds
-    /// them. With `endpoint_url`, at that S3-compatible endpoint, as `SeaweedFS`'s, addressed
-    /// path-style; with `None`, at AWS S3's default endpoint for the region.
-    pub async fn connect(bucket: &str, endpoint_url: Option<&str>) -> Self {
-        let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-        if let Some(endpoint_url) = endpoint_url {
-            config_loader = config_loader.endpoint_url(endpoint_url);
+    /// Opens `storage`: `s3://bucket`, with or without a prefix after it, or else a folder, made if
+    /// it doesn't exist. `s3_endpoint` is an S3-compatible service to use instead of AWS.
+    ///
+    /// # Errors
+    /// If `storage` isn't one of those, `s3_endpoint` is given for a folder, or the folder can't be
+    /// opened or another engine is using it.
+    pub fn open(storage: &str, s3_endpoint: Option<&str>) -> io::Result<Self> {
+        let invalid = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        if matches!(storage, "" | "s3://") {
+            return invalid("it must be a folder or s3://<bucket>");
         }
-        let sdk_config = config_loader.load().await;
-
-        let mut s3_config_builder = aws_sdk_s3::config::Builder::from(&sdk_config);
-        if endpoint_url.is_some() {
-            // SeaweedFS's S3 gateway is path-style only (no virtual-hosted bucket subdomains),
-            // unlike real AWS S3's default.
-            s3_config_builder = s3_config_builder.force_path_style(true);
-        }
-
-        ObjectStore {
-            client: Client::from_conf(s3_config_builder.build()),
-            bucket: bucket.to_string(),
-            prefix: String::new(),
+        match storage.split_once("://") {
+            Some(("s3", location)) => {
+                let (bucket, prefix) = location.split_once('/').unwrap_or((location, ""));
+                let store = ObjectStore {
+                    objects: s3(bucket, s3_endpoint)?,
+                    prefix: String::new(),
+                    _lock: None,
+                };
+                let prefix = prefix.trim_matches('/');
+                Ok(if prefix.is_empty() { store } else { store.scoped(prefix) })
+            }
+            Some(_) => invalid("it must be a folder or s3://<bucket>"),
+            None if s3_endpoint.is_some() => {
+                invalid("it's a folder, but an S3 endpoint is given; a bucket is s3://<bucket>")
+            }
+            None => {
+                fs::create_dir_all(storage)?;
+                let lock = lock(storage)?;
+                let folder = LocalFileSystem::new_with_prefix(storage)?
+                    .with_fsync(true)
+                    // Deletes a dropped table's folder along with its last file.
+                    .with_automatic_cleanup(true);
+                Ok(ObjectStore {
+                    objects: Arc::new(folder),
+                    prefix: String::new(),
+                    _lock: Some(Arc::new(lock)),
+                })
+            }
         }
     }
 
-    /// The part of this store under `prefix`, as a directory: its keys are relative to `prefix/`.
+    /// The part of this storage under `prefix`, as a directory: its keys are relative to `prefix/`.
     #[must_use]
     pub fn scoped(&self, prefix: &str) -> Self {
-        ObjectStore {
-            client: self.client.clone(),
-            bucket: self.bucket.clone(),
-            prefix: format!("{}{prefix}/", self.prefix),
-        }
+        ObjectStore { prefix: format!("{}{prefix}/", self.prefix), ..self.clone() }
     }
 
     /// The object at `key`, or `None` if there is none.
     ///
     /// # Errors
-    /// If S3 fails the request.
+    /// If the storage fails to read it.
     pub async fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let request = self.client.get_object().bucket(&self.bucket).key(self.key(key));
-        match request.send().await {
-            Ok(output) => Ok(Some(output.body.collect().await.map_err(io::Error::other)?.to_vec())),
-            Err(e) if e.as_service_error().is_some_and(GetObjectError::is_no_such_key) => Ok(None),
-            Err(e) => Err(io::Error::other(e)),
+        match self.objects.get(&self.path(key)).await {
+            Ok(object) => Ok(Some(object.bytes().await?.into())),
+            Err(Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
     /// The bytes `range` of the object at `key`.
     ///
     /// # Errors
-    /// If S3 fails the request, as it does if there's no such object or it's shorter than `range`'s
-    /// end.
-    pub async fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
-        // HTTP's ranges include their last byte.
-        let header = format!("bytes={}-{}", range.start, range.end.saturating_sub(1));
-        let request =
-            self.client.get_object().bucket(&self.bucket).key(self.key(key)).range(header);
-        let output = request.send().await.map_err(io::Error::other)?;
-        let bytes = output.body.collect().await.map_err(io::Error::other)?.to_vec();
+    /// If the storage fails to read them, there's no such object, or it's shorter than `range`'s end.
+    pub async fn get_range(&self, key: &str, range: Range<u64>) -> io::Result<Vec<u8>> {
+        let bytes = self.objects.get_range(&self.path(key), range.clone()).await?;
         if bytes.len() as u64 != range.end - range.start {
             return Err(io::Error::other(format!(
                 "got {} bytes, asked for {range:?}",
                 bytes.len()
             )));
         }
-        Ok(bytes)
+        Ok(bytes.into())
     }
 
-    /// Writes `bytes` at `key`, replacing any object already there.
+    /// Writes `bytes` at `key`, replacing any object already there. It's there whole or not at all,
+    /// and once this returns it survives a crash.
     ///
     /// # Errors
-    /// If S3 fails the request.
+    /// If the storage fails to write it.
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> io::Result<()> {
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .body(ByteStream::from(bytes))
-            .send()
-            .await
-            .map_err(io::Error::other)?;
-        Ok(())
+        let objects = Arc::clone(&self.objects);
+        let mut upload = BufWriter::with_capacity(objects, self.path(key), UPLOAD_PART);
+        for part in bytes.chunks(UPLOAD_PART) {
+            // A part at a time, for it to wait while too many are on their way.
+            if let Err(e) = upload.write_all(part).await {
+                // The upload's error is the one to report, rather than the cleanup's.
+                let _ = upload.abort().await;
+                return Err(e);
+            }
+        }
+        upload.shutdown().await
     }
 
-    /// Deletes the object at `key`.
+    /// Deletes the object at `key`, if there is one.
     ///
     /// # Errors
-    /// If S3 fails the request.
+    /// If the storage fails to delete it.
     pub async fn delete(&self, key: &str) -> io::Result<()> {
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .send()
-            .await
-            .map_err(io::Error::other)?;
-        Ok(())
+        match self.objects.delete(&self.path(key)).await {
+            Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    fn key(&self, key: &str) -> String {
-        format!("{}{key}", self.prefix)
+    fn path(&self, key: &str) -> Path {
+        Path::from(format!("{}{key}", self.prefix))
+    }
+}
+
+/// `bucket` in AWS S3, or in the S3-compatible service at `endpoint`, with the credentials and
+/// region in the environment.
+fn s3(bucket: &str, endpoint: Option<&str>) -> io::Result<Arc<dyn object_store::ObjectStore>> {
+    let client = ClientOptions::new()
+        // It would count the whole request, however large.
+        .with_timeout_disabled()
+        .with_read_timeout(S3_TIMEOUT)
+        // For endpoints: AWS's own is always https.
+        .with_allow_http(true);
+    let retry = RetryConfig { max_retries: S3_RETRIES, ..RetryConfig::default() };
+    let mut s3 = AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .with_client_options(client)
+        .with_retry(retry);
+    if let Some(endpoint) = endpoint {
+        // The key that comes first, so no endpoint in the environment replaces it.
+        s3 = s3.with_config(AmazonS3ConfigKey::S3Endpoint, endpoint);
+    }
+    Ok(Arc::new(s3.build()?))
+}
+
+/// Locks `folder`, so that no other engine writes in it, until the file returned is closed.
+fn lock(folder: &str) -> io::Result<File> {
+    let file = File::create(std::path::Path::new(folder).join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(io::Error::new(io::ErrorKind::ResourceBusy, "another engine is using it"))
+        }
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }

@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>A database focused on time series data.</strong><br />
-  JIT-compiled queries, a typed SQL-like language, and tables stored in S3.
+  JIT-compiled queries, a typed SQL-like language, and tables stored on disk or in S3.
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/status-experimental-orange" alt="Status: experimental" />
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.96%2B-blue?logo=rust" alt="Rust 1.96+" /></a>
   <a href="https://llvm.org"><img src="https://img.shields.io/badge/LLVM-19-blue?logo=llvm" alt="LLVM 19" /></a>
-  <a href="#run-the-engine"><img src="https://img.shields.io/badge/storage-S3-569a31" alt="Storage: S3" /></a>
+  <a href="#run-the-engine"><img src="https://img.shields.io/badge/storage-disk%20%7C%20S3-569a31" alt="Storage: disk or S3" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT" /></a>
 </p>
 
@@ -30,7 +30,7 @@
 
 ---
 
-OakDB is a database focused on time series data. Tables live in S3 or any S3-compatible store, and queries are written in a custom SQL-like language and compiled to machine code with LLVM. The engine serves statements over gRPC.
+OakDB is a database focused on time series data. Tables live on disk, in S3 or in any S3-compatible store, and queries are written in a custom SQL-like language and compiled to machine code with LLVM. The engine serves statements over gRPC.
 
 > OakDB is at an early stage. The language, the storage format and the API may still change.
 
@@ -40,18 +40,24 @@ OakDB is a database focused on time series data. Tables live in S3 or any S3-com
 - A strongly typed, SQL-like language with unit-aware `TIME` types, from days to nanoseconds.
 - Operators as functions: `a + b` is `add(a, b)`, and the standard library is written in the language itself.
 - User-defined functions and aggregates, generic over type sets such as `<N: number>`, with stateful aggregates declared through `START` and `STEP`.
-- S3-backed storage: immutable, zstd-compressed sstables, row-oriented or columnar, with delta encoding per column. Writes are buffered in memory until `FLUSH`.
+- Storage on disk or in S3: immutable, zstd-compressed sstables, row-oriented or columnar, with delta encoding per column. Writes are buffered in memory until `FLUSH`.
 
 ## Run the engine
 
-Run the engine's image with a bucket to store tables in:
+Run the engine's image with a volume to store tables in:
+
+```sh
+docker run -p 7878:7878 -v oakdb:/data ghcr.io/oak-db/oakdb --storage /data --cache-size 4GB
+```
+
+Or store them in an S3 bucket:
 
 ```sh
 docker run -p 7878:7878 \
     -e AWS_REGION=us-east-1 \
     -e AWS_ACCESS_KEY_ID=... \
     -e AWS_SECRET_ACCESS_KEY=... \
-    ghcr.io/oak-db/oakdb --s3-bucket my-bucket --cache-size 4GB
+    ghcr.io/oak-db/oakdb --storage s3://my-bucket --cache-size 4GB
 ```
 
 The engine takes these options:
@@ -60,12 +66,12 @@ The engine takes these options:
 |---|---|---|
 | `-h`, `--host` | `0.0.0.0` | The address to listen on |
 | `-p`, `--port` | `7878` | The port to listen on |
-| `--s3-bucket` | (required) | The bucket that holds the catalog and every table |
+| `--storage` | (required) | Where the catalog and every table are stored: a folder, or `s3://<bucket>` |
 | `--cache-size` | (required) | How much decompressed data to cache in memory, such as `4GB` |
 | `--s3-endpoint` | AWS S3 | An S3-compatible endpoint, such as a local MinIO or SeaweedFS |
 | `--functions` | none | A folder of `.oak` function libraries, loaded at startup |
 
-`AWS_REGION` must be set, even for a local endpoint.
+Only one engine can use a folder at a time.
 
 ## Connect with the CLI
 
@@ -102,7 +108,7 @@ SELECT bucket(ts, 60000) AS minute, sum(size) FROM trades GROUP BY bucket(ts, 60
 DELETE FROM trades WHERE symbol = 'MSFT';
 ```
 
-`FLUSH` writes the rows in memory to S3. `SHOW FUNCTIONS` lists every function, and `DESCRIBE FUNCTION` shows how one is declared.
+`FLUSH` writes the rows in memory to storage. `SHOW FUNCTIONS` lists every function, and `DESCRIBE FUNCTION` shows how one is declared.
 
 You can add functions and aggregates while the engine runs. They last until it stops:
 
