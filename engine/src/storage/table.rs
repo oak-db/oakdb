@@ -1,11 +1,12 @@
 use super::block::Block;
 use super::cache::TableCache;
+use super::codecs::stored_columns;
 use super::columns::{self, Section};
 use super::compression::{checksum, compress, decompress};
-use super::encoding::{corrupt, stored_columns};
-use super::format::{Reader, Writer};
+use super::encoding::corrupt;
 use super::key::Bound;
-use super::min_max::{self, MinMax};
+use super::manifest::{self, COLUMNS_V1, ROWS_V1, SSTableEntry, SectionEntry};
+use super::min_max;
 use super::rows;
 use super::scan::{MergedScan, Reads};
 use super::{Codec, Compression, Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
@@ -22,67 +23,6 @@ use tokio::sync::Mutex;
 use tokio::task::{JoinSet, block_in_place, spawn_blocking};
 
 const MANIFEST_KEY: &str = "manifest";
-
-/// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 8;
-
-// The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
-// this one number space, and a number never changes meaning: a new version of either takes a fresh
-// one. 0 and 1 were the first version of each.
-
-/// Rows (see `block`).
-const ROWS_V1: u32 = 2;
-/// Columns (see `columns`).
-const COLUMNS_V1: u32 = 3;
-
-/// The manifest's record of one sstable.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct SSTableEntry {
-    /// Its object's key, relative to the table's own prefix (e.g. `0.sst`).
-    pub object_key: String,
-    /// The format it was written in: `ROWS_V1` or `COLUMNS_V1`.
-    pub format_version: u32,
-    /// How many rows it holds, tombstones included.
-    pub entry_count: u64,
-    /// Its first and last keys, cut short (see `key::Bound`).
-    pub first_key: Bound,
-    pub last_key: Bound,
-    /// Each column's least and greatest value (see `min_max`).
-    pub min_max: Vec<Option<MinMax>>,
-    /// When it was flushed.
-    pub created_at_unix_ms: u128,
-    /// Each column's codecs: the table's when it was flushed.
-    pub codecs: Vec<Vec<Codec>>,
-    /// Its sections, in the file's order; a row sstable is a single one.
-    pub sections: Vec<SectionEntry>,
-}
-
-/// The manifest's record of a section of an sstable.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct SectionEntry {
-    /// How many bytes it takes in the file, to fetch only the sections a scan needs.
-    pub stored: u64,
-    /// How many bytes it takes decompressed.
-    pub size: usize,
-    pub compression: Compression,
-    /// Of its bytes in the file.
-    pub checksum: u64,
-}
-
-impl SSTableEntry {
-    /// The sections to read for the columns `needed` marks, which include the key's, each with its
-    /// decompressed size: those columns', and the deleted one, which is the last. A row sstable is
-    /// read whole.
-    fn sections_for(&self, needed: &[bool]) -> Vec<(usize, usize)> {
-        let sections = self.sections.iter().map(|section| section.size).enumerate();
-        sections.filter(|&(i, _)| needed.get(i).is_none_or(|&needed| needed)).collect()
-    }
-
-    /// How many bytes reading it for the columns `needed` marks takes, decompressed.
-    pub(super) fn size(&self, needed: &[bool]) -> usize {
-        self.sections_for(needed).iter().map(|(_, size)| size).sum()
-    }
-}
 
 pub struct TableStore {
     /// Scoped to this table's prefix.
@@ -125,7 +65,7 @@ impl TableStore {
         let Some(bytes) = objects.get(MANIFEST_KEY).await? else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no manifest"));
         };
-        let (schema, sstables) = read_manifest(&bytes)?;
+        let (schema, sstables) = manifest::read(&bytes)?;
         Ok(TableStore {
             objects,
             layout: row_layout(&schema)?,
@@ -148,47 +88,9 @@ impl TableStore {
         &self.layout
     }
 
-    /// Writes the manifest (see `read_manifest`): this store's schema, then `sstables`.
+    /// Writes the manifest: this store's schema, then `sstables`.
     async fn write_manifest(&self, sstables: &[SSTableEntry]) -> io::Result<()> {
-        let mut writer = Writer::default();
-        writer.u32(CURRENT_MANIFEST_VERSION);
-        let schema = &self.schema;
-        writer.u8(match schema.storage() {
-            Storage::Tabular => 0,
-            Storage::Columnar => 1,
-        });
-        writer.compression(schema.compression());
-        writer.len(schema.columns().len());
-        for column in schema.columns() {
-            writer.column(column);
-        }
-        writer.len(schema.key().len());
-        for &c in schema.key() {
-            writer.len(c);
-        }
-        writer.len(sstables.len());
-        for sstable in sstables {
-            writer.string(&sstable.object_key);
-            writer.u32(sstable.format_version);
-            writer.u64(sstable.entry_count);
-            sstable.first_key.write(&mut writer);
-            sstable.last_key.write(&mut writer);
-            for min_max in &sstable.min_max {
-                min_max::write(min_max.as_ref(), &mut writer);
-            }
-            writer.u128(sstable.created_at_unix_ms);
-            for codecs in &sstable.codecs {
-                writer.codecs(codecs);
-            }
-            writer.len(sstable.sections.len());
-            for section in &sstable.sections {
-                writer.u64(section.stored);
-                writer.u64(section.size as u64);
-                writer.compression(section.compression);
-                writer.u64(section.checksum);
-            }
-        }
-        self.objects.put(MANIFEST_KEY, writer.bytes).await
+        self.objects.put(MANIFEST_KEY, manifest::write(&self.schema, sstables)).await
     }
 
     /// Writes every entry in `memtable` to a new sstable object, and lists it in the manifest.
@@ -425,65 +327,6 @@ fn load_section(
     let load = start.elapsed();
     let reads = Reads { decompressed: bytes.len(), decompress, load, ..Reads::default() };
     Ok((bytes, reads))
-}
-
-/// The schema and sstables of a manifest of `bytes`, as `TableStore::write_manifest` wrote them:
-/// its version, its storage, its compression, its columns, which ones make the key, then its
-/// sstables, each with its first and last keys and its columns' min and max.
-///
-/// # Errors
-/// `InvalidData` if it's of a version this engine doesn't read, or isn't a manifest.
-fn read_manifest(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
-    let mut reader = Reader::new("manifest", bytes);
-    reader.version(CURRENT_MANIFEST_VERSION)?;
-    let storage = match reader.u8()? {
-        0 => Storage::Tabular,
-        1 => Storage::Columnar,
-        other => return Err(reader.corrupt(&format!("no storage is {other}"))),
-    };
-    let compression = reader.compression()?;
-    let columns = (0..reader.len()?).map(|_| reader.column()).collect::<io::Result<Vec<_>>>()?;
-    let key = (0..reader.len()?)
-        .map(|_| {
-            let c = reader.len()?;
-            let column = columns.get(c).ok_or_else(|| reader.corrupt("its key isn't a column"))?;
-            Ok(column.name.clone())
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let key: Vec<&str> = key.iter().map(String::as_str).collect();
-    let schema = TableSchema::new(columns, &key, storage, compression)
-        .map_err(|e| reader.corrupt(&format!("its schema is invalid: {e}")))?;
-    let types = schema.column_types();
-    let key_types: Vec<_> = schema.key().iter().map(|&c| types[c]).collect();
-    let sstables = (0..reader.len()?)
-        .map(|_| {
-            Ok(SSTableEntry {
-                object_key: reader.string()?,
-                format_version: reader.u32()?,
-                entry_count: reader.u64()?,
-                first_key: Bound::read(&mut reader, &key_types)?,
-                last_key: Bound::read(&mut reader, &key_types)?,
-                min_max: types
-                    .iter()
-                    .map(|&data_type| min_max::read(&mut reader, data_type))
-                    .collect::<io::Result<_>>()?,
-                created_at_unix_ms: reader.u128()?,
-                codecs: types.iter().map(|_| reader.codecs()).collect::<io::Result<_>>()?,
-                sections: (0..reader.len()?)
-                    .map(|_| {
-                        Ok(SectionEntry {
-                            stored: reader.u64()?,
-                            size: usize::try_from(reader.u64()?).map_err(io::Error::other)?,
-                            compression: reader.compression()?,
-                            checksum: reader.u64()?,
-                        })
-                    })
-                    .collect::<io::Result<_>>()?,
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    reader.finish()?;
-    Ok((schema, sstables))
 }
 
 /// Why a table's store can't be used: the table was dropped.

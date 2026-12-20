@@ -18,10 +18,8 @@
 //! A `DELTA` column's values, and where a `TEXT`'s start, are differences, as in a block of rows
 //! (see `rows`).
 
-use super::encoding::{
-    StoredColumn, check_row_widths, corrupt, decode_rows, encode_field, stored_columns,
-    to_differences, write_entries,
-};
+use super::codecs::{StoredColumn, stored_columns, to_differences};
+use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
 use super::{Codec, Compression, Entry, TableSchema};
 use crate::jit::layout::{self, Field};
 use crate::row::Value;

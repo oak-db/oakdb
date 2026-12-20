@@ -14,10 +14,8 @@
 //! this. Steady values, as timestamps, become small repeating numbers that compress well. Where a
 //! string's bytes start is always stored this way, as it only grows.
 
-use super::encoding::{
-    check_row_widths, corrupt, decode_rows, encode_field, stored_columns, to_differences,
-    write_entries,
-};
+use super::codecs::{stored_columns, to_differences};
+use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
 use super::{Codec, Entry, TableSchema};
 use crate::jit::layout::{self, Layout};
 use crate::row::Value;
