@@ -94,12 +94,12 @@ pub struct Reads {
     pub sections: usize,
     pub cached: usize,
     pub cached_size: usize,
-    /// Compressed bytes fetched from S3.
+    /// Compressed bytes fetched from storage.
     pub fetched: usize,
     /// The same bytes, decompressed.
     pub decompressed: usize,
-    /// Waiting for S3, or for another query fetching the same. Each sstable's, added up, though
-    /// they're read at once; so are `decompress` and `load`.
+    /// Waiting for the storage, or for another query fetching the same. Each sstable's, added up,
+    /// though they're read at once; so are `decompress` and `load`.
     pub fetch: Duration,
     pub decompress: Duration,
     /// Checking each block and pointing its strings at their text.

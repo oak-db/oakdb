@@ -376,7 +376,8 @@ impl TableStore {
     /// Deletes the table: the manifest, then every object it references.
     ///
     /// # Errors
-    /// If S3 fails a delete; objects deleted before it stay deleted, and those after it are left.
+    /// If the storage fails a delete; objects deleted before it stay deleted, and those after it are
+    /// left.
     pub async fn destroy(&self) -> io::Result<()> {
         // A flush after this fails, rather than writing them again.
         let sstables = self.sstables.lock().await.take().unwrap_or_default();

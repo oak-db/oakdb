@@ -11,7 +11,7 @@ const CURRENT_CATALOG_VERSION: u32 = 1;
 
 const CATALOG_KEY: &str = "catalog";
 
-/// The bucket's catalog: the names of every table. Each table's schema lives in its own manifest.
+/// The catalog: the names of every table. Each table's schema lives in its own manifest.
 pub struct CatalogStore {
     objects: ObjectStore,
     /// The names the catalog lists, as last written.
@@ -23,13 +23,15 @@ impl CatalogStore {
     /// Opens the catalog, starting an empty one if none exists yet.
     ///
     /// # Errors
-    /// If the catalog can't be read, or isn't one this engine reads (`InvalidData`).
+    /// If the catalog can't be read or started, or isn't one this engine reads (`InvalidData`).
     pub async fn open(objects: ObjectStore, cache: Cache) -> io::Result<Self> {
-        let tables = match objects.get(CATALOG_KEY).await? {
-            Some(bytes) => read_catalog(&bytes)?,
-            None => BTreeSet::new(),
-        };
-        Ok(CatalogStore { objects, tables: Mutex::new(tables), cache: Arc::new(cache) })
+        let mut store = CatalogStore { objects, tables: Mutex::default(), cache: Arc::new(cache) };
+        match store.objects.get(CATALOG_KEY).await? {
+            Some(bytes) => *store.tables.get_mut() = read_catalog(&bytes)?,
+            // Written now, so a bucket that doesn't exist fails here rather than at the first table.
+            None => store.write_catalog(&BTreeSet::new()).await?,
+        }
+        Ok(store)
     }
 
     /// Opens an existing table's store.
@@ -66,7 +68,7 @@ impl CatalogStore {
     /// Creates table `name` and adds it to the catalog.
     ///
     /// # Errors
-    /// `AlreadyExists` if the table exists, or any error if S3 fails a write.
+    /// `AlreadyExists` if the table exists, or any error if the storage fails a write.
     pub async fn create_table(&self, name: &str, schema: TableSchema) -> io::Result<TableStore> {
         let mut tables = self.tables.lock().await;
         if tables.contains(name) {
@@ -94,7 +96,7 @@ impl CatalogStore {
     /// its new objects deleted, meanwhile.
     ///
     /// # Errors
-    /// `NotFound` if there's no such table, or any error if S3 fails to write the catalog.
+    /// `NotFound` if there's no such table, or any error if the storage fails to write the catalog.
     pub async fn drop_table(&self, name: &str, store: Option<&TableStore>) -> io::Result<()> {
         let mut tables = self.tables.lock().await;
         if !tables.contains(name) {
