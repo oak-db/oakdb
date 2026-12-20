@@ -6,7 +6,7 @@ mod expr;
 
 use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
-use crate::schema::{ColumnSchema, ColumnType, Storage};
+use crate::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage};
 use crate::symbols::{NonTerminal, Token};
 use crate::syntax::{self, Declaration, Name, Projection, Query, SelectItem};
 use crate::tokenizer::LocatedToken;
@@ -151,15 +151,25 @@ fn build_insert<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind<'t>, 
 }
 
 /// `CreateTableStatement ::= CREATE TABLE Identifier ( ColumnDefList )`
-/// `                         KEY Identifier StorageClause ;`
+/// `                         KEY Identifier StorageClause CompressClause ;`
 /// `                       | CREATE TABLE Identifier ( ColumnDefList )`
-/// `                         KEY ( ColumnList ) StorageClause ;`
+/// `                         KEY ( ColumnList ) StorageClause CompressClause ;`
 fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind<'t>, Error<'t>> {
-    let (table, column_defs, key, storage) = match children(node, NonTerminal::CreateTableStatement)
-    {
-        [_create, _table, table, _lparen, column_defs, _rparen, _key, key, storage, _semicolon] => {
-            (table, column_defs, vec![identifier(key)], storage)
-        }
+    let parts = children(node, NonTerminal::CreateTableStatement);
+    let (table, column_defs, key, storage, compression) = match parts {
+        [
+            _create,
+            _table,
+            table,
+            _lparen,
+            column_defs,
+            _rparen,
+            _key,
+            key,
+            storage,
+            compression,
+            _semi,
+        ] => (table, column_defs, vec![identifier(key)], storage, compression),
         [
             _create,
             _table,
@@ -172,10 +182,11 @@ fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind
             key,
             _r,
             storage,
+            compression,
             _semi,
         ] => {
             let key = list(key, NonTerminal::ColumnList, |c| Ok(identifier(c)))?;
-            (table, column_defs, key, storage)
+            (table, column_defs, key, storage, compression)
         }
         _ => malformed(NonTerminal::CreateTableStatement),
     };
@@ -189,15 +200,14 @@ fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind
         columns: list(column_defs, NonTerminal::ColumnDefList, build_column_def)?,
         key,
         storage,
+        compression: build_compression(compression)?.unwrap_or_default(),
     })
 }
 
-/// `ColumnDef ::= Identifier ColumnType [ DELTA ]`
+/// `ColumnDef ::= Identifier ColumnType CodecClause ColumnCompressClause`
 fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>> {
-    let (name, column_type, delta) = match children(node, NonTerminal::ColumnDef) {
-        [name, column_type] => (name, column_type, false),
-        [name, column_type, _delta] => (name, column_type, true),
-        _ => malformed(NonTerminal::ColumnDef),
+    let [name, column_type, codecs, compression] = children(node, NonTerminal::ColumnDef) else {
+        malformed(NonTerminal::ColumnDef);
     };
     // `ColumnType ::= DataType | TEXT ( DecimalLiteral ) [ INLINE ] | BLOB ( DecimalLiteral ) [ INLINE ]`
     let column_type = match children(column_type, NonTerminal::ColumnType) {
@@ -213,7 +223,81 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
         }
         _ => malformed(NonTerminal::ColumnType),
     };
-    Ok(ColumnSchema { name: identifier(name).name, column_type, delta })
+    // `CodecClause ::= [ CODEC ( CodecList ) ]`
+    let codecs = match children(codecs, NonTerminal::CodecClause) {
+        [] => Vec::new(),
+        [_codec, _lparen, codecs, _rparen] => list(codecs, NonTerminal::CodecList, build_codec)?,
+        _ => malformed(NonTerminal::CodecClause),
+    };
+    Ok(ColumnSchema {
+        name: identifier(name).name,
+        column_type,
+        codecs,
+        compression: build_column_compression(compression)?,
+    })
+}
+
+/// `CodecName ::= DELTA`
+fn build_codec<'t>(node: &SyntaxTree<'t>) -> Result<Codec, Error<'t>> {
+    match children(node, NonTerminal::CodecName) {
+        [SyntaxTree::Leaf(keyword)] if keyword.token == Token::Delta => Ok(Codec::Delta),
+        _ => malformed(NonTerminal::CodecName),
+    }
+}
+
+/// `ColumnCompressClause ::= [ COMPRESS Compressor | COMPRESS DEFAULT ]`: `None` for the table's.
+///
+/// # Errors
+/// If zstd doesn't have the level.
+fn build_column_compression<'t>(node: &SyntaxTree<'t>) -> Result<Option<Compression>, Error<'t>> {
+    match children(node, NonTerminal::ColumnCompressClause) {
+        [] | [_, SyntaxTree::Leaf(_)] => Ok(None),
+        [_compress, compressor] => build_compressor(compressor).map(Some),
+        _ => malformed(NonTerminal::ColumnCompressClause),
+    }
+}
+
+/// `CompressClause ::= [ COMPRESS Compressor ]`
+///
+/// # Errors
+/// If zstd doesn't have the level.
+fn build_compression<'t>(node: &SyntaxTree<'t>) -> Result<Option<Compression>, Error<'t>> {
+    match children(node, NonTerminal::CompressClause) {
+        [] => Ok(None),
+        [_compress, compressor] => build_compressor(compressor).map(Some),
+        _ => malformed(NonTerminal::CompressClause),
+    }
+}
+
+/// `Compressor ::= NONE | LZ4 [ ( DecimalLiteral ) ] | ZSTD [ ( DecimalLiteral ) ]`
+///
+/// # Errors
+/// If the compressor doesn't have the level.
+fn build_compressor<'t>(node: &SyntaxTree<'t>) -> Result<Compression, Error<'t>> {
+    Ok(match children(node, NonTerminal::Compressor) {
+        [SyntaxTree::Leaf(keyword)] => match keyword.token {
+            Token::Uncompressed => Compression::None,
+            Token::Lz4 => Compression::Lz4(1),
+            Token::Zstd => Compression::Zstd(Compression::MAX_ZSTD_LEVEL),
+            _ => malformed(NonTerminal::Compressor),
+        },
+        [SyntaxTree::Leaf(keyword), _lparen, SyntaxTree::Leaf(level), _rparen] => {
+            let (name, max, compression): (_, _, fn(u8) -> Compression) = match keyword.token {
+                Token::Lz4 => ("LZ4", Compression::MAX_LZ4_LEVEL, Compression::Lz4),
+                Token::Zstd => ("ZSTD", Compression::MAX_ZSTD_LEVEL, Compression::Zstd),
+                _ => malformed(NonTerminal::Compressor),
+            };
+            let parsed = level.text.as_str().parse().ok().filter(|level| (1..=max).contains(level));
+            compression(parsed.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Syntax,
+                    level.text,
+                    format!("{name}({}): the level must be from 1 to {max}", level.text),
+                )
+            })?)
+        }
+        _ => malformed(NonTerminal::Compressor),
+    })
 }
 
 /// `DataType ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT`

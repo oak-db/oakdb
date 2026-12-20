@@ -1,7 +1,7 @@
 //! Statements and function declarations as written: what `parse_statements` and
 //! `parse_declarations` return.
 
-use crate::schema::{ColumnSchema, Storage};
+use crate::schema::{ColumnSchema, Compression, Storage};
 use crate::types::DataType;
 use std::fmt;
 use std::ops::Range;
@@ -41,6 +41,7 @@ pub enum StatementKind<'t> {
         /// The key's columns, in the key's order.
         key: Vec<Name<'t>>,
         storage: Storage,
+        compression: Compression,
     },
     DropTable {
         table: Name<'t>,

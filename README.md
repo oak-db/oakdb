@@ -40,7 +40,7 @@ OakDB is a database focused on time series data. Tables live on disk, in S3 or i
 - A strongly typed, SQL-like language with unit-aware `TIME` types, from days to nanoseconds.
 - Operators as functions: `a + b` is `add(a, b)`, and the standard library is written in the language itself.
 - User-defined functions and aggregates, generic over type sets such as `<N: number>`, with stateful aggregates declared through `START` and `STEP`.
-- Storage on disk or in S3: immutable, zstd-compressed sstables, row-oriented or columnar, with delta encoding per column. Writes are buffered in memory until `FLUSH`.
+- Storage on disk or in S3: immutable sstables, row-oriented or columnar, with the encoding and compression each table chooses. Writes are buffered in memory until `FLUSH`.
 
 ## Run the engine
 
@@ -109,6 +109,16 @@ DELETE FROM trades WHERE symbol = 'MSFT';
 ```
 
 `FLUSH` writes the rows in memory to storage. `SHOW FUNCTIONS` lists every function, and `DESCRIBE FUNCTION` shows how one is declared.
+
+Tables are stored uncompressed unless they say otherwise. `CODEC` encodes a column so it compresses better, and `COMPRESS` picks the compression, for the whole table or for one column:
+
+```sql
+CREATE TABLE readings (
+    ts       TIME(ms) CODEC(DELTA),
+    sensor   TEXT(8),
+    humidity f64 COMPRESS LZ4
+) KEY (sensor, ts) COLUMNAR COMPRESS ZSTD(9);
+```
 
 You can add functions and aggregates while the engine runs. They last until it stops:
 

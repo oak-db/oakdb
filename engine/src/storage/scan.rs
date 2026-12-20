@@ -94,7 +94,7 @@ pub struct Reads {
     pub sections: usize,
     pub cached: usize,
     pub cached_size: usize,
-    /// Compressed bytes fetched from storage.
+    /// Bytes fetched from storage, as they're stored.
     pub fetched: usize,
     /// The same bytes, decompressed.
     pub decompressed: usize,

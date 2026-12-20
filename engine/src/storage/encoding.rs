@@ -1,7 +1,7 @@
 //! How values are written into an sstable and checked when it's read back, for both formats: rows
 //! (`rows`) and columns (`columns`).
 
-use super::{Entry, Record, TableSchema};
+use super::{Codec, Entry, Record, TableSchema};
 use crate::jit::layout::{self, Field, Place};
 use crate::row::{self, DataType, Value};
 use std::io;
@@ -119,6 +119,7 @@ fn encode_reference(value: &[u8], bytes: &mut [u8], strings: &mut Vec<u8>) {
 
 /// Where rows on disk, structs of some size, hold a column. A columnar sstable's section is rows of
 /// a single column.
+#[derive(Clone, Copy)]
 pub(super) struct StoredColumn {
     /// Where in the row its field starts.
     pub offset: usize,
@@ -127,18 +128,18 @@ pub(super) struct StoredColumn {
     pub delta: bool,
 }
 
-/// Each column of a table of `schema`, stored at `offset(column)` in its rows.
+/// Each column of a table of `schema`, stored at `offset(column)` in its rows, with its `codecs`.
 pub(super) fn stored_columns(
     schema: &TableSchema,
+    codecs: &[Vec<Codec>],
     offset: impl Fn(usize) -> usize,
 ) -> Vec<StoredColumn> {
-    let delta_columns = schema.delta_columns();
-    let fields = layout::fields(schema).into_iter().enumerate();
+    let fields = layout::fields(schema).into_iter().zip(codecs).enumerate();
     fields
-        .map(|(c, field)| StoredColumn {
+        .map(|(c, (field, codecs))| StoredColumn {
             offset: offset(c),
             field,
-            delta: delta_columns.contains(&c),
+            delta: codecs.contains(&Codec::Delta),
         })
         .collect()
 }

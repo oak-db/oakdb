@@ -18,7 +18,7 @@ use crate::row::{Row, Value};
 
 pub use cache::Cache;
 pub use catalog::CatalogStore;
-pub use language::schema::{ColumnSchema, ColumnType, Storage, TableSchema};
+pub use language::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage, TableSchema};
 pub use object_store::ObjectStore;
 pub use ranges::{ColumnRange, KeyRange, Ranges};
 pub use scan::{MergedScan, Next, Part, Reads};

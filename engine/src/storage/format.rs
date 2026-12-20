@@ -3,7 +3,7 @@
 //! the codes below. Part of the format, so a code never changes meaning.
 
 use crate::row::{DataType, TimeUnit};
-use crate::storage::{ColumnSchema, ColumnType};
+use crate::storage::{Codec, ColumnSchema, ColumnType, Compression};
 use std::io;
 use std::num::NonZeroU32;
 
@@ -44,6 +44,14 @@ const INLINE_BLOB: u8 = 16;
 const LIMITED_BLOB: u8 = 17;
 const UUID: u8 = 18;
 
+/// Each codec, by its code: its place here.
+const CODECS: [Codec; 1] = [Codec::Delta];
+
+// The codes of the compressions. LZ4's and zstd's are followed by their level.
+const UNCOMPRESSED: u8 = 0;
+const LZ4: u8 = 1;
+const ZSTD: u8 = 2;
+
 /// The code of `of`: its place in `codes`.
 fn code<T: PartialEq + Copy>(codes: &[T], of: T) -> u8 {
     let place = codes.iter().position(|code| *code == of).expect("each one has a code");
@@ -83,7 +91,28 @@ impl Writer {
         self.bytes.extend_from_slice(text.as_bytes());
     }
 
-    /// `column`'s name, type and whether it's `DELTA`.
+    pub fn codecs(&mut self, codecs: &[Codec]) {
+        self.len(codecs.len());
+        for &codec in codecs {
+            self.u8(code(&CODECS, codec));
+        }
+    }
+
+    pub fn compression(&mut self, compression: Compression) {
+        match compression {
+            Compression::None => self.u8(UNCOMPRESSED),
+            Compression::Lz4(level) => {
+                self.u8(LZ4);
+                self.u8(level);
+            }
+            Compression::Zstd(level) => {
+                self.u8(ZSTD);
+                self.u8(level);
+            }
+        }
+    }
+
+    /// `column`'s name, type, codecs, and its own compression, if it has one.
     pub fn column(&mut self, column: &ColumnSchema) {
         self.string(&column.name);
         match column.column_type {
@@ -106,7 +135,11 @@ impl Writer {
             ColumnType::Normal(DataType::Blob) => self.u8(BLOB),
             ColumnType::Normal(number_type) => self.u8(code(&NUMBER_TYPES, number_type)),
         }
-        self.u8(u8::from(column.delta));
+        self.codecs(&column.codecs);
+        self.u8(u8::from(column.compression.is_some()));
+        if let Some(compression) = column.compression {
+            self.compression(compression);
+        }
     }
 }
 
@@ -185,6 +218,25 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| self.corrupt("a string isn't UTF-8"))
     }
 
+    pub fn codecs(&mut self) -> io::Result<Vec<Codec>> {
+        (0..self.len()?)
+            .map(|_| {
+                let code = self.u8()?;
+                let codec = CODECS.get(code as usize).copied();
+                codec.ok_or_else(|| self.corrupt(&format!("no codec is {code}")))
+            })
+            .collect()
+    }
+
+    pub fn compression(&mut self) -> io::Result<Compression> {
+        Ok(match self.u8()? {
+            UNCOMPRESSED => Compression::None,
+            LZ4 => Compression::Lz4(self.u8()?),
+            ZSTD => Compression::Zstd(self.u8()?),
+            code => return Err(self.corrupt(&format!("no compression is {code}"))),
+        })
+    }
+
     /// A column, as `Writer::column` wrote it.
     pub fn column(&mut self) -> io::Result<ColumnSchema> {
         let name = self.string()?;
@@ -213,7 +265,9 @@ impl<'a> Reader<'a> {
             }
             code => return Err(self.corrupt(&format!("no type is {code}"))),
         };
-        Ok(ColumnSchema { name, column_type, delta: self.u8()? != 0 })
+        let codecs = self.codecs()?;
+        let compression = if self.u8()? == 0 { None } else { Some(self.compression()?) };
+        Ok(ColumnSchema { name, column_type, codecs, compression })
     }
 
     /// Checks the whole file was read.

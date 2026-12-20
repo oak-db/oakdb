@@ -1,5 +1,5 @@
-//! An sstable stored by column, for a `COLUMNAR` table: each column's values together and
-//! compressed apart from the others'.
+//! An sstable stored by column, for a `COLUMNAR` table: each column's values together, and
+//! encoded and compressed apart from the others'.
 //!
 //! Values of one column resemble each other more than those of one row do, so they compress better;
 //! and a scan only fetches and decompresses the columns its query reads, by the sections' lengths,
@@ -7,23 +7,22 @@
 //!
 //! ```text
 //! [rows: u64][columns: u64]
-//! [each section's compressed length: (columns + 1) * u64]
-//! [a section per column, compressed]
+//! [each section's stored length: (columns + 1) * u64]
+//! [a section per column, compressed, if it is]
 //!     [values: rows * field size]     -- each as in a row (see `jit::layout`)
 //!     [text]                          -- for a TEXT, its contents, back to back
-//! [the deleted section, compressed]
+//! [the deleted section, compressed as the table is]
 //!     [deleted: rows * u8]            -- 1 for a tombstone, whose key is all it holds
 //! ```
 //!
 //! A `DELTA` column's values, and where a `TEXT`'s start, are differences, as in a block of rows
 //! (see `rows`).
 
-use super::compression::compress;
 use super::encoding::{
     StoredColumn, check_row_widths, corrupt, decode_rows, encode_field, stored_columns,
     to_differences, write_entries,
 };
-use super::{Entry, TableSchema};
+use super::{Codec, Compression, Entry, TableSchema};
 use crate::jit::layout::{self, Field};
 use crate::row::Value;
 use std::io;
@@ -59,46 +58,54 @@ pub(super) struct Section {
     text: Vec<u8>,
     /// Its column, unless it's the deleted section.
     column: Option<StoredColumn>,
+    /// How to compress it.
+    pub compression: Compression,
 }
 
 impl Section {
-    /// The section as the file holds it, and its size before compressing.
-    ///
-    /// # Errors
-    /// If compressing fails.
-    pub fn compress(self) -> io::Result<(Vec<u8>, usize)> {
-        let Section { values: mut bytes, text, column } = self;
+    /// The section encoded, to compress.
+    pub fn encode(self) -> Vec<u8> {
+        let Section { values: mut bytes, text, column, .. } = self;
         if let Some(column) = column {
             to_differences(&mut bytes, layout::field_size(column.field), &[column]);
         }
         bytes.extend_from_slice(&text);
-        drop(text); // compressing takes memory of its own
-        Ok((compress(&bytes)?, bytes.len()))
+        bytes
     }
 }
 
 /// `entries` (in key order) as the sections of a columnar sstable of a table of `schema`, in the
-/// file's order.
+/// file's order, each column with its `codecs`.
 ///
 /// # Errors
 /// If a row doesn't have one value per column.
-pub(super) fn sections(entries: &[Entry], schema: &TableSchema) -> io::Result<Vec<Section>> {
+pub(super) fn sections(
+    entries: &[Entry],
+    schema: &TableSchema,
+    codecs: &[Vec<Codec>],
+) -> io::Result<Vec<Section>> {
     let fields = layout::fields(schema);
     check_row_widths(entries, fields.len())?;
     let mut texts = vec![Vec::new(); fields.len()];
     let (columns, deleted) = lay_out_columns(entries, &fields, schema.key(), |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut texts[c]);
     });
-    let stored = stored_columns(schema, |_| 0);
+    let stored = stored_columns(schema, codecs, |_| 0).into_iter().zip(schema.columns());
     let columns = columns.into_iter().zip(texts).zip(stored);
     let mut sections: Vec<Section> = columns
-        .map(|((values, text), column)| Section { values, text, column: Some(column) })
+        .map(|((values, text), (stored, column))| Section {
+            values,
+            text,
+            column: Some(stored),
+            compression: column.compression.unwrap_or(schema.compression()),
+        })
         .collect();
-    sections.push(Section { values: deleted, text: Vec::new(), column: None });
+    let compression = schema.compression();
+    sections.push(Section { values: deleted, text: Vec::new(), column: None, compression });
     Ok(sections)
 }
 
-/// The file of a columnar sstable of `rows` rows, of its compressed `sections`.
+/// The file of a columnar sstable of `rows` rows, of its `sections`, as they're stored.
 #[must_use]
 pub(super) fn file(rows: usize, sections: &[Vec<u8>]) -> Vec<u8> {
     let lengths_len = sections.len() * size_of::<u64>();
@@ -115,8 +122,7 @@ pub(super) fn file(rows: usize, sections: &[Vec<u8>]) -> Vec<u8> {
     file
 }
 
-/// Where each of `sections`, which ascend, sits in a file whose sections' compressed lengths are
-/// `lengths`.
+/// Where each of `sections`, which ascend, sits in a file whose sections' lengths are `lengths`.
 #[must_use]
 pub(super) fn section_ranges(lengths: &[u64], sections: &[usize]) -> Vec<Range<u64>> {
     let first = (HEADER_LEN + size_of_val(lengths)) as u64;
@@ -163,8 +169,8 @@ pub(super) fn in_stretches(
         .collect()
 }
 
-/// Decodes section `i` of a columnar sstable of `len` rows of a table of `schema`, decompressed, in
-/// place: a column's (see `decode_rows`), or the deleted one, the last, which is only checked.
+/// Decodes a section of a columnar sstable of `len` rows, decompressed, in place: a `column`'s (see
+/// `decode_rows`), or the deleted one, if it's `None`, which is only checked.
 /// `section` must not move afterwards, or the pointers to its strings dangle.
 ///
 /// # Errors
@@ -172,11 +178,10 @@ pub(super) fn in_stretches(
 /// or not UTF-8.
 pub(super) fn decode(
     section: &mut [u8],
-    i: usize,
+    column: Option<StoredColumn>,
     len: usize,
-    schema: &TableSchema,
 ) -> io::Result<()> {
-    let Some(column) = stored_columns(schema, |_| 0).into_iter().nth(i) else {
+    let Some(column) = column else {
         if section.len() != len {
             return Err(corrupt("the deleted section isn't a flag per row"));
         }

@@ -15,6 +15,7 @@ pub struct TableSchema {
     /// then the next where that ties, and so on.
     key: Vec<usize>,
     storage: Storage,
+    compression: Compression,
 }
 
 impl TableSchema {
@@ -22,8 +23,13 @@ impl TableSchema {
     ///
     /// # Errors
     /// If there are no columns, a column name repeats, the key is empty, names a column twice or
-    /// one that isn't a column, or a column that isn't a number or `TIME` is stored as differences.
-    pub fn new(columns: Vec<ColumnSchema>, key: &[&str], storage: Storage) -> Result<Self, String> {
+    /// one that isn't a column, or a column can't be stored as it says (see `check_storage`).
+    pub fn new(
+        columns: Vec<ColumnSchema>,
+        key: &[&str],
+        storage: Storage,
+        compression: Compression,
+    ) -> Result<Self, String> {
         if columns.is_empty() {
             return Err("a table must have at least one column".to_string());
         }
@@ -47,16 +53,10 @@ impl TableSchema {
                     .ok_or_else(|| format!("key '{name}' is not a column"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(column) = columns
-            .iter()
-            .find(|c| c.delta && !c.data_type().is_number() && !c.data_type().is_time())
-        {
-            return Err(format!(
-                "column '{}' is {}: only a number or TIME column can be DELTA",
-                column.name, column.column_type
-            ));
+        for column in &columns {
+            column.check_storage(storage)?;
         }
-        Ok(TableSchema { columns, key, storage })
+        Ok(TableSchema { columns, key, storage, compression })
     }
 
     #[must_use]
@@ -79,10 +79,10 @@ impl TableSchema {
         self.columns.iter().map(ColumnSchema::data_type).collect()
     }
 
-    /// The indices of the columns stored as differences.
+    /// How the table's data is compressed, but for the columns that set their own.
     #[must_use]
-    pub fn delta_columns(&self) -> Vec<usize> {
-        (0..self.columns.len()).filter(|&c| self.columns[c].delta).collect()
+    pub fn compression(&self) -> Compression {
+        self.compression
     }
 
     /// The index of the column each of `names` names. `names` must cover every column of `table`
@@ -132,14 +132,46 @@ impl TableSchema {
 pub struct ColumnSchema {
     pub name: String,
     pub column_type: ColumnType,
-    /// Whether values are stored as differences from the previous row's (see `storage::block`).
-    pub delta: bool,
+    /// How its values are encoded on disk, each codec applied to what the one before it made.
+    pub codecs: Vec<Codec>,
+    /// How it's compressed after that, if not as the table is.
+    pub compression: Option<Compression>,
 }
 
 impl ColumnSchema {
     #[must_use]
     pub fn data_type(&self) -> DataType {
         self.column_type.data_type()
+    }
+
+    /// Checks that the column can be stored as it says, in a table of `storage`.
+    ///
+    /// # Errors
+    /// If a codec doesn't take its type or repeats, or it has a compression of its own but is
+    /// stored by row.
+    fn check_storage(&self, storage: Storage) -> Result<(), String> {
+        for (i, codec) in self.codecs.iter().enumerate() {
+            let takes = match codec {
+                Codec::Delta => self.data_type().is_number() || self.data_type().is_time(),
+            };
+            if !takes {
+                return Err(format!(
+                    "column '{}' is {}: only a number or TIME column can be {codec}",
+                    self.name, self.column_type
+                ));
+            }
+            if self.codecs[..i].contains(codec) {
+                return Err(format!("column '{}' has the codec {codec} twice", self.name));
+            }
+        }
+        if self.compression.is_some() && storage == Storage::Tabular {
+            return Err(format!(
+                "column '{}' can't have its own COMPRESS: a TABULAR table's rows are compressed \
+                 together",
+                self.name
+            ));
+        }
+        Ok(())
     }
 
     /// Checks that `value`, written at `at`, fits the column's limit.
@@ -197,6 +229,51 @@ impl fmt::Display for ColumnType {
             ColumnType::Limited { data_type, limit, inline: true } => {
                 write!(f, "{data_type}({limit}) inline")
             }
+        }
+    }
+}
+
+/// A step that encodes a column's values so that they compress better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    /// Each value as its difference from the previous row's.
+    Delta,
+}
+
+/// As `CREATE TABLE` writes it.
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Codec::Delta => "DELTA",
+        })
+    }
+}
+
+/// How data on disk is compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compression {
+    #[default]
+    None,
+    /// At a level from 1 to `MAX_LZ4_LEVEL`: 1 is its fast mode, and the others are slower to
+    /// compress, and smaller.
+    Lz4(u8),
+    /// At a level from 1 to `MAX_ZSTD_LEVEL`.
+    Zstd(u8),
+}
+
+impl Compression {
+    /// zstd's smallest and slowest to compress. Decompressing takes about the same at any level.
+    pub const MAX_ZSTD_LEVEL: u8 = 22;
+    pub const MAX_LZ4_LEVEL: u8 = 12;
+}
+
+/// As `CREATE TABLE` writes it.
+impl fmt::Display for Compression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Compression::None => f.write_str("NONE"),
+            Compression::Lz4(level) => write!(f, "LZ4({level})"),
+            Compression::Zstd(level) => write!(f, "ZSTD({level})"),
         }
     }
 }
