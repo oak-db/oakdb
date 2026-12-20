@@ -41,7 +41,7 @@
 //! ColumnDef            ::= Identifier ColumnType CodecClause ColumnCompressClause
 //! CodecClause          ::= [ CODEC ( CodecList ) ]
 //! CodecList            ::= CodecName | CodecList , CodecName
-//! CodecName            ::= DELTA
+//! CodecName            ::= DELTA | ZIGZAG | XOR | BYTE_SPLIT
 //! CompressClause       ::= [ COMPRESS Compressor ]
 //! ColumnCompressClause ::= [ COMPRESS Compressor | COMPRESS DEFAULT ]   -- DEFAULT: the table's
 //! Compressor           ::= NONE | LZ4 [ ( DecimalLiteral ) ] | ZSTD [ ( DecimalLiteral ) ]
@@ -121,7 +121,7 @@
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
 //!                        | KEY | INLINE | ASC | DESC
-//!                        | CODEC | DELTA | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
+//!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
 //!                        | STEP | MERGE | EMPTY | WHEN | LEFT | RIGHT
 //!                        | SIGNED | UNSIGNED | INTEGER | FLOAT | NUMBER | STRING | ORDERED | ANY
@@ -285,6 +285,9 @@ pub(super) fn productions() -> Vec<Production> {
         rule(CodecList, [NT(CodecName)]),
         rule(CodecList, [NT(CodecList), T(Comma), NT(CodecName)]),
         rule(CodecName, [T(Delta)]),
+        rule(CodecName, [T(Zigzag)]),
+        rule(CodecName, [T(Xor)]),
+        rule(CodecName, [T(ByteSplit)]),
         rule(CompressClause, []),
         rule(CompressClause, [T(Compress), NT(Compressor)]),
         rule(ColumnCompressClause, []),

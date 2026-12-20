@@ -1,7 +1,7 @@
 //! How values are written into an sstable and checked when it's read back, for both formats: rows
 //! (`rows`) and columns (`columns`).
 
-use super::codecs::{StoredColumn, from_differences};
+use super::codecs::{StoredColumn, decode_values};
 use super::{Entry, Record};
 use crate::jit::layout::{self, Field, Place};
 use crate::row::{self, DataType, Value};
@@ -119,7 +119,7 @@ fn encode_reference(value: &[u8], bytes: &mut [u8], strings: &mut Vec<u8>) {
 }
 
 /// Decodes `rows` (structs of `size` bytes, of `columns`) read from disk, in place: undoes
-/// `to_differences`, and checks each field, pointing a referenced one at its bytes in `referenced`.
+/// `encode_values`, and checks each field, pointing a referenced one at its bytes in `referenced`.
 /// Those must not move afterwards, or the pointers dangle.
 ///
 /// # Errors
@@ -130,7 +130,7 @@ pub(super) fn decode_rows(
     columns: &[StoredColumn],
     referenced: &[u8],
 ) -> io::Result<()> {
-    from_differences(rows, size, columns);
+    decode_values(rows, size, columns);
     let checked: Vec<&StoredColumn> =
         columns.iter().filter(|column| needs_check(column.field)).collect();
     if !checked.is_empty() {

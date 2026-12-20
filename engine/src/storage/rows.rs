@@ -10,11 +10,12 @@
 //! [strings]                           -- every TEXT's contents, back to back
 //! ```
 //!
-//! A `DELTA` column stores each value as its difference from the previous row's; `decode` undoes
-//! this. Steady values, as timestamps, become small repeating numbers that compress well. Where a
-//! string's bytes start is always stored this way, as it only grows.
+//! A column's values are encoded by its codecs' transforms, in their fields, and `decode` undoes
+//! them (see `codecs`). With `DELTA`, steady values, as timestamps, become small repeating numbers
+//! that compress well. Where a string's bytes start is always stored as a difference, as it only
+//! grows.
 
-use super::codecs::{stored_columns, to_differences};
+use super::codecs::{encode_values, stored_columns};
 use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
 use super::{Codec, Entry, TableSchema};
 use crate::jit::layout::{self, Layout};
@@ -61,7 +62,7 @@ pub(super) fn encode(
         encode_field(value, fields[c], bytes, &mut strings);
     });
     let rows = &mut bytes[HEADER_LEN..deleted_at];
-    to_differences(rows, layout.size, &stored_columns(schema, codecs, |c| layout.offsets[c]));
+    encode_values(rows, layout.size, &stored_columns(schema, codecs, |c| layout.offsets[c]));
     bytes.extend_from_slice(&strings);
     Ok(bytes)
 }

@@ -226,7 +226,9 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     // `CodecClause ::= [ CODEC ( CodecList ) ]`
     let codecs = match children(codecs, NonTerminal::CodecClause) {
         [] => Vec::new(),
-        [_codec, _lparen, codecs, _rparen] => list(codecs, NonTerminal::CodecList, build_codec)?,
+        [_codec, _lparen, codecs, _rparen] => {
+            list(codecs, NonTerminal::CodecList, |c| Ok(build_codec(c)))?
+        }
         _ => malformed(NonTerminal::CodecClause),
     };
     Ok(ColumnSchema {
@@ -237,10 +239,16 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     })
 }
 
-/// `CodecName ::= DELTA`
-fn build_codec<'t>(node: &SyntaxTree<'t>) -> Result<Codec, Error<'t>> {
-    match children(node, NonTerminal::CodecName) {
-        [SyntaxTree::Leaf(keyword)] if keyword.token == Token::Delta => Ok(Codec::Delta),
+/// `CodecName ::= DELTA | ZIGZAG | XOR | BYTE_SPLIT`
+fn build_codec(node: &SyntaxTree) -> Codec {
+    let [SyntaxTree::Leaf(keyword)] = children(node, NonTerminal::CodecName) else {
+        malformed(NonTerminal::CodecName);
+    };
+    match keyword.token {
+        Token::Delta => Codec::Delta,
+        Token::Zigzag => Codec::Zigzag,
+        Token::Xor => Codec::Xor,
+        Token::ByteSplit => Codec::ByteSplit,
         _ => malformed(NonTerminal::CodecName),
     }
 }

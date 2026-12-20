@@ -147,21 +147,41 @@ impl ColumnSchema {
     /// Checks that the column can be stored as it says, in a table of `storage`.
     ///
     /// # Errors
-    /// If a codec doesn't take its type or repeats, or it has a compression of its own but is
-    /// stored by row.
+    /// If a codec doesn't take its type or comes after a packer, a packer is in a row table, or the column has a compression of its own but is stored by row.
     fn check_storage(&self, storage: Storage) -> Result<(), String> {
-        for (i, codec) in self.codecs.iter().enumerate() {
-            let takes = match codec {
-                Codec::Delta => self.data_type().is_number() || self.data_type().is_time(),
+        let name = &self.name;
+        for (i, &codec) in self.codecs.iter().enumerate() {
+            let data_type = self.data_type();
+            let fixed = data_type.is_number() || data_type.is_time();
+            let inline_bytes = matches!(self.column_type, ColumnType::Limited { inline: true, .. });
+            let (takes, which) = match codec {
+                Codec::Delta | Codec::Zigzag => (fixed, "a number or TIME"),
+                Codec::Xor => (
+                    fixed || matches!(data_type, DataType::Uuid | DataType::Bool),
+                    "a number, TIME, UUID or BOOL",
+                ),
+                Codec::ByteSplit => (
+                    fixed || data_type == DataType::Uuid || inline_bytes,
+                    "a number, TIME, UUID or INLINE",
+                ),
             };
             if !takes {
                 return Err(format!(
-                    "column '{}' is {}: only a number or TIME column can be {codec}",
-                    self.name, self.column_type
+                    "column '{name}' is {}: only {which} column can be {codec}",
+                    self.column_type
                 ));
             }
-            if self.codecs[..i].contains(codec) {
-                return Err(format!("column '{}' has the codec {codec} twice", self.name));
+            if let Some(packer) = self.codecs[..i].iter().find(|codec| codec.is_packer()) {
+                return Err(format!(
+                    "column '{name}' has {codec} after {packer}, which already packed its values \
+                     into bytes: a packer must come last"
+                ));
+            }
+            if codec.is_packer() && storage == Storage::Tabular {
+                return Err(format!(
+                    "column '{name}' can't be {codec}: it changes how a column is laid out, so it \
+                     needs a COLUMNAR table"
+                ));
             }
         }
         if self.compression.is_some() && storage == Storage::Tabular {
@@ -238,6 +258,20 @@ impl fmt::Display for ColumnType {
 pub enum Codec {
     /// Each value as its difference from the previous row's.
     Delta,
+    /// Signed values mapped so that small negative ones become small positive ones.
+    Zigzag,
+    /// Each value's bits XOR the previous row's.
+    Xor,
+    /// Byte 0 of every value, then byte 1 of every value, and so on.
+    ByteSplit,
+}
+
+impl Codec {
+    /// Whether it turns values into bytes in another order or size, so it comes last.
+    #[must_use]
+    pub fn is_packer(self) -> bool {
+        self == Codec::ByteSplit
+    }
 }
 
 /// As `CREATE TABLE` writes it.
@@ -245,6 +279,9 @@ impl fmt::Display for Codec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Codec::Delta => "DELTA",
+            Codec::Zigzag => "ZIGZAG",
+            Codec::Xor => "XOR",
+            Codec::ByteSplit => "BYTE_SPLIT",
         })
     }
 }
