@@ -273,7 +273,7 @@ impl TableStore {
         let mut loading = JoinSet::new();
         for (i, (stretch, range)) in missing.into_iter().zip(places) {
             let fetched = Arc::clone(&fetched);
-            let (section, column) = (entry.sections[i], stored.get(i).copied());
+            let (section, column) = (entry.sections[i], stored.get(i).cloned());
             loading.spawn(async move {
                 let loaded = load_section(&fetched[stretch][range], section, |bytes| {
                     columns::decode(bytes, column, len)

@@ -15,10 +15,10 @@
 //!     [deleted: rows * u8]            -- 1 for a tombstone, whose key is all it holds
 //! ```
 //!
-//! A `DELTA` column's values, and where a `TEXT`'s start, are differences, as in a block of rows
-//! (see `rows`).
+//! A column's values are encoded by its codecs before compressing, as in a block of rows (see
+//! `rows`), and a `BYTE_SPLIT` one's bytes are then reordered (see `codecs`).
 
-use super::codecs::{StoredColumn, stored_columns, to_differences};
+use super::codecs::{StoredColumn, encode_values, join_bytes, split_bytes, stored_columns};
 use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
 use super::{Codec, Compression, Entry, TableSchema};
 use crate::jit::layout::{self, Field};
@@ -65,7 +65,12 @@ impl Section {
     pub fn encode(self) -> Vec<u8> {
         let Section { values: mut bytes, text, column, .. } = self;
         if let Some(column) = column {
-            to_differences(&mut bytes, layout::field_size(column.field), &[column]);
+            let size = layout::field_size(column.field);
+            let byte_split = column.byte_split();
+            encode_values(&mut bytes, size, &[column]);
+            if byte_split {
+                split_bytes(&mut bytes, size);
+            }
         }
         bytes.extend_from_slice(&text);
         bytes
@@ -188,5 +193,8 @@ pub(super) fn decode(
     let size = layout::field_size(column.field);
     let split = len.checked_mul(size).and_then(|at| section.split_at_mut_checked(at));
     let (rows, text) = split.ok_or_else(|| corrupt("a section is missing rows"))?;
+    if column.byte_split() {
+        join_bytes(rows, size);
+    }
     decode_rows(rows, size, &[column], text)
 }
