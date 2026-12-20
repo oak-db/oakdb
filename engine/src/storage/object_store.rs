@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 /// How long S3 may take to send more of a reply, or to take a part of an upload.
-const S3_TIMEOUT: Duration = Duration::from_secs(60);
+const S3_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// How many times a request that S3 failed is tried again.
 const S3_RETRIES: usize = 3;
