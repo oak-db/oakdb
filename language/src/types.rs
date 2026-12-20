@@ -18,6 +18,7 @@ pub enum DataType {
     F64,
     Bool,
     Time(TimeUnit),
+    Uuid,
     Text,
     Blob,
 }
@@ -54,6 +55,7 @@ impl DataType {
             DataType::I16 | DataType::U16 => Some(16),
             DataType::I32 | DataType::U32 | DataType::F32 => Some(32),
             DataType::I64 | DataType::U64 | DataType::F64 | DataType::Time(_) => Some(64),
+            DataType::Uuid => Some(128),
             DataType::Text | DataType::Blob => None,
         }
     }
@@ -75,6 +77,7 @@ impl DataType {
             DataType::F64 => Value::F64(f64::from_bits(u64::MAX)),
             DataType::Bool => Value::Bool(false),
             DataType::Time(unit) => Value::Time { time: 0, unit },
+            DataType::Uuid => Value::Uuid(u128::MIN),
             DataType::Text | DataType::Blob => return None,
         })
     }
@@ -96,6 +99,7 @@ impl DataType {
             DataType::F64 => Value::F64(f64::from_bits(u64::MAX >> 1)),
             DataType::Bool => Value::Bool(true),
             DataType::Time(unit) => Value::Time { time: u64::MAX, unit },
+            DataType::Uuid => Value::Uuid(u128::MAX),
             DataType::Text | DataType::Blob => return None,
         })
     }
@@ -116,6 +120,7 @@ impl fmt::Display for DataType {
             DataType::F64 => f.write_str("f64"),
             DataType::Bool => f.write_str("bool"),
             DataType::Time(unit) => write!(f, "time({unit})"),
+            DataType::Uuid => f.write_str("uuid"),
             DataType::Text => f.write_str("text"),
             DataType::Blob => f.write_str("blob"),
         }
@@ -142,7 +147,9 @@ impl TypeSet {
     /// this order.
     #[must_use]
     pub fn types(self) -> &'static [DataType] {
-        use DataType::{Blob, Bool, F32, F64, I8, I16, I32, I64, Text, Time, U8, U16, U32, U64};
+        use DataType::{
+            Blob, Bool, F32, F64, I8, I16, I32, I64, Text, Time, U8, U16, U32, U64, Uuid,
+        };
         use TimeUnit::{Days, Hours, Microseconds, Milliseconds, Minutes, Nanoseconds, Seconds};
         match self {
             TypeSet::Signed => &[I8, I16, I32, I64],
@@ -179,6 +186,7 @@ impl TypeSet {
                 Time(Milliseconds),
                 Time(Microseconds),
                 Time(Nanoseconds),
+                Uuid,
                 Text,
                 Blob,
             ],

@@ -42,6 +42,7 @@ const LIMITED_TEXT: u8 = 14;
 const BLOB: u8 = 15;
 const INLINE_BLOB: u8 = 16;
 const LIMITED_BLOB: u8 = 17;
+const UUID: u8 = 18;
 
 /// The code of `of`: its place in `codes`.
 fn code<T: PartialEq + Copy>(codes: &[T], of: T) -> u8 {
@@ -100,6 +101,7 @@ impl Writer {
                 self.u8(TIME);
                 self.u8(code(&TIME_UNITS, unit));
             }
+            ColumnType::Normal(DataType::Uuid) => self.u8(UUID),
             ColumnType::Normal(DataType::Text) => self.u8(TEXT),
             ColumnType::Normal(DataType::Blob) => self.u8(BLOB),
             ColumnType::Normal(number_type) => self.u8(code(&NUMBER_TYPES, number_type)),
@@ -195,6 +197,7 @@ impl<'a> Reader<'a> {
                 let unit = *unit.ok_or_else(|| self.corrupt(&format!("no unit is {code}")))?;
                 ColumnType::Normal(DataType::Time(unit))
             }
+            UUID => ColumnType::Normal(DataType::Uuid),
             TEXT => ColumnType::Normal(DataType::Text),
             BLOB => ColumnType::Normal(DataType::Blob),
             code @ (INLINE_TEXT | LIMITED_TEXT | INLINE_BLOB | LIMITED_BLOB) => {

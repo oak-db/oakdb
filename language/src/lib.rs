@@ -47,6 +47,7 @@ mod tokenizer;
 pub mod typed;
 pub mod types;
 mod typing;
+pub mod uuid;
 pub mod value;
 
 pub use analyze::Context;

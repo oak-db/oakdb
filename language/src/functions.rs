@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 /// The standard library files, as (name, text). Order matters: a body can only call functions
 /// loaded before it.
-pub const STD: [(&str, &str); 10] = [
+pub const STD: [(&str, &str); 11] = [
     ("std/arithmetic.oak", include_str!("../std/arithmetic.oak")),
     ("std/bits.oak", include_str!("../std/bits.oak")),
     ("std/math.oak", include_str!("../std/math.oak")),
@@ -38,6 +38,7 @@ pub const STD: [(&str, &str); 10] = [
     ("std/text.oak", include_str!("../std/text.oak")),
     ("std/blob.oak", include_str!("../std/blob.oak")),
     ("std/calendar.oak", include_str!("../std/calendar.oak")),
+    ("std/uuid.oak", include_str!("../std/uuid.oak")),
     ("std/cast.oak", include_str!("../std/cast.oak")),
     ("std/aggregate.oak", include_str!("../std/aggregate.oak")),
 ];

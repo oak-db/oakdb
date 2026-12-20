@@ -30,6 +30,7 @@ impl proto::ColumnSchema {
             DataType::Time(_) => proto::ColumnType::Time,
             DataType::Text => proto::ColumnType::Text,
             DataType::Blob => proto::ColumnType::Blob,
+            DataType::Uuid => proto::ColumnType::Uuid,
         };
         proto::ColumnSchema {
             name: name.to_string(),
@@ -58,6 +59,7 @@ impl proto::ColumnSchema {
             proto::ColumnType::Bool => DataType::Bool,
             proto::ColumnType::Text => DataType::Text,
             proto::ColumnType::Blob => DataType::Blob,
+            proto::ColumnType::Uuid => DataType::Uuid,
             proto::ColumnType::Time => DataType::Time(TimeUnit::try_from(self.time_unit()).ok()?),
             proto::ColumnType::Unspecified => return None,
         })

@@ -54,7 +54,7 @@ fn no_values(column_type: DataType) -> Values {
         DataType::F64 => Values::F64s(proto::F64Column::default()),
         DataType::Bool => Values::Bools(proto::BoolColumn::default()),
         DataType::Text => Values::Strings(proto::StringColumn::default()),
-        DataType::Blob => Values::Bytes(proto::BytesColumn::default()),
+        DataType::Uuid | DataType::Blob => Values::Bytes(proto::BytesColumn::default()),
     }
 }
 
@@ -194,7 +194,15 @@ impl Batch {
             },
             Values::Bools(c) => ValueRef::Bool(c.values[row]),
             Values::Strings(c) => ValueRef::Text(&c.values[row]),
-            Values::Bytes(c) => ValueRef::Blob(&c.values[row]),
+            Values::Bytes(c) => {
+                let bytes = &c.values[row];
+                match column_type {
+                    DataType::Uuid => ValueRef::Uuid(u128::from_be_bytes(
+                        bytes.as_slice().try_into().expect("a UUID is 16 bytes"),
+                    )),
+                    _ => ValueRef::Blob(bytes),
+                }
+            }
         })
     }
 
@@ -271,6 +279,10 @@ fn push_value(values: &mut Values, value: ValueRef) -> usize {
         (Values::Strings(c), ValueRef::Text(text)) => {
             c.values.push(text.to_string());
             1 + encoded_len_varint(text.len() as u64) + text.len()
+        }
+        (Values::Bytes(c), ValueRef::Uuid(uuid)) => {
+            c.values.push(uuid.to_be_bytes().to_vec());
+            2 + size_of::<u128>()
         }
         (Values::Bytes(c), ValueRef::Blob(blob)) => {
             c.values.push(blob.to_vec());

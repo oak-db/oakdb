@@ -146,6 +146,17 @@ fn column_cells(values: Values, column: &ColumnSchema) -> Result<Vec<Value>, Exe
                 Ok(value)
             })
             .collect(),
+        (Values::Bytes(v), DataType::Uuid) => v
+            .values
+            .into_iter()
+            .map(|bytes| match bytes.as_slice().try_into() {
+                Ok(uuid) => Ok(Value::Uuid(u128::from_be_bytes(uuid))),
+                Err(_) => Err(ExecuteError::new(
+                    ErrorCode::OutOfRange,
+                    format!("column '{name}' is a uuid, of 16 bytes: got {}", bytes.len()),
+                )),
+            })
+            .collect(),
         (values, _) => Err(ExecuteError::new(
             ErrorCode::TypeMismatch,
             format!("column '{name}' is {column_type}, got {} values", kind(&values)),

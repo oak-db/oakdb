@@ -52,7 +52,7 @@ impl Bound {
     }
 
     /// Writes the bound for the manifest: its values in the key's order, up to a cut one. A number,
-    /// `BOOL` or `TIME` is its bytes, as `row::append` writes them. A `TEXT` or `BLOB` is a byte of
+    /// `BOOL`, `TIME` or `UUID` is its bytes, as `row::append` writes them. A `TEXT` or `BLOB` is a byte of
     /// its length, at most `MAX_CUT`, with `CUT` set if it was cut, then its bytes.
     pub(super) fn write(&self, writer: &mut Writer) {
         let last = self.values.len().saturating_sub(1);

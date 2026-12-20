@@ -1,0 +1,4 @@
+// UUIDs.
+
+/// The UUID written, as in uuid('0190a5c2-7b3e-7cc1-9f01-3a5d5e0c1b2a'), or with no dashes.
+FUNCTION uuid(written CONST text) -> uuid;

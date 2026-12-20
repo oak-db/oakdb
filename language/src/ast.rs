@@ -217,7 +217,7 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
 }
 
 /// `DataType ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT`
-/// `           | BLOB | TIME ( TimeUnitName )`
+/// `           | BLOB | UUID | TIME ( TimeUnitName )`
 fn build_data_type(node: &SyntaxTree) -> DataType {
     match children(node, NonTerminal::DataType) {
         [SyntaxTree::Leaf(keyword)] => match keyword.token {
@@ -234,6 +234,7 @@ fn build_data_type(node: &SyntaxTree) -> DataType {
             Token::TypeBool => DataType::Bool,
             Token::TypeText => DataType::Text,
             Token::TypeBlob => DataType::Blob,
+            Token::TypeUuid => DataType::Uuid,
             _ => malformed(NonTerminal::DataType),
         },
         [_time, _lparen, unit, _rparen] => DataType::Time(time_unit_name(unit)),
@@ -279,11 +280,22 @@ fn identifier<'t>(node: &SyntaxTree<'t>) -> Name<'t> {
     name(token(node, NonTerminal::Identifier))
 }
 
-/// A function's name, an `Identifier`, lowercased as calls are.
+/// A function's name, a `FunctionName`, lowercased as calls are.
 fn function_name<'t>(node: &SyntaxTree<'t>) -> Name<'t> {
-    let mut name = identifier(node);
+    let mut name = name(function_token(node));
     name.name.make_ascii_lowercase();
     name
+}
+
+/// The token of a function's name.
+///
+/// `FunctionName ::= Identifier | UUID`
+fn function_token<'n, 't>(node: &'n SyntaxTree<'t>) -> &'n LocatedToken<'t> {
+    match children(node, NonTerminal::FunctionName) {
+        [SyntaxTree::Leaf(uuid)] => uuid,
+        [name] => token(name, NonTerminal::Identifier),
+        _ => malformed(NonTerminal::FunctionName),
+    }
 }
 
 /// `token` as a name, written where it is.

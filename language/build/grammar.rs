@@ -43,14 +43,14 @@
 //!                        | TEXT ( DecimalLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
 //!                        | BLOB ( DecimalLiteral ) [ INLINE ]   -- a BLOB of at most n bytes
 //! DataType             ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT
-//!                        | BLOB | TIME ( TimeUnitName )
+//!                        | BLOB | UUID | TIME ( TimeUnitName )
 //! TimeUnitName         ::= D | H | M | S | MS | US | NS
 //!
 //! DropTableStatement   ::= DROP TABLE Identifier ;
 //! ShowTablesStatement  ::= SHOW TABLES ;
 //! DescribeTableStatement    ::= DESCRIBE TABLE Identifier ;
 //! ShowFunctionsStatement    ::= SHOW FUNCTIONS ;
-//! DescribeFunctionStatement ::= DESCRIBE FUNCTION Identifier ;
+//! DescribeFunctionStatement ::= DESCRIBE FUNCTION FunctionName ;
 //! CreateFunctionStatement   ::= CREATE Declaration
 //!
 //! -- A function's declaration (see `src/functions.rs`), of a file the engine loads as it starts:
@@ -63,7 +63,8 @@
 //!                        | START Expr STEP Expr MergeClause EmptyClause   -- an aggregate's own value
 //! MergeClause          ::= [ MERGE Expr ]
 //! EmptyClause          ::= [ EMPTY Expr ]
-//! FunctionSignature    ::= Identifier Generics ( Parameters ) -> TypeExpr
+//! FunctionSignature    ::= FunctionName Generics ( Parameters ) -> TypeExpr
+//! FunctionName         ::= Identifier | UUID   -- uuid('...') makes one
 //! Generics             ::= [ < GenericList > ]
 //! GenericList          ::= Generic | GenericList , Generic
 //! Generic              ::= Identifier : TypeSet   -- a type variable, as T
@@ -92,8 +93,8 @@
 //! Factor               ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral
 //!                        | HexLiteral | StringLiteral | TRUE | FALSE
 //!                        | Identifier                    -- a column
-//!                        | Identifier ( Arguments )      -- a function
-//!                        | Identifier :: < TypeList > ( Arguments )
+//!                        | FunctionName ( Arguments )    -- a function
+//!                        | FunctionName :: < TypeList > ( Arguments )
 //!                                                        -- a function, of these types
 //!                        | ( Expr )
 //!                        | ( DataType ) Factor           -- a cast
@@ -286,6 +287,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(DataType, [T(TypeTime), T(LParen), NT(TimeUnitName), T(RParen)]),
         rule(DataType, [T(TypeText)]),
         rule(DataType, [T(TypeBlob)]),
+        rule(DataType, [T(TypeUuid)]),
         rule(TimeUnitName, [T(UnitDays)]),
         rule(TimeUnitName, [T(UnitHours)]),
         rule(TimeUnitName, [T(UnitMinutes)]),
@@ -297,7 +299,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(ShowTablesStatement, [T(Show), T(Tables), T(Semicolon)]),
         rule(DescribeTableStatement, [T(Describe), T(Table), NT(Identifier), T(Semicolon)]),
         rule(ShowFunctionsStatement, [T(Show), T(Functions), T(Semicolon)]),
-        rule(DescribeFunctionStatement, [T(Describe), T(Function), NT(Identifier), T(Semicolon)]),
+        rule(DescribeFunctionStatement, [T(Describe), T(Function), NT(FunctionName), T(Semicolon)]),
         rule(CreateFunctionStatement, [T(Create), NT(Declaration)]),
         rule(Declaration, [NT(DeclarationKind), NT(FunctionSignature), T(Semicolon)]),
         rule(
@@ -326,7 +328,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(
             FunctionSignature,
             [
-                NT(Identifier),
+                NT(FunctionName),
                 NT(Generics),
                 T(LParen),
                 NT(Parameters),
@@ -335,6 +337,8 @@ pub(super) fn productions() -> Vec<Production> {
                 NT(TypeExpr),
             ],
         ),
+        rule(FunctionName, [NT(Identifier)]),
+        rule(FunctionName, [T(TypeUuid)]),
         rule(Generics, []),
         rule(Generics, [T(Less), NT(GenericList), T(Greater)]),
         rule(GenericList, [NT(Generic)]),
@@ -404,11 +408,11 @@ pub(super) fn productions() -> Vec<Production> {
         rule(Factor, [T(True)]),
         rule(Factor, [T(False)]),
         rule(Factor, [NT(Identifier)]),
-        rule(Factor, [NT(Identifier), T(LParen), NT(Arguments), T(RParen)]),
+        rule(Factor, [NT(FunctionName), T(LParen), NT(Arguments), T(RParen)]),
         rule(
             Factor,
             [
-                NT(Identifier),
+                NT(FunctionName),
                 T(ColonColon),
                 T(Less),
                 NT(TypeList),

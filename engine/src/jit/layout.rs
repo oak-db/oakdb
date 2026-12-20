@@ -7,6 +7,7 @@
 //! | `F32`, `F64`           | `float`, `double`                       |
 //! | `TIME`                 | `i64`                                   |
 //! | `BOOL`                 | `i8`, 0 or 1                            |
+//! | `UUID`                 | `i128`                                  |
 //! | `TEXT`                 | `{ ptr, i64 }`: its UTF-8, and length   |
 //! | `TEXT(n) INLINE`       | `[4 + n x i8]`: its length, a `u32`,    |
 //! |                        | its UTF-8, then `\0`s (see `INLINE_LEN`)|

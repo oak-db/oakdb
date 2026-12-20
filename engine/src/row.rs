@@ -19,7 +19,7 @@ impl Row {
 pub const INLINE_LEN: usize = size_of::<u32>();
 
 /// Runs `$body` for a fixed-size `$value`, with `$x` bound to its primitive: the number, a `BOOL`
-/// as a `u8`, or a `TIME`'s count. For a `TEXT` or a `BLOB`, runs `$string` with its bytes matched
+/// as a `u8`, a `TIME`'s count, or a `UUID`'s `u128`. For a `TEXT` or a `BLOB`, runs `$string` with its bytes matched
 /// by `$bytes`.
 macro_rules! with_primitive {
     ($value:expr, $x:ident => $body:expr, $bytes:pat => $string:expr) => {
@@ -39,6 +39,7 @@ macro_rules! with_primitive {
                 $body
             }
             ValueRef::Time { time: $x, .. } => $body,
+            ValueRef::Uuid($x) => $body,
             ValueRef::Text(text) => {
                 let $bytes = text.as_bytes();
                 $string
@@ -99,6 +100,7 @@ pub unsafe fn read_inline(data_type: DataType, field: &[u8]) -> ValueRef<'_> {
         DataType::F64 => ValueRef::F64(read!(f64)),
         DataType::Bool => ValueRef::Bool(field[0] != 0),
         DataType::Time(unit) => ValueRef::Time { time: read!(u64), unit },
+        DataType::Uuid => ValueRef::Uuid(read!(u128)),
         DataType::Text => {
             // SAFETY: the caller promises the bytes are UTF-8.
             ValueRef::Text(unsafe { std::str::from_utf8_unchecked(inline_bytes(field)) })

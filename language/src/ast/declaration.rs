@@ -28,7 +28,7 @@ pub(super) fn build_create_function<'t>(
 }
 
 /// `Declaration ::= DeclarationKind FunctionSignature [ { Body } ] ;`
-/// `FunctionSignature ::= Identifier Generics ( Parameters ) -> TypeExpr`
+/// `FunctionSignature ::= FunctionName Generics ( Parameters ) -> TypeExpr`
 pub(super) fn build_declaration<'t>(node: &SyntaxTree<'t>) -> Result<Declaration<'t>, Error<'t>> {
     let (kind, signature, definition) = match children(node, NonTerminal::Declaration) {
         [kind, signature, _semicolon] => (kind, signature, Definition::Native),

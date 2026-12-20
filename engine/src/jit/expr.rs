@@ -267,8 +267,8 @@ fn flag(error: EvaluationError) -> u64 {
         EvaluationError::OutOfRange => OUT_OF_RANGE,
         EvaluationError::DivisionByZero => DIVISION_BY_ZERO,
         EvaluationError::TooLarge => TOO_LARGE,
-        EvaluationError::NotADate => {
-            unreachable!("a date is computed before the loop (see `fold`)")
+        EvaluationError::NotADate | EvaluationError::NotAUuid => {
+            unreachable!("a date or a UUID is computed before the loop (see `fold`)")
         }
     }
 }
