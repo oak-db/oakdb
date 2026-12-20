@@ -8,7 +8,7 @@ use super::{Codec, Compression, Storage, TableSchema};
 use std::io;
 
 /// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 8;
+const CURRENT_MANIFEST_VERSION: u32 = 9;
 
 // The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
 // this one number space, and a number never changes meaning: a new version of either takes a fresh
@@ -46,7 +46,9 @@ pub(super) struct SSTableEntry {
 pub(super) struct SectionEntry {
     /// How many bytes it takes in the file, to fetch only the sections a scan needs.
     pub stored: u64,
-    /// How many bytes it takes decompressed.
+    /// How many bytes it takes decompressed, still packed (see `packing`).
+    pub packed: usize,
+    /// How many bytes it takes in memory: unpacked, if it was packed.
     pub size: usize,
     pub compression: Compression,
     /// Of its bytes in the file.
@@ -104,6 +106,7 @@ pub(super) fn write(schema: &TableSchema, sstables: &[SSTableEntry]) -> Vec<u8> 
         writer.len(sstable.sections.len());
         for section in &sstable.sections {
             writer.u64(section.stored);
+            writer.u64(section.packed as u64);
             writer.u64(section.size as u64);
             writer.compression(section.compression);
             writer.u64(section.checksum);
@@ -156,6 +159,7 @@ pub(super) fn read(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)>
                     .map(|_| {
                         Ok(SectionEntry {
                             stored: reader.u64()?,
+                            packed: usize::try_from(reader.u64()?).map_err(io::Error::other)?,
                             size: usize::try_from(reader.u64()?).map_err(io::Error::other)?,
                             compression: reader.compression()?,
                             checksum: reader.u64()?,

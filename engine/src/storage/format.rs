@@ -45,7 +45,15 @@ const LIMITED_BLOB: u8 = 17;
 const UUID: u8 = 18;
 
 /// Each codec, by its code: its place here.
-const CODECS: [Codec; 4] = [Codec::Delta, Codec::Zigzag, Codec::Xor, Codec::ByteSplit];
+const CODECS: [Codec; 7] = [
+    Codec::Delta,
+    Codec::Zigzag,
+    Codec::Xor,
+    Codec::ByteSplit,
+    Codec::Rle,
+    Codec::Bitpack,
+    Codec::Dictionary,
+];
 
 // The codes of the compressions. LZ4's and zstd's are followed by their level.
 const UNCOMPRESSED: u8 = 0;

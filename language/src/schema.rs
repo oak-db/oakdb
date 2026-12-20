@@ -147,10 +147,11 @@ impl ColumnSchema {
     /// Checks that the column can be stored as it says, in a table of `storage`.
     ///
     /// # Errors
-    /// If a codec doesn't take its type or comes after a packer, a packer is in a row table, or the column has a compression of its own but is stored by row.
+    /// If a codec doesn't take its type, a packer is in a row table, or the column has a
+    /// compression of its own but is stored by row.
     fn check_storage(&self, storage: Storage) -> Result<(), String> {
         let name = &self.name;
-        for (i, &codec) in self.codecs.iter().enumerate() {
+        for &codec in &self.codecs {
             let data_type = self.data_type();
             let fixed = data_type.is_number() || data_type.is_time();
             let inline_bytes = matches!(self.column_type, ColumnType::Limited { inline: true, .. });
@@ -164,17 +165,16 @@ impl ColumnSchema {
                     fixed || data_type == DataType::Uuid || inline_bytes,
                     "a number, TIME, UUID or INLINE",
                 ),
+                Codec::Bitpack => (
+                    (fixed && !data_type.is_float()) || data_type == DataType::Bool,
+                    "an integer, TIME or BOOL",
+                ),
+                Codec::Rle | Codec::Dictionary => (true, "any"),
             };
             if !takes {
                 return Err(format!(
                     "column '{name}' is {}: only {which} column can be {codec}",
                     self.column_type
-                ));
-            }
-            if let Some(packer) = self.codecs[..i].iter().find(|codec| codec.is_packer()) {
-                return Err(format!(
-                    "column '{name}' has {codec} after {packer}, which already packed its values \
-                     into bytes: a packer must come last"
                 ));
             }
             if codec.is_packer() && storage == Storage::Tabular {
@@ -264,13 +264,19 @@ pub enum Codec {
     Xor,
     /// Byte 0 of every value, then byte 1 of every value, and so on.
     ByteSplit,
+    /// Each run of equal values as the value once, and how many rows it has.
+    Rle,
+    /// Values in as few bits as their range needs, above their least, in groups of rows.
+    Bitpack,
+    /// Each distinct value once, and each row as its place in that list.
+    Dictionary,
 }
 
 impl Codec {
     /// Whether it turns values into bytes in another order or size, so it comes last.
     #[must_use]
     pub fn is_packer(self) -> bool {
-        self == Codec::ByteSplit
+        matches!(self, Codec::ByteSplit | Codec::Rle | Codec::Bitpack | Codec::Dictionary)
     }
 }
 
@@ -282,6 +288,9 @@ impl fmt::Display for Codec {
             Codec::Zigzag => "ZIGZAG",
             Codec::Xor => "XOR",
             Codec::ByteSplit => "BYTE_SPLIT",
+            Codec::Rle => "RLE",
+            Codec::Bitpack => "BITPACK",
+            Codec::Dictionary => "DICTIONARY",
         })
     }
 }

@@ -10,6 +10,7 @@ mod key;
 mod manifest;
 mod min_max;
 mod object_store;
+mod packing;
 mod ranges;
 mod rows;
 mod scan;

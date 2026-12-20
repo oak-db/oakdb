@@ -20,8 +20,9 @@
 
 use super::codecs::{StoredColumn, encode_values, join_bytes, split_bytes, stored_columns};
 use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
+use super::packing::{self, Values};
 use super::{Codec, Compression, Entry, TableSchema};
-use crate::jit::layout::{self, Field};
+use crate::jit::layout::{self, Field, Place};
 use crate::row::Value;
 use std::io;
 use std::mem::{size_of, size_of_val};
@@ -61,19 +62,25 @@ pub(super) struct Section {
 }
 
 impl Section {
-    /// The section encoded, to compress.
-    pub fn encode(self) -> Vec<u8> {
+    /// The section encoded, to compress, and its size unpacked (see `packing`).
+    pub fn encode(self) -> (Vec<u8>, usize) {
         let Section { values: mut bytes, text, column, .. } = self;
         if let Some(column) = column {
-            let size = layout::field_size(column.field);
-            let byte_split = column.byte_split();
-            encode_values(&mut bytes, size, &[column]);
+            let width = layout::field_size(column.field);
+            let (byte_split, packer) = (column.byte_split(), column.packer());
+            let referenced = column.field.place == Place::Referenced;
+            encode_values(&mut bytes, width, &[column]);
             if byte_split {
-                split_bytes(&mut bytes, size);
+                split_bytes(&mut bytes, width);
+            }
+            if let Some(packer) = packer {
+                let text = referenced.then_some(&text[..]);
+                return packing::pack(packer, &Values { fields: &bytes, width, text });
             }
         }
         bytes.extend_from_slice(&text);
-        bytes
+        let size = bytes.len();
+        (bytes, size)
     }
 }
 
@@ -172,29 +179,39 @@ pub(super) fn in_stretches(
         .collect()
 }
 
-/// Decodes a section of a columnar sstable of `len` rows, decompressed, in place: a `column`'s (see
-/// `decode_rows`), or the deleted one, if it's `None`, which is only checked.
-/// `section` must not move afterwards, or the pointers to its strings dangle.
+/// Decodes a section of a columnar sstable of `len` rows, decompressed: a `column`'s, unpacked if
+/// it's packed (see `packing`) and then decoded in place (see `decode_rows`), or the deleted one, if
+/// it's `None`, which is only checked. It's `size` bytes once unpacked. What's returned must not
+/// move afterwards, or the pointers to its strings dangle.
 ///
 /// # Errors
 /// If it's missing rows, the deleted one isn't a flag per row, or a string in it is out of bounds
 /// or not UTF-8.
 pub(super) fn decode(
-    section: &mut [u8],
+    section: Vec<u8>,
     column: Option<StoredColumn>,
     len: usize,
-) -> io::Result<()> {
+    size: usize,
+) -> io::Result<Vec<u8>> {
     let Some(column) = column else {
         if section.len() != len {
             return Err(corrupt("the deleted section isn't a flag per row"));
         }
-        return Ok(());
+        return Ok(section);
     };
-    let size = layout::field_size(column.field);
-    let split = len.checked_mul(size).and_then(|at| section.split_at_mut_checked(at));
+    let width = layout::field_size(column.field);
+    let mut section = match column.packer() {
+        Some(packer) => {
+            let referenced = column.field.place == Place::Referenced;
+            packing::unpack(packer, &section, len, width, referenced, size)?
+        }
+        None => section,
+    };
+    let split = len.checked_mul(width).and_then(|at| section.split_at_mut_checked(at));
     let (rows, text) = split.ok_or_else(|| corrupt("a section is missing rows"))?;
     if column.byte_split() {
-        join_bytes(rows, size);
+        join_bytes(rows, width);
     }
-    decode_rows(rows, size, &[column], text)
+    decode_rows(rows, width, &[column], text)?;
+    Ok(section)
 }

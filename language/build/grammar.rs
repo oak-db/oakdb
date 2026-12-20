@@ -40,8 +40,10 @@
 //! ColumnDefList        ::= ColumnDef | ColumnDefList , ColumnDef
 //! ColumnDef            ::= Identifier ColumnType CodecClause ColumnCompressClause
 //! CodecClause          ::= [ CODEC ( CodecList ) ]
-//! CodecList            ::= CodecName | CodecList , CodecName
-//! CodecName            ::= DELTA | ZIGZAG | XOR | BYTE_SPLIT
+//! CodecList            ::= Transforms | Transforms , PackerName | PackerName
+//! Transforms           ::= TransformName | Transforms , TransformName
+//! TransformName        ::= DELTA | ZIGZAG | XOR
+//! PackerName           ::= BYTE_SPLIT | RLE | BITPACK | DICTIONARY
 //! CompressClause       ::= [ COMPRESS Compressor ]
 //! ColumnCompressClause ::= [ COMPRESS Compressor | COMPRESS DEFAULT ]   -- DEFAULT: the table's
 //! Compressor           ::= NONE | LZ4 [ ( DecimalLiteral ) ] | ZSTD [ ( DecimalLiteral ) ]
@@ -121,7 +123,8 @@
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
 //!                        | KEY | INLINE | ASC | DESC
-//!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
+//!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | RLE | BITPACK | DICTIONARY
+//!                        | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
 //!                        | STEP | MERGE | EMPTY | WHEN | LEFT | RIGHT
 //!                        | SIGNED | UNSIGNED | INTEGER | FLOAT | NUMBER | STRING | ORDERED | ANY
@@ -282,12 +285,18 @@ pub(super) fn productions() -> Vec<Production> {
         ),
         rule(CodecClause, []),
         rule(CodecClause, [T(Codec), T(LParen), NT(CodecList), T(RParen)]),
-        rule(CodecList, [NT(CodecName)]),
-        rule(CodecList, [NT(CodecList), T(Comma), NT(CodecName)]),
-        rule(CodecName, [T(Delta)]),
-        rule(CodecName, [T(Zigzag)]),
-        rule(CodecName, [T(Xor)]),
-        rule(CodecName, [T(ByteSplit)]),
+        rule(CodecList, [NT(Transforms)]),
+        rule(CodecList, [NT(Transforms), T(Comma), NT(PackerName)]),
+        rule(CodecList, [NT(PackerName)]),
+        rule(Transforms, [NT(TransformName)]),
+        rule(Transforms, [NT(Transforms), T(Comma), NT(TransformName)]),
+        rule(TransformName, [T(Delta)]),
+        rule(TransformName, [T(Zigzag)]),
+        rule(TransformName, [T(Xor)]),
+        rule(PackerName, [T(ByteSplit)]),
+        rule(PackerName, [T(Rle)]),
+        rule(PackerName, [T(Bitpack)]),
+        rule(PackerName, [T(Dictionary)]),
         rule(CompressClause, []),
         rule(CompressClause, [T(Compress), NT(Compressor)]),
         rule(ColumnCompressClause, []),

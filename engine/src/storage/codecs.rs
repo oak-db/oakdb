@@ -23,6 +23,12 @@ impl StoredColumn {
     pub fn byte_split(&self) -> bool {
         self.codecs.contains(&Codec::ByteSplit)
     }
+
+    /// Its packer that rewrites its whole section, if it has one (see `packing`).
+    pub fn packer(&self) -> Option<Codec> {
+        let packers = [Codec::Rle, Codec::Bitpack, Codec::Dictionary];
+        self.codecs.iter().copied().find(|codec| packers.contains(codec))
+    }
 }
 
 /// Each column of a table of `schema`, stored at `offset(column)` in its rows, with its `codecs`.
@@ -102,6 +108,8 @@ fn transformed(columns: &[StoredColumn]) -> Vec<Number> {
         .iter()
         .filter_map(|column| {
             let (width, transforms) = match column.field.place {
+                // Unless a packer, which reads the values themselves, rewrites them.
+                Place::Referenced if column.packer().is_some() => return None,
                 Place::Referenced => (size_of::<u64>(), vec![Codec::Delta]),
                 Place::Inline(width) => {
                     let transforms = column.codecs.iter().filter(|codec| !codec.is_packer());
@@ -127,7 +135,7 @@ fn transform(codec: Codec, value: u128, previous: &mut u128, bits: u32) -> u128 
             let signed = (value.cast_signed() << (128 - bits)) >> (128 - bits);
             ((signed << 1) ^ (signed >> 127)).cast_unsigned()
         }
-        Codec::ByteSplit => value,
+        Codec::ByteSplit | Codec::Rle | Codec::Bitpack | Codec::Dictionary => value,
     };
     *previous = value;
     encoded & mask(bits)
@@ -139,7 +147,7 @@ fn undo(codec: Codec, encoded: u128, previous: &mut u128, bits: u32) -> u128 {
         Codec::Delta => encoded.wrapping_add(*previous),
         Codec::Xor => encoded ^ *previous,
         Codec::Zigzag => (encoded >> 1) ^ 0u128.wrapping_sub(encoded & 1),
-        Codec::ByteSplit => encoded,
+        Codec::ByteSplit | Codec::Rle | Codec::Bitpack | Codec::Dictionary => encoded,
     } & mask(bits);
     *previous = value;
     value
