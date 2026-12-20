@@ -5,8 +5,9 @@
 use super::block::{Block, KeyRef};
 use super::cache::Reservation;
 use super::key::Bound;
+use super::manifest::SSTableEntry;
 use super::min_max;
-use super::table::{SSTableEntry, TableStore};
+use super::table::TableStore;
 use super::{KeyRange, Memtable, Ranges, Storage};
 use crate::jit::Batch;
 use crate::row::Value;

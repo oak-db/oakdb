@@ -1,11 +1,13 @@
 mod block;
 mod cache;
 mod catalog;
+mod codecs;
 mod columns;
 mod compression;
 mod encoding;
 mod format;
 mod key;
+mod manifest;
 mod min_max;
 mod object_store;
 mod ranges;
