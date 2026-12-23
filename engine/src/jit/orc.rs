@@ -26,7 +26,8 @@ pub enum Batch<'a> {
     /// A pointer to each row, laid out as the query's input.
     Rows(&'a [*const u8]),
     /// `len` rows stored as columns. `pointers[0]` is the deleted flags (one byte per row, nonzero
-    /// to skip it); `pointers[1..]` is each column's array. Columns not read may dangle.
+    /// to skip it); `pointers[1..]` is each field's array (see `layout::fields`). Those
+    /// not read may dangle.
     Columns { pointers: &'a [*const u8], len: usize },
 }
 

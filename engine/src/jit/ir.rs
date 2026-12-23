@@ -253,6 +253,11 @@ impl Ir {
         unsafe { LLVMBuildFCmp(self.builder, predicate, left, right, NO_NAME) }
     }
 
+    /// Emits whether `flag`, a `BOOL`'s `i8`, is true, as an `i1`.
+    pub unsafe fn is_true(&self, flag: LLVMValueRef) -> LLVMValueRef {
+        unsafe { self.icmp(LLVMIntPredicate::LLVMIntNE, flag, self.const_int(self.i8, 0)) }
+    }
+
     /// Emits `condition ? then : otherwise`, for the `i1` `condition`.
     pub unsafe fn select(
         &self,

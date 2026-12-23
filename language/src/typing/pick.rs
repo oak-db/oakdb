@@ -267,6 +267,8 @@ enum Shape {
         whole: bool,
         bytes: bool,
     },
+    /// A bare `NULL`, which fits any type.
+    Null,
     /// A call not chosen yet: the types it prefers, then any other it could be.
     Open {
         preferred: Vec<DataType>,
@@ -282,6 +284,7 @@ impl Shape {
                 let (default, whole) = (literal.default_type(), literal.is_whole());
                 Shape::Literal { default, whole, bytes: literal.is_bytes() }
             }
+            Resolved::Null => Shape::Null,
             Resolved::Open(open) => {
                 let preferred = open.preferred();
                 let others: Vec<DataType> =
@@ -305,13 +308,14 @@ fn cost(signature: &Signature, shapes: &[Shape]) -> Option<Cost> {
     let with_time = shapes.iter().any(|shape| match shape {
         Shape::Typed(t) => t.is_time(),
         Shape::Open { preferred, others } => preferred.iter().chain(others).any(|t| t.is_time()),
-        Shape::Literal { .. } => false,
+        Shape::Literal { .. } | Shape::Null => false,
     });
     let (mut overrides, mut distance) = (0, 0);
     for (i, shape) in shapes.iter().enumerate() {
         let to = signature.parameter(i)?.data_type;
         match shape {
             Shape::Typed(from) if *from == to => {}
+            Shape::Null => {}
             Shape::Open { preferred, .. } if preferred.contains(&to) => {}
             Shape::Open { others, .. } if others.contains(&to) => overrides += 1,
             Shape::Literal { default, .. } if *default == to => {}
@@ -344,6 +348,7 @@ fn no_signature<'t>(
         .map(|shape| match shape {
             Shape::Typed(value_type) => value_type.to_string(),
             Shape::Literal { .. } => "a number".to_string(),
+            Shape::Null => "NULL".to_string(),
             Shape::Open { preferred, others } => preferred
                 .iter()
                 .chain(others)

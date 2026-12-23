@@ -6,7 +6,7 @@
 //! a kept aggregate's value in a slot, which it updates with its `START` and `STEP`.
 
 use super::{Body, Functions, Kind, Signature};
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::syntax::{self, Declaration, Definition, ExprKind};
 use crate::typed::{Aggregate, Expr, MergeInput, StepInput, ValueInput};
 use crate::types::DataType;
@@ -98,22 +98,39 @@ fn build<'t>(
                 Ok(Some((Expr::Input(MergeInput { side: *side, aggregate }), t)))
             };
             Body::Accumulator {
-                start: typing::value_of(start, result, functions, &row)?,
-                step: typing::value_of(step, result, functions, &of_step)?,
+                start: kept(start, result, functions, &row)?,
+                step: kept(step, result, functions, &of_step)?,
                 merge: merge
                     .as_ref()
-                    .map(|merge| {
-                        typing::value_of(merge, result, functions, &of_merge).map(Box::new)
-                    })
+                    .map(|merge| kept(merge, result, functions, &of_merge).map(Box::new))
                     .transpose()?,
                 // A constant: it reads nothing.
                 empty: empty
                     .as_ref()
-                    .map(|empty| {
-                        typing::value_of(empty, result, functions, &|_| Ok(None)).map(Box::new)
-                    })
+                    .map(|empty| kept(empty, result, functions, &|_| Ok(None)).map(Box::new))
                     .transpose()?,
             }
         }
     }))
+}
+
+/// Types `expr`, a value an aggregate keeps, of type `result`.
+///
+/// # Errors
+/// If it doesn't type, or can be `NULL`, which an aggregate can't keep.
+fn kept<'t, R: Clone>(
+    expr: &syntax::Expr<'t>,
+    result: DataType,
+    functions: &Functions,
+    leaf: &dyn Fn(&syntax::Expr<'t>) -> LeafLookup<'t, R>,
+) -> Result<Expr<R>, Error<'t>> {
+    let value = typing::value_of(expr, result, functions, leaf)?;
+    if value.can_be_null(functions, &|_| false) {
+        return Err(Error::new(
+            ErrorKind::Invalid,
+            expr.text,
+            format!("{expr} can be NULL, which an aggregate can't keep"),
+        ));
+    }
+    Ok(value)
 }

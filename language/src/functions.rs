@@ -159,6 +159,10 @@ pub struct Function {
     pub description: Arc<Description>,
     /// What a call computes; `None` for a native function.
     pub body: Option<Body>,
+    /// Whether a `FUNCTION`'s body can be `NULL` even if no argument is.
+    pub gives_null: bool,
+    /// Whether a `FUNCTION`'s body can be `NULL` if its arguments are.
+    pub passes_null: bool,
 }
 
 impl Function {

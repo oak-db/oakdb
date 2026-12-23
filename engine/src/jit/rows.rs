@@ -13,14 +13,22 @@ use std::sync::Arc;
 /// with `Rows` of its own.
 pub struct RowQuery {
     compiled: Compiled,
-    /// The types of an output row's fields.
+    /// The types of an output row's values.
     output_types: Vec<DataType>,
+    /// Which field is each one's flag, true if it's `NULL`; `None` if it can't be.
+    null_flags: Vec<Option<usize>>,
 }
 
 impl RowQuery {
-    /// The query `compiled` writes rows of `exprs`, over columns of `column_types`.
-    pub(super) fn new(compiled: Compiled, exprs: &[Expr], column_types: &[DataType]) -> Self {
-        RowQuery { compiled, output_types: value_types(exprs, column_types) }
+    /// The query `compiled` writes rows of `exprs`, over columns of `column_types`, flagging a
+    /// `NULL` as `null_flags` says.
+    pub(super) fn new(
+        compiled: Compiled,
+        exprs: &[Expr],
+        column_types: &[DataType],
+        null_flags: Vec<Option<usize>>,
+    ) -> Self {
+        RowQuery { compiled, output_types: value_types(exprs, column_types), null_flags }
     }
 }
 
@@ -70,6 +78,7 @@ impl Rows {
             bytes,
             layout: output,
             types: &self.query.output_types,
+            null_flags: &self.query.null_flags,
         })
     }
 }
@@ -79,19 +88,24 @@ pub struct OutRow<'a> {
     bytes: &'a [u8],
     layout: &'a Layout,
     types: &'a [DataType],
+    null_flags: &'a [Option<usize>],
 }
 
 impl<'a> OutRow<'a> {
-    /// The row's values, in order.
+    /// The row's values, in order; `None` for a `NULL`.
     ///
     /// # Safety
     /// As `Rows::rows`: the batch the row was written from must still be alive, and `run` not
     /// called again.
-    pub unsafe fn values(&self) -> impl Iterator<Item = ValueRef<'a>> {
-        let (bytes, fields) = (self.bytes, self.types.iter().zip(&self.layout.offsets));
-        // SAFETY: the caller vouches for the strings.
-        fields.map(move |(&column_type, &offset)| unsafe {
-            layout::read_ref(Field::of(column_type), &bytes[offset..])
+    pub unsafe fn values(&self) -> impl Iterator<Item = Option<ValueRef<'a>>> {
+        let (bytes, offsets) = (self.bytes, &self.layout.offsets);
+        let fields = self.types.iter().zip(offsets).zip(self.null_flags);
+        fields.map(move |((&column_type, &offset), flag)| {
+            if flag.is_some_and(|flag| bytes[offsets[flag]] != 0) {
+                return None;
+            }
+            // SAFETY: the caller vouches for the strings.
+            Some(unsafe { layout::read_ref(Field::of(column_type), &bytes[offset..]) })
         })
     }
 }

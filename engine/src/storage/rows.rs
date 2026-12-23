@@ -26,20 +26,31 @@ use std::mem::size_of;
 /// How many rows the block holds.
 pub(super) const HEADER_LEN: usize = size_of::<u64>();
 
-/// `entries` as a header of their count, then their rows laid out as `layout`, then their deleted
-/// flags, at the returned offset. `write(column, value, field)` writes each field.
+/// `entries`, of a table of `schema`, as a header of their count, then their rows laid out as
+/// `layout`, then their deleted flags, at the returned offset. `write(column, value, field)` writes
+/// each column's field; a `NULL`'s repeats the previous row's, which compresses well.
 pub(super) fn lay_out_rows(
     entries: &[Entry],
     layout: &Layout,
-    key: &[usize],
+    schema: &TableSchema,
     mut write: impl FnMut(usize, &Value, &mut [u8]),
 ) -> (Vec<u8>, usize) {
+    let (fields, null_flags) = (layout::fields(schema), layout::null_flags(schema));
     let deleted_at = HEADER_LEN + entries.len() * layout.size;
     let mut bytes = vec![0; deleted_at + entries.len()];
     bytes[..HEADER_LEN].copy_from_slice(&(entries.len() as u64).to_le_bytes());
     let (rows, deleted) = bytes[HEADER_LEN..].split_at_mut(deleted_at - HEADER_LEN);
-    write_entries(entries, key, deleted, |i, c, value| {
-        write(c, value, &mut rows[i * layout.size + layout.offsets[c]..]);
+    write_entries(entries, schema.key(), deleted, |i, c, value| {
+        let (row, at) = (i * layout.size, layout.offsets[c]);
+        if let Some(value) = value {
+            write(c, value, &mut rows[row + at..]);
+            return;
+        }
+        rows[row + layout.offsets[null_flags[c].expect("a NULL's column is nullable")]] = 1;
+        if i > 0 {
+            let previous = row - layout.size + at;
+            rows.copy_within(previous..previous + layout::field_size(fields[c]), row + at);
+        }
     });
     (bytes, deleted_at)
 }
@@ -56,9 +67,9 @@ pub(super) fn encode(
     codecs: &[Vec<Codec>],
 ) -> io::Result<Vec<u8>> {
     let fields = layout::fields(schema);
-    check_row_widths(entries, fields.len())?;
+    check_row_widths(entries, schema.columns().len())?;
     let mut strings = Vec::new();
-    let (mut bytes, deleted_at) = lay_out_rows(entries, layout, schema.key(), |c, value, bytes| {
+    let (mut bytes, deleted_at) = lay_out_rows(entries, layout, schema, |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut strings);
     });
     let rows = &mut bytes[HEADER_LEN..deleted_at];

@@ -42,7 +42,7 @@ compile_error!("the engine only runs on little-endian machines");
 pub(super) struct Block {
     /// How many rows it holds, tombstones included.
     len: usize,
-    /// Each column's field, as `layout::fields` gives them: every column of the table, read or not.
+    /// The table's fields, as `layout::fields` gives them, read or not.
     fields: Vec<Field>,
     /// Which of `fields` make the key, in the key's order.
     key: Vec<usize>,
@@ -61,13 +61,13 @@ enum Data {
     Rows {
         bytes: Bytes,
         deleted_at: usize,
-        /// Where a row puts each column's field.
+        /// Where a row puts each field.
         layout: Layout,
     },
-    /// Each column's values, deltas undone, strings pointing at their text. Also a columnar
+    /// Each field's values, deltas undone, strings pointing at their text. Also a columnar
     /// table's memtable.
     Columns {
-        /// Each column's values, then its text; `None` for one that wasn't read.
+        /// Each field's values, then their text; `None` for one that wasn't read.
         sections: Vec<Option<Bytes>>,
         deleted: Bytes,
     },
@@ -129,11 +129,10 @@ impl Block {
         schema: &TableSchema,
     ) -> Block {
         let fields = layout::fields(schema);
-        let key = schema.key();
         let data = match schema.storage() {
             Storage::Columnar => {
                 let (sections, deleted) =
-                    columns::lay_out_columns(&entries, &fields, key, |c, value, bytes| {
+                    columns::lay_out_columns(&entries, schema, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
                 let sections = sections.into_iter().map(|section| Some(Bytes::Own(section)));
@@ -141,14 +140,14 @@ impl Block {
             }
             Storage::Tabular => {
                 let (bytes, deleted_at) =
-                    rows::lay_out_rows(&entries, layout, key, |c, value, bytes| {
+                    rows::lay_out_rows(&entries, layout, schema, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
                 Data::Rows { bytes: Bytes::Own(bytes), deleted_at, layout: layout.clone() }
             }
         };
         let len = entries.len();
-        Block::new(fields, key.to_vec(), data, entries, len)
+        Block::new(fields, schema.key().to_vec(), data, entries, len)
     }
 
     fn new(
@@ -170,16 +169,16 @@ impl Block {
         self.len
     }
 
-    /// Column `c`'s field of row `i`; `None` for a column that wasn't read.
-    fn field(&self, i: usize, c: usize) -> Option<&[u8]> {
-        let size = layout::field_size(self.fields[c]);
+    /// Field `f` of row `i`; `None` for one that wasn't read.
+    fn field(&self, i: usize, f: usize) -> Option<&[u8]> {
+        let size = layout::field_size(self.fields[f]);
         match &self.data {
             Data::Rows { bytes, layout, .. } => {
-                let at = HEADER_LEN + i * layout.size + layout.offsets[c];
+                let at = HEADER_LEN + i * layout.size + layout.offsets[f];
                 Some(&bytes[at..at + size])
             }
             Data::Columns { sections, .. } => {
-                Some(&sections[c].as_ref()?[i * size..(i + 1) * size])
+                Some(&sections[f].as_ref()?[i * size..(i + 1) * size])
             }
         }
     }
@@ -198,7 +197,7 @@ impl Block {
         }
     }
 
-    /// For each column `needed` marks that a block of columns has, appends the live rows' values in
+    /// For each field `needed` marks that a block of columns has, appends the live rows' values in
     /// `range`. Returns how many rows are live.
     pub(super) fn gather(
         &self,
@@ -227,7 +226,7 @@ impl Block {
     }
 
     /// Pushes the pointers the compiled loop reads `range` of a block of columns from, as
-    /// `jit::Batch::Columns` lists them: the deleted flags, then each column's values (null for one
+    /// `jit::Batch::Columns` lists them: the deleted flags, then each field's values (null for one
     /// that wasn't read). They stay valid while the block lives.
     pub(super) fn column_run(&self, range: Range<usize>, run: &mut Vec<*const u8>) {
         let Data::Columns { sections, .. } = &self.data else {

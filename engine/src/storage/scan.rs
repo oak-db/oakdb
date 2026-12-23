@@ -156,7 +156,7 @@ pub enum Next {
 
 impl MergedScan {
     /// A scan over `sstables`, listed in flush order, and `memtables`, oldest first, reading the
-    /// columns `needed` marks, of what's in `ranges`. Starts reading the first sstables.
+    /// fields `needed` marks, of what's in `ranges`. Starts reading the first sstables.
     pub(super) fn new(
         store: Arc<TableStore>,
         sstables: Vec<SSTableEntry>,
@@ -338,7 +338,7 @@ pub struct Part {
     runs: Vec<Run>,
     /// Whether batches are runs of columns: the table is columnar.
     columnar: bool,
-    /// The columns read.
+    /// The fields read.
     needed: Arc<[bool]>,
     /// The last batch: pointers to its rows, or to the columns of a run of `run_len` rows, as
     /// `jit::Batch` lists them.
@@ -346,7 +346,7 @@ pub struct Part {
     run_len: usize,
     /// How many rows the last batch has, less a run's tombstones.
     live: usize,
-    /// The short runs copied out for a batch of columns: each column's fields, and as many deleted
+    /// The short runs copied out for a batch of columns: each field's values, and as many deleted
     /// flags, all unset.
     gathered: Vec<Vec<u8>>,
     gathered_deleted: Vec<u8>,

@@ -18,49 +18,48 @@ pub(super) struct Inputs<'a> {
     pub parameters: &'a [Option<Value>],
 }
 
-/// Computes `expr`, from `inputs`. `NULL` if an input it reads is. Fails as compiled code does (see
+/// Computes `expr`, from `inputs`; `None` if it's `NULL`. Fails as compiled code does (see
 /// `Function::of`).
 pub(super) fn evaluate(
     expr: &Expr,
     inputs: Inputs,
     bodies: &Bodies,
 ) -> Result<Option<Value>, EvaluationError> {
-    let value = match expr {
-        Expr::Input(input) => {
-            return Ok(match *input {
-                Input::Key(i) => inputs.keys[i].clone(),
-                Input::Slot(k) => inputs.slots[k].clone(),
-                Input::Parameter(i) => inputs.parameters[i].clone(),
-                Input::Column(_) => unreachable!("a row's values are compiled"),
-            });
-        }
-        Expr::Constant(value) => value.clone(),
+    Ok(match expr {
+        Expr::Input(Input::Key(i)) => inputs.keys[*i].clone(),
+        Expr::Input(Input::Slot(k)) => inputs.slots[*k].clone(),
+        Expr::Input(Input::Parameter(i)) => inputs.parameters[*i].clone(),
+        Expr::Input(Input::Column(_)) => unreachable!("a row's values are compiled"),
+        Expr::Constant(value) => Some(value.clone()),
+        Expr::Null(_) => None,
         Expr::Call { function, arguments, signature } => {
-            let mut values = Vec::with_capacity(arguments.len());
-            for argument in arguments {
-                match evaluate(argument, inputs, bodies)? {
-                    Some(value) => values.push(value),
-                    None => return Ok(None),
+            let arguments = arguments
+                .iter()
+                .map(|argument| evaluate(argument, inputs, bodies))
+                .collect::<Result<Vec<_>, _>>()?;
+            match bodies.get(function, signature) {
+                Some(body) => {
+                    evaluate(body, Inputs { parameters: &arguments, ..Inputs::default() }, bodies)?
+                }
+                None => {
+                    functions::native_of(function, signature).of_nullable(signature, &arguments)?
                 }
             }
-            if let Some(body) = bodies.get(function, signature) {
-                let values: Vec<Option<Value>> = values.into_iter().map(Some).collect();
-                return evaluate(body, Inputs { parameters: &values, ..Inputs::default() }, bodies);
-            }
-            functions::native_of(function, signature).of(signature, &values)?
         }
-    };
-    Ok(Some(value))
+    })
 }
 
-/// Computes `expr`, a constant, as `written`.
+/// Computes `expr`, a constant, as `written`; `None` if it's `NULL`.
 ///
 /// # Errors
 /// If computing it fails, naming `written`.
-pub(super) fn constant(expr: &Expr, written: &str, bodies: &Bodies) -> Result<Value, ExecuteError> {
-    let value = evaluate(expr, Inputs::default(), bodies)
-        .map_err(|e| ExecuteError::evaluation(e, format!("{written}: {e}")))?;
-    Ok(value.expect("a constant isn't NULL"))
+pub(super) fn constant(
+    expr: &Expr,
+    written: &str,
+    bodies: &Bodies,
+) -> Result<Option<Value>, ExecuteError> {
+    evaluate(expr, Inputs::default(), bodies)
+        .map_err(|e| ExecuteError::evaluation(e, format!("{written}: {e}")))
 }
 
 /// Replaces each constant part of `expr`, written as `written`, with its value, computed once per
@@ -70,8 +69,13 @@ pub(super) fn constant(expr: &Expr, written: &str, bodies: &Bodies) -> Result<Va
 /// If computing one fails, naming `written`.
 pub(super) fn fold(expr: &Expr, written: &str, bodies: &Bodies) -> Result<Expr, ExecuteError> {
     Ok(match expr {
-        Expr::Constant(_) | Expr::Input(_) => expr.clone(),
-        _ if expr.is_constant() => Expr::Constant(constant(expr, written, bodies)?),
+        Expr::Constant(_) | Expr::Null(_) | Expr::Input(_) => expr.clone(),
+        Expr::Call { signature, .. } if expr.is_constant() => {
+            match constant(expr, written, bodies)? {
+                Some(value) => Expr::Constant(value),
+                None => Expr::Null(signature.result),
+            }
+        }
         Expr::Call { function, arguments, signature } => Expr::Call {
             function: function.clone(),
             arguments: arguments
@@ -102,7 +106,7 @@ pub(super) fn bodies<'e>(
 /// Adds to `bodies` those `expr` calls that it doesn't have yet (see `bodies`).
 fn add_bodies(expr: &Expr, functions: &Functions, bodies: &mut Bodies) -> Result<(), ExecuteError> {
     match expr {
-        Expr::Constant(_) | Expr::Input(_) => {}
+        Expr::Constant(_) | Expr::Null(_) | Expr::Input(_) => {}
         Expr::Call { function, arguments, signature } => {
             for argument in arguments {
                 add_bodies(argument, functions, bodies)?;

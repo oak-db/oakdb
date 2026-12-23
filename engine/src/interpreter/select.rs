@@ -13,8 +13,8 @@ use crate::functions::Bodies;
 use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{ColumnRange, Key, MergedScan, Ranges};
-use api::engine::v1 as proto;
+use crate::storage::{ColumnRange, Key, MergedScan, Ranges, TableSchema};
+use api::engine::v1::{self as proto, ErrorCode};
 use language::functions::Functions;
 use language::typed;
 use proto::StatementResult;
@@ -80,7 +80,7 @@ pub(super) fn explain(
     functions: &Functions,
 ) -> Result<String, ExecuteError> {
     let plan = Plan::new(table_state, select, functions)?;
-    let query = plan.query(table_state.layout(), table_state.is_columnar());
+    let query = plan.query(functions, table_state.layout(), table_state.is_columnar());
     // As in `RowScan::start`, off the async worker.
     tokio::task::block_in_place(|| jit::assembly(&query))
         .map_err(|cause| ExecuteError::internal("compile", cause))
@@ -146,7 +146,7 @@ impl RowScan {
     ) -> Result<Self, ExecuteError> {
         let mut profile = Profile::default();
         let plan = Plan::new(table_state, select, functions)?;
-        let query = plan.query(table_state.layout(), table_state.is_columnar());
+        let query = plan.query(functions, table_state.layout(), table_state.is_columnar());
 
         // Started first, so its first sstables are read while the query compiles.
         let starting = Instant::now();
@@ -250,6 +250,8 @@ struct Plan {
     types: Vec<DataType>,
     /// The table's row fields.
     fields: Vec<Field>,
+    /// Which of them is each column's flag.
+    null_flags: Vec<Option<usize>>,
     filter: Option<jit::Expr>,
     /// What `filter` can let through, which is all the scan reads.
     ranges: Ranges,
@@ -293,6 +295,7 @@ impl Plan {
         let limit = select.limit.as_ref().map(|limit| (group::row(&limit.expr), &limit.written));
 
         let slots = slots.slots;
+        check_grouped(&keys, &slots, table_state.schema(), functions)?;
         let kept = slots.iter().filter_map(|slot| slot.kept.as_ref());
         let read =
             planned.iter().flat_map(|(value, conditions, _)| [value].into_iter().chain(conditions));
@@ -342,18 +345,21 @@ impl Plan {
             (jit::Output::Rows(values), None)
         };
         let limit = match &limit {
-            Some((rows, written)) => {
-                let Value::U64(rows) = eval::constant(rows, written, &bodies)? else {
-                    unreachable!("a LIMIT is typed as a U64");
-                };
-                usize::try_from(rows).unwrap_or(usize::MAX)
-            }
+            Some((rows, written)) => match eval::constant(rows, written, &bodies)? {
+                Some(Value::U64(rows)) => usize::try_from(rows).unwrap_or(usize::MAX),
+                Some(_) => unreachable!("a LIMIT is typed as a U64"),
+                None => {
+                    let message = format!("{written}: a LIMIT can't be NULL");
+                    return Err(ExecuteError::new(ErrorCode::Invalid, message));
+                }
+            },
             None => usize::MAX,
         };
         // Clients ask for no rows to learn a table's columns, which shouldn't read any sstable.
         let ranges = if limit == 0 { Ranges::empty(types.len()) } else { ranges };
         Ok(Plan {
             fields: layout::fields(schema),
+            null_flags: layout::null_flags(schema),
             types,
             filter,
             ranges,
@@ -366,16 +372,24 @@ impl Plan {
         })
     }
 
-    /// The query over rows laid out as `input`, or over runs of columns if `columnar`.
-    fn query<'a>(&'a self, input: &'a Layout, columnar: bool) -> jit::Query<'a> {
+    /// The query, calling `functions`, over rows laid out as `input`, or over runs of columns if
+    /// `columnar`.
+    fn query<'a>(
+        &'a self,
+        functions: &'a Functions,
+        input: &'a Layout,
+        columnar: bool,
+    ) -> jit::Query<'a> {
         jit::Query {
             types: &self.types,
             fields: &self.fields,
+            null_flags: &self.null_flags,
             input,
             columnar,
             filter: self.filter.as_ref(),
             output: &self.output,
             bodies: &self.bodies,
+            functions,
         }
     }
 }
@@ -411,6 +425,36 @@ fn fold_all(
     exprs.iter().map(|expr| eval::fold(expr, written, bodies)).collect()
 }
 
+/// Checks that no group key of `keys`, nor argument of an aggregate of `slots`, can be `NULL`, in a
+/// table of `schema`: groups can't keep one yet.
+///
+/// # Errors
+/// If one can.
+fn check_grouped(
+    keys: &[jit::Expr],
+    slots: &[Slot],
+    schema: &TableSchema,
+    functions: &Functions,
+) -> Result<(), ExecuteError> {
+    let nullable = |input: &jit::Input| match input {
+        jit::Input::Column(c) => schema.columns()[*c].nullable,
+        _ => false,
+    };
+    let unsupported = |what: &str| {
+        let message = format!("{what} a value that can be NULL isn't supported yet");
+        Err(ExecuteError::new(ErrorCode::Invalid, message))
+    };
+    if keys.iter().any(|key| key.can_be_null(functions, &nullable)) {
+        return unsupported("GROUP BY of");
+    }
+    for Slot { aggregate, .. } in slots {
+        if aggregate.arguments.iter().any(|value| value.can_be_null(functions, &nullable)) {
+            return unsupported(&format!("{} of", aggregate.function));
+        }
+    }
+    Ok(())
+}
+
 /// `slot` with its constant parts computed: its arguments, and a kept one's `START`, `STEP`,
 /// `MERGE` and `EMPTY`.
 ///
@@ -426,7 +470,7 @@ fn compiled_slot(slot: &Slot, bodies: &Bodies) -> Result<Slot, ExecuteError> {
         return Ok(Slot { aggregate, kept: None });
     };
     let empty = match &kept.empty {
-        Some(empty) => Some(jit::Expr::Constant(eval::constant(empty, name, bodies)?)),
+        Some(empty) => Some(eval::fold(empty, name, bodies)?),
         None => None,
     };
     let merge = kept.merge.as_ref().map(|merge| eval::fold(merge, name, bodies)).transpose()?;

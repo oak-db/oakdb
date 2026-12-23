@@ -58,6 +58,7 @@ impl From<language::Error<'_>> for ExecuteError {
             ErrorKind::FunctionAlreadyExists => ErrorCode::FunctionAlreadyExists,
             ErrorKind::ColumnNotFound => ErrorCode::ColumnNotFound,
             ErrorKind::ColumnMismatch => ErrorCode::ColumnMismatch,
+            ErrorKind::ColumnNotNullable => ErrorCode::ColumnNotNullable,
             ErrorKind::TypeMismatch => ErrorCode::TypeMismatch,
             ErrorKind::OutOfRange => ErrorCode::OutOfRange,
             ErrorKind::Invalid => ErrorCode::Invalid,

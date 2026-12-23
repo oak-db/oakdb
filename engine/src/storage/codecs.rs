@@ -6,6 +6,7 @@
 
 use super::{Codec, TableSchema};
 use crate::jit::layout::{self, Field, Place};
+use std::iter::repeat;
 use std::mem::size_of;
 
 /// Where rows on disk, structs of some size, hold a column. A columnar sstable's section is rows of
@@ -31,20 +32,16 @@ impl StoredColumn {
     }
 }
 
-/// Each column of a table of `schema`, stored at `offset(column)` in its rows, with its `codecs`.
+/// Each field of a table of `schema`, stored at `offset(field)` in its rows: a column's with its
+/// `codecs`, and a flag's bit-packed, where it has a section of its own.
 pub(super) fn stored_columns(
     schema: &TableSchema,
     codecs: &[Vec<Codec>],
     offset: impl Fn(usize) -> usize,
 ) -> Vec<StoredColumn> {
+    let codecs = codecs.iter().cloned().chain(repeat(vec![Codec::Bitpack]));
     let fields = layout::fields(schema).into_iter().zip(codecs).enumerate();
-    fields
-        .map(|(c, (field, codecs))| StoredColumn {
-            offset: offset(c),
-            field,
-            codecs: codecs.clone(),
-        })
-        .collect()
+    fields.map(|(f, (field, codecs))| StoredColumn { offset: offset(f), field, codecs }).collect()
 }
 
 /// Encodes the values of `columns` in `rows` (structs of `size` bytes) with their transforms, and

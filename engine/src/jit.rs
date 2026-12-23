@@ -73,7 +73,7 @@ pub use rows::{RowQuery, Rows};
 use crate::functions::Bodies;
 use crate::row::DataType;
 use ir::Module;
-use language::functions::Signature;
+use language::functions::{Functions, Signature};
 use layout::Layout;
 use llvm_sys::support::LLVMParseCommandLineOptions;
 use llvm_sys::target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget};
@@ -85,8 +85,10 @@ use std::sync::{Arc, Once};
 pub struct Query<'a> {
     /// The type of every column in the batch.
     pub types: &'a [DataType],
-    /// How each column's field holds its value.
+    /// How each of a row's fields holds its value (see `layout::fields`).
     pub fields: &'a [layout::Field],
+    /// Which field is each column's flag (see `layout::null_flags`).
+    pub null_flags: &'a [Option<usize>],
     /// How each row a batch points to is laid out.
     pub input: &'a Layout,
     /// Whether batches are columns (a columnar scan) rather than rows.
@@ -97,15 +99,18 @@ pub struct Query<'a> {
     pub output: &'a Output,
     /// The bodies of the functions the values call that have one.
     pub bodies: &'a Bodies,
+    /// The functions they call.
+    pub functions: &'a Functions,
 }
 
 impl Query<'_> {
-    /// Which of the table's columns the compiled query reads: a scan needs to provide no others.
+    /// Which of a row's fields the compiled query reads: a scan needs to provide no others.
     #[must_use]
     pub fn reads(&self) -> Vec<bool> {
-        let mut read = vec![false; self.types.len()];
+        let mut read = vec![false; self.fields.len()];
+        let mut mark = |value| expr::mark_fields(value, self.null_flags, &mut read);
         if let Some(filter) = self.filter {
-            expr::mark_columns(filter, &mut read);
+            mark(filter);
         }
         let (values, slots): (&[Expr], &[Slot]) = match self.output {
             Output::Rows(values) => (values, &[]),
@@ -113,15 +118,24 @@ impl Query<'_> {
             Output::Groups { keys, slots } => (keys, slots),
         };
         for value in values {
-            expr::mark_columns(value, &mut read);
+            mark(value);
         }
         // A kept slot's START and STEP read only what its arguments do.
         for slot in slots {
             for argument in &slot.aggregate.arguments {
-                expr::mark_columns(argument, &mut read);
+                mark(argument);
             }
         }
         read
+    }
+
+    /// Which field of an output row is the flag of each of `values`, for those that can be `NULL`.
+    fn output_flags(&self, values: &[Expr]) -> Vec<Option<usize>> {
+        let nullable = |input: &Input| match input {
+            Input::Column(c) => self.null_flags[*c].is_some(),
+            _ => false,
+        };
+        layout::flags_after(values.iter().map(|value| value.can_be_null(self.functions, &nullable)))
     }
 }
 
@@ -168,7 +182,8 @@ pub fn compile(query: &Query) -> Result<CompiledQuery, String> {
     let (compiled, key_layout) = Compiled::new(query)?;
     Ok(match query.output {
         Output::Rows(exprs) => {
-            CompiledQuery::Rows(Arc::new(RowQuery::new(compiled, exprs, query.types)))
+            let null_flags = query.output_flags(exprs);
+            CompiledQuery::Rows(Arc::new(RowQuery::new(compiled, exprs, query.types, null_flags)))
         }
         Output::OneGroup(slots) => CompiledQuery::Aggregates(Arc::new(AggregateQuery::new(
             compiled,

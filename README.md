@@ -120,6 +120,16 @@ CREATE TABLE readings (
 ) KEY (sensor, ts) COLUMNAR COMPRESS ZSTD(9);
 ```
 
+A column can hold `NULL` only if it's declared `NULLABLE`, right after its type.
+
+```sql
+CREATE TABLE weather (ts TIME(ms), station TEXT(8), rain f64 NULLABLE) KEY (station, ts);
+
+INSERT INTO weather (ts, station) VALUES (date('2024-01-15 09:30:00'), 'Lisbon');
+
+SELECT station, ts FROM weather WHERE rain IS NULL;
+```
+
 You can add functions and aggregates while the engine runs. They last until it stops:
 
 ```sql

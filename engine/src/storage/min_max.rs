@@ -20,8 +20,9 @@ pub(super) struct MinMax {
     max: Bound,
 }
 
-/// The min and max of each column of `entries`, in a table of `schema`. A column has none if it
-/// holds no value, as a non-key column of an sstable of only tombstones.
+/// The min and max of each column of `entries`, in a table of `schema`. `NULL`s don't
+/// count, as no range has one. A column has none if it holds no value, as a non-key column of an
+/// sstable of only tombstones.
 pub(super) fn of(entries: &[Entry], schema: &TableSchema) -> Vec<Option<MinMax>> {
     let mut found: Vec<Option<(ValueRef, ValueRef)>> = vec![None; schema.columns().len()];
     let mut add = |c: usize, value| {
@@ -36,7 +37,9 @@ pub(super) fn of(entries: &[Entry], schema: &TableSchema) -> Vec<Option<MinMax>>
         match record {
             Record::Present(row) => {
                 for (c, value) in row.0.iter().enumerate() {
-                    add(c, value.as_ref());
+                    if let Some(value) = value {
+                        add(c, value.as_ref());
+                    }
                 }
             }
             Record::Tombstone => {

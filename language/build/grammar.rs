@@ -38,7 +38,8 @@
 //!                        | CREATE TABLE Identifier ( ColumnDefList ) KEY ( ColumnList ) StorageClause CompressClause ;
 //! StorageClause        ::= [ TABULAR | COLUMNAR ]
 //! ColumnDefList        ::= ColumnDef | ColumnDefList , ColumnDef
-//! ColumnDef            ::= Identifier ColumnType CodecClause ColumnCompressClause
+//! ColumnDef            ::= Identifier ColumnType NullableClause CodecClause ColumnCompressClause
+//! NullableClause       ::= [ NULLABLE ]
 //! CodecClause          ::= [ CODEC ( CodecList ) ]
 //! CodecList            ::= Transforms | Transforms , PackerName | PackerName
 //! Transforms           ::= TransformName | Transforms , TransformName
@@ -92,6 +93,7 @@
 //! Conjunction          ::= Negation | Conjunction AND Negation
 //! Negation             ::= Comparison | NOT Negation
 //! Comparison           ::= Bitwise | Bitwise CompareOp Bitwise
+//!                        | Bitwise IS NULL | Bitwise IS NOT NULL
 //! CompareOp            ::= < | <= | > | >= | = | !=
 //! Bitwise              ::= Sum | Bitwise & Sum | Bitwise '|' Sum | Bitwise # Sum
 //!                        | Bitwise << Sum | Bitwise >> Sum
@@ -100,7 +102,7 @@
 //! Unary                ::= Power | - Unary   -- -2 ^ 2 is -(2 ^ 2), as in math
 //! Power                ::= Factor | Factor ^ Unary
 //! Factor               ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral
-//!                        | HexLiteral | StringLiteral | TRUE | FALSE
+//!                        | HexLiteral | StringLiteral | TRUE | FALSE | NULL
 //!                        | Identifier                    -- a column
 //!                        | FunctionName ( Arguments )    -- a function
 //!                        | FunctionName :: < TypeList > ( Arguments )
@@ -122,7 +124,7 @@
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
-//!                        | KEY | INLINE | ASC | DESC
+//!                        | KEY | INLINE | NULLABLE | ASC | DESC | IS
 //!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | RLE | BITPACK | DICTIONARY
 //!                        | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
@@ -281,8 +283,16 @@ pub(super) fn productions() -> Vec<Production> {
         rule(ColumnDefList, [NT(ColumnDefList), T(Comma), NT(ColumnDef)]),
         rule(
             ColumnDef,
-            [NT(Identifier), NT(ColumnType), NT(CodecClause), NT(ColumnCompressClause)],
+            [
+                NT(Identifier),
+                NT(ColumnType),
+                NT(NullableClause),
+                NT(CodecClause),
+                NT(ColumnCompressClause),
+            ],
         ),
+        rule(NullableClause, []),
+        rule(NullableClause, [T(Nullable)]),
         rule(CodecClause, []),
         rule(CodecClause, [T(Codec), T(LParen), NT(CodecList), T(RParen)]),
         rule(CodecList, [NT(Transforms)]),
@@ -415,6 +425,8 @@ pub(super) fn productions() -> Vec<Production> {
         rule(Negation, [T(Not), NT(Negation)]),
         rule(Comparison, [NT(Bitwise)]),
         rule(Comparison, [NT(Bitwise), NT(CompareOp), NT(Bitwise)]),
+        rule(Comparison, [NT(Bitwise), T(Is), T(Null)]),
+        rule(Comparison, [NT(Bitwise), T(Is), T(Not), T(Null)]),
         rule(CompareOp, [T(Less)]),
         rule(CompareOp, [T(LessEqual)]),
         rule(CompareOp, [T(Greater)]),
@@ -446,6 +458,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(Factor, [T(StringLiteral)]),
         rule(Factor, [T(True)]),
         rule(Factor, [T(False)]),
+        rule(Factor, [T(Null)]),
         rule(Factor, [NT(Identifier)]),
         rule(Factor, [NT(FunctionName), T(LParen), NT(Arguments), T(RParen)]),
         rule(

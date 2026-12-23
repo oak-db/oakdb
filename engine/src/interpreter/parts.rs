@@ -225,15 +225,15 @@ impl Output {
             match self {
                 Output::Rows { rows, batches, remaining } => {
                     for row in rows.rows().take(*remaining) {
-                        batches.push(row.values().map(Some));
+                        batches.push(row.values());
                         *remaining -= 1;
                     }
                 }
                 Output::Sorted { rows, sorter } => {
                     let visible = sorter.columns();
                     for row in rows.rows() {
-                        let keys = row.values().skip(visible).map(|key| Some(Value::from(key)));
-                        sorter.push(keys, row.values().take(visible).map(Some));
+                        let keys = row.values().skip(visible).map(|key| key.map(Value::from));
+                        sorter.push(keys, row.values().take(visible));
                     }
                 }
                 Output::Aggregates(_) => {}

@@ -8,11 +8,12 @@ use crate::functions::{self, Bodies};
 use crate::jit::Expr;
 use crate::jit::Input;
 use crate::row::{DataType, INLINE_LEN, Value};
-use language::functions::Signature;
+use language::functions::{Functions, Signature};
+use language::typed::call_can_be_null;
 use llvm_sys::core::{
     LLVMAddFunction, LLVMAddIncoming, LLVMAppendBasicBlockInContext, LLVMBuildBr, LLVMBuildCondBr,
     LLVMBuildPhi, LLVMBuildRet, LLVMConstNull, LLVMGetBasicBlockParent, LLVMGetInsertBlock,
-    LLVMGetNamedFunction, LLVMGetParam, LLVMPositionBuilderAtEnd, LLVMSetLinkage,
+    LLVMGetNamedFunction, LLVMGetParam, LLVMGetUndef, LLVMPositionBuilderAtEnd, LLVMSetLinkage,
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use llvm_sys::{LLVMIntPredicate, LLVMLinkage};
@@ -22,17 +23,21 @@ use std::ffi::CString;
 pub(crate) struct RowContext<'a> {
     pub ir: &'a Ir,
     pub column_types: &'a [DataType],
-    /// How each column's field holds its value.
+    /// How each of a row's fields holds its value (see `layout::fields`).
     pub fields: &'a [Field],
+    /// Which field is each column's flag (see `layout::null_flags`).
+    pub null_flags: &'a [Option<usize>],
     pub access: RowAccess,
     /// Where computing the row's values raises its errors.
     pub errors: &'a Errors,
     /// In a `STEP`, each slot's value before the row, which `Slot(k)` reads.
     pub slots: &'a [LLVMValueRef],
     /// In a function's body, its parameters, which `Parameter(i)` reads.
-    pub parameters: &'a [LLVMValueRef],
+    pub parameters: &'a [Emitted],
     /// The bodies of the functions the values call that have one.
     pub bodies: &'a Bodies,
+    /// The functions they call.
+    pub functions: &'a Functions,
     /// The loop's `Arena`.
     pub arena: LLVMValueRef,
 }
@@ -40,37 +45,71 @@ pub(crate) struct RowContext<'a> {
 /// Where a row's fields are.
 #[derive(Clone)]
 pub(crate) enum RowAccess {
-    /// In a `struct row`, one field per column, at `row`.
+    /// In a `struct row`, at `row`.
     Struct { row_type: LLVMTypeRef, row: LLVMValueRef },
-    /// In column arrays: `bases[c][i]`.
+    /// In an array per field: `bases[f][i]`.
     Columns { bases: Vec<LLVMValueRef>, i: LLVMValueRef },
 }
 
 impl RowContext<'_> {
-    /// Emits the address of column `c`'s field: `&row->c`, or `&c[i]`.
-    pub unsafe fn address(&self, c: usize) -> LLVMValueRef {
+    /// Emits the address of field `f`: `&row->f`, or `&f[i]`.
+    pub unsafe fn address(&self, f: usize) -> LLVMValueRef {
         unsafe {
             match &self.access {
-                RowAccess::Struct { row_type, row } => self.ir.struct_field(*row_type, *row, c),
+                RowAccess::Struct { row_type, row } => self.ir.struct_field(*row_type, *row, f),
                 RowAccess::Columns { bases, i } => {
-                    self.ir.gep(layout::field_type(self.ir, self.fields[c]), bases[c], *i)
+                    self.ir.gep(layout::field_type(self.ir, self.fields[f]), bases[f], *i)
                 }
             }
         }
     }
 
-    /// Emits the load of column `c`'s field. Not for an inline `TEXT` or `BLOB`, which is read in
-    /// place through `address`.
-    pub unsafe fn load(&self, c: usize) -> LLVMValueRef {
-        debug_assert!(!self.fields[c].is_inline_bytes(), "an inline TEXT or BLOB is read in place");
-        unsafe { self.ir.load(layout::field_type(self.ir, self.fields[c]), self.address(c)) }
+    /// Emits the load of field `f`. Not for an inline `TEXT` or `BLOB`, which is read in place
+    /// through `address`.
+    pub unsafe fn load(&self, f: usize) -> LLVMValueRef {
+        debug_assert!(!self.fields[f].is_inline_bytes(), "an inline TEXT or BLOB is read in place");
+        unsafe { self.ir.load(layout::field_type(self.ir, self.fields[f]), self.address(f)) }
+    }
+
+    /// Emits whether column `c` is `NULL`, an `i1`; `None` if it isn't nullable.
+    unsafe fn emit_null(&self, c: usize) -> Option<LLVMValueRef> {
+        let flag = self.null_flags[c]?;
+        Some(unsafe { self.ir.is_true(self.load(flag)) })
+    }
+}
+
+/// A value, emitted for the row the loop is on.
+#[derive(Clone, Copy)]
+pub(crate) struct Emitted {
+    /// As the `layout::field_type` of its type's `Field::of`. If it's `NULL`, some value of its
+    /// type, which is computed with all the same.
+    pub value: LLVMValueRef,
+    /// Whether it's `NULL`, an `i1`; `None` if it can't be.
+    pub null: Option<LLVMValueRef>,
+}
+
+impl Emitted {
+    /// `value`, which can't be `NULL`.
+    pub fn present(value: LLVMValueRef) -> Self {
+        Emitted { value, null: None }
+    }
+
+    /// Its value, where one that can be `NULL` was refused before compiling.
+    ///
+    /// # Panics
+    /// If it can be `NULL`.
+    pub fn expect_present(self) -> LLVMValueRef {
+        assert!(self.null.is_none(), "a value that can be NULL is refused before compiling");
+        self.value
     }
 }
 
 /// An argument of a call, emitted for the row the loop is on.
 pub(crate) struct Argument<'a> {
     pub expr: &'a Expr,
+    /// As `Emitted`'s.
     pub value: LLVMValueRef,
+    pub null: Option<LLVMValueRef>,
 }
 
 impl Argument<'_> {
@@ -82,75 +121,66 @@ impl Argument<'_> {
 
 /// A value, compiled: emitted for the row the loop is on.
 pub(crate) trait Emit {
-    /// Emits the value for `row`, as the `layout::field_type` of its type's `Field::Value`.
-    unsafe fn emit(&self, row: &RowContext) -> LLVMValueRef;
-    /// Emits a `TEXT` or `BLOB` value for `row` as where its bytes start and how many they are.
-    unsafe fn emit_string(&self, row: &RowContext) -> (LLVMValueRef, LLVMValueRef);
+    /// Emits the value for `row`.
+    unsafe fn emit(&self, row: &RowContext) -> Emitted;
 }
 
 impl Emit for Expr {
-    unsafe fn emit(&self, row: &RowContext) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext) -> Emitted {
         let ir = row.ir;
         unsafe {
-            match self {
-                Expr::Input(Input::Column(c)) if row.fields[*c].is_inline_bytes() => {
-                    let (pointer, len) = self.emit_string(row);
-                    ir.string(pointer, len)
+            Emitted::present(match self {
+                Expr::Input(Input::Column(c)) => {
+                    let value = if row.fields[*c].is_inline_bytes() {
+                        // It starts with its length, a `u32` (see `row::INLINE_LEN`).
+                        let len = ir.load(ir.i32, row.address(*c));
+                        let at = ir.const_i64(INLINE_LEN as u64);
+                        let bytes = ir.gep(ir.i8, row.address(*c), at);
+                        ir.string(bytes, ir.extend(len, ir.i64, false))
+                    } else {
+                        row.load(*c)
+                    };
+                    return Emitted { value, null: row.emit_null(*c) };
                 }
-                Expr::Input(Input::Column(c)) => row.load(*c),
                 Expr::Input(Input::Slot(k)) => row.slots[*k],
-                Expr::Input(Input::Parameter(i)) => row.parameters[*i],
+                Expr::Input(Input::Parameter(i)) => return row.parameters[*i],
                 Expr::Input(Input::Key(_)) => {
                     unreachable!("a group's values are computed by eval")
                 }
-                Expr::Constant(Value::Text(_) | Value::Blob(_)) => {
-                    let (pointer, len) = self.emit_string(row);
-                    ir.string(pointer, len)
-                }
+                Expr::Constant(Value::Text(text)) => emit_constant_bytes(ir, text.as_bytes()),
+                Expr::Constant(Value::Blob(blob)) => emit_constant_bytes(ir, blob),
                 Expr::Constant(value) => ir.constant(value.as_ref()),
+                Expr::Null(data_type) => {
+                    let value = LLVMConstNull(ir.type_of(*data_type));
+                    return Emitted { value, null: Some(ir.const_int(ir.i1, 1)) };
+                }
                 Expr::Call { function, arguments, signature } => {
                     let arguments: Vec<Argument> = arguments
                         .iter()
-                        .map(|expr| Argument { expr, value: expr.emit(row) })
+                        .map(|expr| {
+                            let Emitted { value, null } = expr.emit(row);
+                            Argument { expr, value, null }
+                        })
                         .collect();
-                    match row.bodies.get(function, signature) {
+                    return match row.bodies.get(function, signature) {
                         Some(body) => emit_call(row, function, signature, body, &arguments),
                         None => functions::native_of(function, signature)
-                            .emit(row, signature, &arguments),
-                    }
+                            .emit_nullable(row, signature, &arguments),
+                    };
                 }
-            }
-        }
-    }
-
-    unsafe fn emit_string(&self, row: &RowContext) -> (LLVMValueRef, LLVMValueRef) {
-        let ir = row.ir;
-        unsafe {
-            match self {
-                // An inline TEXT or BLOB starts with its length, a `u32` (see `row::INLINE_LEN`).
-                Expr::Input(Input::Column(c)) if row.fields[*c].is_inline_bytes() => {
-                    let len = ir.load(ir.i32, row.address(*c));
-                    let bytes = ir.gep(ir.i8, row.address(*c), ir.const_i64(INLINE_LEN as u64));
-                    (bytes, ir.extend(len, ir.i64, false))
-                }
-                Expr::Constant(Value::Text(text)) => {
-                    (ir.constant_bytes(text.as_bytes()), ir.const_i64(text.len() as u64))
-                }
-                Expr::Constant(Value::Blob(blob)) => {
-                    (ir.constant_bytes(blob), ir.const_i64(blob.len() as u64))
-                }
-                // A TEXT or BLOB field is `{ ptr, len }`.
-                _ => {
-                    let field = self.emit(row);
-                    (ir.extract_value(field, 0), ir.extract_value(field, 1))
-                }
-            }
+            })
         }
     }
 }
 
+/// Emits a constant `TEXT` or `BLOB` of `bytes`.
+unsafe fn emit_constant_bytes(ir: &Ir, bytes: &[u8]) -> LLVMValueRef {
+    unsafe { ir.string(ir.constant_bytes(bytes), ir.const_i64(bytes.len() as u64)) }
+}
+
 /// Emits a computed TEXT or BLOB of at most `max` bytes: `write(dest)` emits the bytes and returns
-/// how many it wrote. Past the arena's limits, it raises `TooLarge` and is an empty string.
+/// how many it wrote. Past the arena's limits, it raises `TooLarge` and is an empty string, as it
+/// is where `row.errors` ignores errors: a `NULL` one takes no room.
 pub(crate) unsafe fn emit_computed(
     row: &RowContext,
     max: LLVMValueRef,
@@ -160,15 +190,18 @@ pub(crate) unsafe fn emit_computed(
     unsafe {
         let reserve = arena::arena_reserve as unsafe extern "C" fn(*mut Arena, u64) -> *mut u8;
         let params = [ir.pointer, ir.i64];
+        let ignored = row.errors.ignored;
+        let max = ignored.map_or(max, |null| ir.select(null, ir.const_i64(0), max));
         let dest = ir.call_native(reserve as usize, ir.pointer, &params, &[row.arena, max]);
         let over = ir.icmp(LLVMIntPredicate::LLVMIntEQ, dest, LLVMConstNull(ir.pointer));
         row.errors.raise(ir, EvaluationError::TooLarge, over);
+        let empty = ignored.map_or(over, |null| ir.or(over, null));
 
         let reserved = LLVMGetInsertBlock(ir.builder);
         let function = LLVMGetBasicBlockParent(reserved);
         let writing = LLVMAppendBasicBlockInContext(ir.context, function, c"write".as_ptr());
         let computed = LLVMAppendBasicBlockInContext(ir.context, function, c"computed".as_ptr());
-        LLVMBuildCondBr(ir.builder, over, computed, writing);
+        LLVMBuildCondBr(ir.builder, empty, computed, writing);
 
         LLVMPositionBuilderAtEnd(ir.builder, writing);
         let written = write(dest);
@@ -191,26 +224,34 @@ pub(crate) unsafe fn emit_computed(
 }
 
 /// Emits a call of the function `function` of `signature`, whose body is `body`, with `arguments`.
-/// The body is emitted once per module, as an internal function of the arguments, where to raise
-/// errors, and the arena, which LLVM inlines where it pays.
+/// The body is emitted once per module for each choice of which arguments can be `NULL`, as an
+/// internal function, which LLVM inlines where it pays. It takes the arguments, whether each that
+/// can be `NULL` is, where to raise errors, and the arena; and returns its value, or that and
+/// whether it's `NULL`, if it can be.
 unsafe fn emit_call(
     row: &RowContext,
     function: &str,
     signature: &Signature,
     body: &Expr,
     arguments: &[Argument],
-) -> LLVMValueRef {
+) -> Emitted {
     let ir = row.ir;
+    let nulls: Vec<bool> = arguments.iter().map(|argument| argument.null.is_some()).collect();
+    let can_be_null = call_can_be_null(function, signature, &nulls, row.functions);
     unsafe {
-        let field_type = |data_type| layout::field_type(ir, Field::of(data_type));
         let parameters: Vec<LLVMTypeRef> = signature
             .parameters
             .iter()
-            .map(|p| field_type(p.data_type))
+            .map(|p| ir.type_of(p.data_type))
+            .chain(nulls.iter().filter(|&&null| null).map(|_| ir.i1))
             .chain([ir.pointer, ir.pointer])
             .collect();
-        let function_type = ir.function_type(field_type(signature.result), &parameters);
-        let name = CString::new(format!("{function}{signature:?}")).expect("a name has no NUL");
+        let value_type = ir.type_of(signature.result);
+        let result_type =
+            if can_be_null { ir.struct_type(&[value_type, ir.i1]) } else { value_type };
+        let function_type = ir.function_type(result_type, &parameters);
+        let name = CString::new(format!("{function}{signature:?}{nulls:?}"));
+        let name = name.expect("a name has no NUL");
         let mut callee = LLVMGetNamedFunction(ir.module, name.as_ptr());
         if callee.is_null() {
             callee = LLVMAddFunction(ir.module, name.as_ptr(), function_type);
@@ -221,24 +262,51 @@ unsafe fn emit_call(
                 ir.builder,
                 LLVMAppendBasicBlockInContext(ir.context, callee, c"entry".as_ptr()),
             );
-            let n = u32::try_from(signature.parameters.len()).expect("a function has few");
-            let values: Vec<LLVMValueRef> = (0..n).map(|i| LLVMGetParam(callee, i)).collect();
-            let errors = Errors { flags: LLVMGetParam(callee, n) };
+            let count = u32::try_from(parameters.len()).expect("a function has few parameters");
+            let given: Vec<LLVMValueRef> = (0..count).map(|i| LLVMGetParam(callee, i)).collect();
+            let (values, rest) = given.split_at(nulls.len());
+            let (flags, rest) = rest.split_at(rest.len() - 2);
+            let mut flags = flags.iter().copied();
+            let parameters: Vec<Emitted> = values
+                .iter()
+                .zip(&nulls)
+                .map(|(&value, &null)| Emitted {
+                    value,
+                    null: if null { flags.next() } else { None },
+                })
+                .collect();
+            let errors = Errors { flags: rest[0], ignored: None };
             let in_body = RowContext {
                 access: row.access.clone(),
                 errors: &errors,
                 slots: &[],
-                parameters: &values,
-                arena: LLVMGetParam(callee, n + 1),
+                parameters: &parameters,
+                arena: rest[1],
                 ..*row
             };
-            LLVMBuildRet(ir.builder, body.emit(&in_body));
+            let result = body.emit(&in_body);
+            LLVMBuildRet(
+                ir.builder,
+                if can_be_null {
+                    let null = result.null.unwrap_or(ir.const_int(ir.i1, 0));
+                    let with_value = ir.insert_value(LLVMGetUndef(result_type), result.value, 0);
+                    ir.insert_value(with_value, null, 1)
+                } else {
+                    result.expect_present()
+                },
+            );
             LLVMPositionBuilderAtEnd(ir.builder, calling);
         }
-        let mut values: Vec<LLVMValueRef> =
+        let mut given: Vec<LLVMValueRef> =
             arguments.iter().map(|argument| argument.value).collect();
-        values.extend([row.errors.flags, row.arena]);
-        ir.call(function_type, callee, &values)
+        given.extend(arguments.iter().filter_map(|argument| argument.null));
+        given.extend([row.errors.flags, row.arena]);
+        let result = ir.call(function_type, callee, &given);
+        if can_be_null {
+            Emitted { value: ir.extract_value(result, 0), null: Some(ir.extract_value(result, 1)) }
+        } else {
+            Emitted::present(result)
+        }
     }
 }
 
@@ -251,22 +319,29 @@ pub(super) fn value_types(exprs: &[Expr], column_types: &[DataType]) -> Vec<Data
 pub(super) fn column_type(expr: &Expr, types: &[DataType]) -> DataType {
     match expr {
         Expr::Constant(value) => value.data_type(),
+        Expr::Null(data_type) => *data_type,
         Expr::Call { signature, .. } => signature.result,
         Expr::Input(Input::Column(c)) => types[*c],
         Expr::Input(_) => unreachable!("only a row's value is typed by its columns"),
     }
 }
 
-/// Marks in `read` the columns `expr` is computed from.
-pub(super) fn mark_columns(expr: &Expr, read: &mut [bool]) {
+/// Marks in `read` the fields `expr` is computed from: its columns', and their flags, as
+/// `null_flags` says.
+pub(super) fn mark_fields(expr: &Expr, null_flags: &[Option<usize>], read: &mut [bool]) {
     match expr {
         Expr::Call { arguments, .. } => {
             for argument in arguments {
-                mark_columns(argument, read);
+                mark_fields(argument, null_flags, read);
             }
         }
-        Expr::Input(Input::Column(c)) => read[*c] = true,
-        Expr::Constant(_) | Expr::Input(_) => {}
+        Expr::Input(Input::Column(c)) => {
+            read[*c] = true;
+            if let Some(flag) = null_flags[*c] {
+                read[flag] = true;
+            }
+        }
+        Expr::Constant(_) | Expr::Null(_) | Expr::Input(_) => {}
     }
 }
 
@@ -294,6 +369,8 @@ fn flag(error: EvaluationError) -> u64 {
 /// the caller's local, which it's handed.
 pub(crate) struct Errors {
     flags: LLVMValueRef,
+    /// Where it's true, an `i1`, errors aren't raised.
+    ignored: Option<LLVMValueRef>,
 }
 
 impl Errors {
@@ -302,13 +379,20 @@ impl Errors {
         unsafe {
             let flags = ir.alloca(ir.i64, c"errors");
             ir.store_local(ir.const_i64(0), flags);
-            Errors { flags }
+            Errors { flags, ignored: None }
         }
     }
 
-    /// Emits `if (failed) errors |= error`, for the `i1` `failed`.
+    /// These, but ignoring any raised where `null`, an `i1`: for computing a value that's `NULL`
+    /// there.
+    pub fn unless(&self, null: LLVMValueRef) -> Self {
+        Errors { flags: self.flags, ignored: Some(null) }
+    }
+
+    /// Emits `if (failed && !ignored) errors |= error`, for the `i1` `failed`.
     pub unsafe fn raise(&self, ir: &Ir, error: EvaluationError, failed: LLVMValueRef) {
         unsafe {
+            let failed = self.ignored.map_or(failed, |ignored| ir.and(failed, ir.not(ignored)));
             let raised = ir.select(failed, ir.const_i64(flag(error)), ir.const_i64(0));
             let flags = ir.load_local(ir.i64, self.flags);
             ir.store_local(ir.or(flags, raised), self.flags);
