@@ -9,9 +9,10 @@ use super::parts::{Output, Parts, Query};
 use super::profile::{self, Profile};
 use super::ranges;
 use super::tables::Tables;
+use super::window::{Gathered, Lag, MAX_OFFSET, Source, Window};
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
-use crate::jit::layout::{Field, Layout};
+use crate::jit::layout::{Field, Layout, Place};
 use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
 use crate::storage::{ColumnRange, Key, Ranges, Scan};
@@ -79,10 +80,15 @@ pub(super) fn explain(
 ) -> Result<String, ExecuteError> {
     let tables = Tables::of(select, context);
     let plan = Plan::new(&tables, select, &context.functions)?;
-    let query = plan.query(&context.functions, tables.layout());
     // As in `RowScan::start`, off the async worker.
-    tokio::task::block_in_place(|| jit::assembly(&query))
-        .map_err(|cause| ExecuteError::internal("compile", cause))
+    let assembly = tokio::task::block_in_place(|| {
+        let query = jit::assembly(&plan.query(&context.functions, tables.layout()))?;
+        Ok(match plan.gather_query(&context.functions, tables.layout()) {
+            Some(gather) => jit::assembly(&gather)? + "\n" + &query,
+            None => query,
+        })
+    });
+    assembly.map_err(|cause: String| ExecuteError::internal("compile", cause))
 }
 
 /// Runs `select` as `stream_select` does, output included, but returns where its time went instead
@@ -144,11 +150,12 @@ impl RowScan {
         let tables = Tables::of(select, context);
         let plan = Plan::new(&tables, select, &context.functions)?;
         let query = plan.query(&context.functions, tables.layout());
+        let gather = plan.gather_query(&context.functions, tables.layout());
 
         // Started first, so its first sstables are read while the query compiles.
         let starting = Instant::now();
         let scan = tables
-            .scan(&query.reads(), &plan.ranges)
+            .scan(&gather.as_ref().unwrap_or(&query).reads(), &plan.ranges)
             .await
             .map_err(|e| ExecuteError::internal("select", e))?;
         profile.start = starting.elapsed();
@@ -156,8 +163,15 @@ impl RowScan {
         let compiling = Instant::now();
         // Compiling takes milliseconds of CPU, which would hold up the other requests on this async
         // worker.
-        let query = tokio::task::block_in_place(|| jit::compile(&query))
-            .map_err(|cause| ExecuteError::internal("compile", cause))?;
+        let (query, gather) = tokio::task::block_in_place(|| {
+            std::thread::scope(|threads| {
+                let gather = gather.as_ref().map(|gather| threads.spawn(|| jit::compile(gather)));
+                let query = jit::compile(&query);
+                let gather = gather.map(|gather| gather.join().expect("compiling doesn't panic"));
+                Ok((query?, gather.transpose()?))
+            })
+        })
+        .map_err(|cause: String| ExecuteError::internal("compile", cause))?;
         profile.compile = compiling.elapsed();
 
         let query = match query {
@@ -169,11 +183,12 @@ impl RowScan {
             },
             CompiledQuery::Aggregates(query) => Query::Aggregates(query),
         };
+        let window = plan.gather.zip(gather).map(|(gather, query)| gather.window(query));
         let sorter = (!plan.descending.is_empty())
             .then(|| Sorter::new(plan.descending, plan.limit, &plan.columns));
         Ok(RowScan {
             scan,
-            parts: Parts::new(query),
+            parts: Parts::new(query, window),
             summary: plan.summary,
             bodies: plan.bodies,
             sink: Sink { sorter, remaining: plan.limit },
@@ -243,14 +258,17 @@ fn push_group(
 
 /// A `SELECT` resolved against its tables, ready to compile.
 struct Plan {
-    /// The types of its tables' columns.
+    /// The types of its tables' columns, then of its lagged values.
     types: Vec<DataType>,
     /// The fields of a row of theirs.
     fields: Vec<Field>,
     /// Which of them is each column's flag.
     null_flags: Vec<Option<usize>>,
     filter: Option<jit::Expr>,
-    /// What `filter` can let through, which is all the scan reads.
+    /// For a `lag`, what's read of the tables instead: then the query reads that, and has no
+    /// `filter` of its own.
+    gather: Option<Gather>,
+    /// What the `WHERE` can let through, which is all the scan reads.
     ranges: Ranges,
     output: jit::Output,
     /// For aggregates, the row to compute from them.
@@ -277,7 +295,8 @@ impl Plan {
         let written = select.items.iter().map(|item| (&item.value, item.name.as_str()));
         let written = written.chain(select.order_by.iter().map(|order| (&order.value, "ORDER BY")));
         let grouped = select.group_by.is_some();
-        let null_flags = tables.null_flags();
+        let lags = select.lags.len();
+        let null_flags = with_lags(&tables.null_flags(), lags, tables.fields().len());
         let nullable = null_flags.iter().map(Option::is_some);
         let mut slots = group::Slots::new(functions, nullable.collect());
         let mut planned = Vec::with_capacity(select.items.len() + select.order_by.len());
@@ -288,7 +307,12 @@ impl Plan {
         }
         let keys: Vec<jit::Expr> = select.group_by.iter().flatten().map(group::row).collect();
         let filter = select.filter.as_ref().map(group::row);
-        let limit = select.limit.as_ref().map(|limit| (group::row(&limit.expr), &limit.written));
+        let count = |count: &typed::WrittenExpr| (group::row(&count.expr), count.written.clone());
+        let limit = select.limit.as_ref().map(count);
+        let lagged: Vec<jit::Expr> =
+            select.lags.iter().map(|lag| group::row(&lag.argument)).collect();
+        let offsets: Vec<_> =
+            select.lags.iter().map(|lag| lag.offset.as_ref().map(count)).collect();
 
         let slots = slots.all;
         let kept = slots.iter().filter_map(|slot| slot.kept.as_ref());
@@ -303,7 +327,8 @@ impl Plan {
             .chain(kept.flat_map(|kept| {
                 [&kept.start, &kept.step].into_iter().chain(&kept.merge).chain(&kept.empty)
             }))
-            .chain(limit.iter().map(|(limit, _)| limit));
+            .chain(&lagged)
+            .chain(limit.iter().chain(offsets.iter().flatten()).map(|(count, _)| count));
         let bodies = eval::bodies(functions, read)?;
 
         let mut values = Vec::with_capacity(planned.len());
@@ -341,23 +366,17 @@ impl Plan {
             (jit::Output::Rows(values), None)
         };
         let limit = match &limit {
-            Some((rows, written)) => match eval::constant(rows, written, &bodies)? {
-                Some(Value::U64(rows)) => usize::try_from(rows).unwrap_or(usize::MAX),
-                Some(_) => unreachable!("a LIMIT is typed as a U64"),
-                None => {
-                    let message = format!("{written}: a LIMIT can't be NULL");
-                    return Err(ExecuteError::new(ErrorCode::Invalid, message));
-                }
-            },
+            Some((rows, written)) => row_count(rows, written, "a LIMIT", &bodies)?,
             None => usize::MAX,
         };
         // Clients ask for no rows to learn a table's columns, which shouldn't read any sstable.
         let ranges = if limit == 0 { Ranges::empty(types.len()) } else { ranges };
-        Ok(Plan {
+        let mut plan = Plan {
             fields: tables.fields(),
             null_flags,
             types,
             filter,
+            gather: None,
             ranges,
             output,
             summary,
@@ -365,7 +384,74 @@ impl Plan {
             descending,
             columns,
             limit,
-        })
+        };
+        if !lagged.is_empty() {
+            plan.lag(tables, select, functions, &lagged, &offsets)?;
+        }
+        Ok(plan)
+    }
+
+    /// Makes the query read `tables` through a `Gather`, with `lagged`, each of `select.lags`'
+    /// values, from as many rows before as `offsets` say, or 1.
+    fn lag(
+        &mut self,
+        tables: &Tables,
+        select: &typed::Select,
+        functions: &Functions,
+        lagged: &[jit::Expr],
+        offsets: &[Option<(jit::Expr, String)>],
+    ) -> Result<(), ExecuteError> {
+        let lagged = fold_all(lagged, "lag", &self.bodies)?;
+        let rows_back = |offset: &Option<(jit::Expr, String)>| match offset {
+            Some((rows, written)) => row_count(rows, written, "a lag's rows", &self.bodies),
+            None => Ok(1),
+        };
+        let offsets = offsets.iter().map(rows_back).collect::<Result<Vec<usize>, _>>()?;
+        if let Some(offset) = offsets.iter().find(|&&offset| offset > MAX_OFFSET) {
+            let message = format!("a lag can't go back {offset} rows, only up to {MAX_OFFSET}");
+            return Err(ExecuteError::new(ErrorCode::Invalid, message));
+        }
+        let of_tables = self.fields.clone();
+        let columns = self.types.len();
+        let mut types = self.types.clone();
+        types.extend(lagged.iter().map(|value| jit::column_type(value, &self.types)));
+        // In the order `with_lags` says: columns, lags, the columns' flags, then the lags'.
+        let (values, flags) = of_tables.split_at(columns);
+        let mut fields = values.to_vec();
+        fields.extend(lagged.iter().map(|value| field_of(value, &of_tables, &self.types)));
+        fields.extend(flags);
+        fields.extend(lagged.iter().map(|_| Field::of(DataType::Bool)));
+
+        let mut gather = Gather {
+            types: std::mem::replace(&mut self.types, types),
+            fields: std::mem::replace(&mut self.fields, fields),
+            null_flags: tables.null_flags(),
+            filter: self.filter.take(),
+            output: jit::Output::Rows(Vec::new()),
+            gathered: Vec::new(),
+            sources: Vec::new(),
+            lags: Vec::new(),
+        };
+        let read = self.query(functions, None).reads();
+        let mut sources = vec![Source::Unread; self.fields.len()];
+        for c in (0..columns).filter(|&c| read[c]) {
+            let i = gather.add(&column(c), functions);
+            sources[c] = Source::Value(i);
+            if let Some(flag) = self.null_flags[c] {
+                sources[flag] = Source::Null(i);
+            }
+        }
+        for (k, (value, &offset)) in lagged.iter().zip(&offsets).enumerate() {
+            let partition = &tables.key()[..select.lags[k].partition];
+            let partition = partition.iter().map(|&c| gather.add(&column(c), functions)).collect();
+            let value = gather.add(value, functions);
+            gather.lags.push(Lag { value, offset, partition });
+            sources[columns + k] = Source::Lag(k);
+            sources[columns + lagged.len() + flags.len() + k] = Source::LagNull(k);
+        }
+        gather.sources = sources;
+        self.gather = Some(gather);
+        Ok(())
     }
 
     /// The query, calling `functions`, over rows laid out as `input`, or over runs of columns if it's
@@ -375,11 +461,122 @@ impl Plan {
             types: &self.types,
             fields: &self.fields,
             null_flags: &self.null_flags,
-            input,
+            // Gathered rows are columns.
+            input: if self.gather.is_some() { None } else { input },
             filter: self.filter.as_ref(),
             output: &self.output,
             bodies: &self.bodies,
             functions,
+        }
+    }
+
+    /// The query that gathers what this reads, if one does, over rows laid out as `query`'s.
+    fn gather_query<'a>(
+        &'a self,
+        functions: &'a Functions,
+        input: Option<&'a Layout>,
+    ) -> Option<jit::Query<'a>> {
+        let gather = self.gather.as_ref()?;
+        Some(jit::Query {
+            types: &gather.types,
+            fields: &gather.fields,
+            null_flags: &gather.null_flags,
+            input,
+            filter: gather.filter.as_ref(),
+            output: &gather.output,
+            bodies: &self.bodies,
+            functions,
+        })
+    }
+}
+
+/// What a query with a `lag` reads of its tables (see `window`), by a query of its own.
+struct Gather {
+    /// As `Plan`'s, of the tables alone.
+    types: Vec<DataType>,
+    fields: Vec<Field>,
+    null_flags: Vec<Option<usize>>,
+    filter: Option<jit::Expr>,
+    /// The values to gather of each row, as `Output::Rows`.
+    output: jit::Output,
+    /// As `Window`'s.
+    gathered: Vec<Gathered>,
+    sources: Vec<Source>,
+    lags: Vec<Lag>,
+}
+
+impl Gather {
+    /// The place of `value` among those gathered, adding it if it's new.
+    fn add(&mut self, value: &jit::Expr, functions: &Functions) -> usize {
+        let jit::Output::Rows(values) = &mut self.output else {
+            unreachable!("it outputs rows");
+        };
+        if let Some(i) = values.iter().position(|other| other == value) {
+            return i;
+        }
+        let nullable = value.can_be_null(functions, &|input| match input {
+            jit::Input::Column(c) => self.null_flags[*c].is_some(),
+            _ => false,
+        });
+        let field = field_of(value, &self.fields, &self.types);
+        let computed = matches!(value, jit::Expr::Call { .. }) && field.place == Place::Referenced;
+        values.push(value.clone());
+        self.gathered.push(Gathered { field, nullable, computed });
+        self.gathered.len() - 1
+    }
+
+    /// What the parts need to gather with `query`, its own, compiled.
+    fn window(self, query: CompiledQuery) -> Window {
+        let CompiledQuery::Rows(query) = query else {
+            unreachable!("it outputs rows");
+        };
+        Window {
+            query,
+            gathered: self.gathered,
+            fields: self.sources,
+            most: self.lags.iter().map(|lag| lag.offset).max().unwrap_or(0),
+            lags: self.lags,
+        }
+    }
+}
+
+/// Column `c` of a row.
+fn column(c: usize) -> jit::Expr {
+    jit::Expr::Input(jit::Input::Column(c))
+}
+
+/// How `value`, of a row of `fields`, holds its value: a column as it does, and a computed one in the
+/// default place of its type.
+fn field_of(value: &jit::Expr, fields: &[Field], types: &[DataType]) -> Field {
+    match value {
+        jit::Expr::Input(jit::Input::Column(c)) => fields[*c],
+        value => Field::of(jit::column_type(value, types)),
+    }
+}
+
+/// Which field is each column's flag, where `null_flags` says so of a row of `fields` fields, and
+/// `lags` more columns come after its own: then come its flags, and one for each of those.
+fn with_lags(null_flags: &[Option<usize>], lags: usize, fields: usize) -> Vec<Option<usize>> {
+    let of_columns = null_flags.iter().map(|flag| flag.map(|flag| flag + lags));
+    of_columns.chain((0..lags).map(|k| Some(fields + lags + k))).collect()
+}
+
+/// The number of rows `rows`, a `U64` constant, written as `written`, comes to. `what` it's of, for
+/// an error.
+///
+/// # Errors
+/// If computing it fails, or it's `NULL`.
+fn row_count(
+    rows: &jit::Expr,
+    written: &str,
+    what: &str,
+    bodies: &Bodies,
+) -> Result<usize, ExecuteError> {
+    match eval::constant(rows, written, bodies)? {
+        Some(Value::U64(rows)) => Ok(usize::try_from(rows).unwrap_or(usize::MAX)),
+        Some(_) => unreachable!("it's typed as a U64"),
+        None => {
+            Err(ExecuteError::new(ErrorCode::Invalid, format!("{written}: {what} can't be NULL")))
         }
     }
 }
@@ -388,8 +585,9 @@ impl Plan {
 /// `descending` or not. A column that `ranges` fix to one value doesn't affect the order.
 fn in_key_order(values: &[jit::Expr], descending: &[bool], key: &[usize], ranges: &Ranges) -> bool {
     let fixed = |c: usize| {
-        let ColumnRange { low, high } = &ranges.columns[c];
-        low.is_some() && low == high
+        // A lagged value's comes after the tables' columns.
+        let range = ranges.columns.get(c);
+        range.is_some_and(|ColumnRange { low, high }| low.is_some() && low == high)
     };
     let mut key = key.iter().filter(|&&c| !fixed(c));
     for (value, descending) in values.iter().zip(descending) {

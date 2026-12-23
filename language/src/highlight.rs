@@ -124,6 +124,9 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::On
         | Token::Where
         | Token::Group
+        | Token::Window
+        | Token::Partition
+        | Token::Over
         | Token::Order
         | Token::By
         | Token::Asc
@@ -306,7 +309,9 @@ fn names<'t>(
             }
         }
         // Their `<`, `>` and `|` are punctuation, not the operators they'd be in a value.
-        NonTerminal::Generics | NonTerminal::TypeSet => unmark_leaves(children, highlights),
+        NonTerminal::Generics | NonTerminal::TypeSet => {
+            unmark_leaves(children, highlights);
+        }
         // A set of types by its name, as `number`.
         NonTerminal::TypeSetItem => {
             if let [word @ SyntaxTree::Leaf(_)] = children.as_slice() {
@@ -330,7 +335,9 @@ fn names<'t>(
             // A call: the `<` and `>` of `now::<time(s)>()` are punctuation too.
             [name, rest @ ..] if is(name, NonTerminal::FunctionName) => {
                 mark(name, Class::Function, false);
-                unmark_leaves(rest, highlights);
+                if let [colons, less, _types, greater, _lparen, _arguments, _rparen] = rest {
+                    unmark_leaves([colons, less, greater], highlights);
+                }
             }
             _ => {}
         },
@@ -343,7 +350,10 @@ fn names<'t>(
 }
 
 /// Removes the highlights of the tokens among `children`.
-fn unmark_leaves<'t>(children: &[SyntaxTree<'t>], highlights: &mut BTreeMap<usize, Highlight<'t>>) {
+fn unmark_leaves<'a, 't: 'a>(
+    children: impl IntoIterator<Item = &'a SyntaxTree<'t>>,
+    highlights: &mut BTreeMap<usize, Highlight<'t>>,
+) {
     for child in children {
         if let SyntaxTree::Leaf(token) = child {
             highlights.remove(&token.text.start());

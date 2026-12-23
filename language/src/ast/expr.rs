@@ -1,10 +1,13 @@
 //! Builds values: `ExprList` down to `Factor`. Every operator becomes a call of its function.
 
-use super::{build_data_type, children, function_token, list, malformed, optional, token};
+use super::{
+    build_data_type, build_window_spec, children, function_token, identifier, list, malformed,
+    optional, token,
+};
 use crate::error::{Error, ErrorKind};
 use crate::parser::{MAX_DEPTH, SyntaxTree};
 use crate::symbols::{NonTerminal, Token};
-use crate::syntax::{self, ExprKind, Text};
+use crate::syntax::{self, ExprKind, Over, Text, Window};
 use crate::types::DataType;
 
 /// `ExprList ::= Expr | ExprList , Expr`
@@ -114,6 +117,7 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
 /// `         | StringLiteral | TRUE | FALSE | NULL`
 /// `         | Identifier                    -- a column`
 /// `         | FunctionName ( Arguments )    -- a function`
+/// `         | FunctionName ( Arguments ) OVER Window`
 /// `         | FunctionName :: < TypeList > ( Arguments )`
 /// `         | ( Expr )`
 /// `         | ( DataType ) Factor           -- a cast`
@@ -172,6 +176,19 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
             let name = function_token(function);
             let arguments = build_arguments(arguments)?;
             Ok(call(name.text.as_str(), Vec::new(), arguments, name.text.to(rparen.text)))
+        }
+        // `Window ::= Identifier | ( WindowSpec )`
+        [function, _lparen, arguments, _rparen, SyntaxTree::Leaf(_over), window] => {
+            let name = function_token(function);
+            let end = window.text().expect("a window has tokens");
+            let window = match children(window, NonTerminal::Window) {
+                [name] => Window::Named(identifier(name)),
+                [lparen, spec, rparen] => Window::Spec(build_window_spec(lparen, spec, rparen)?),
+                _ => malformed(NonTerminal::Window),
+            };
+            let function = name.text.as_str().to_ascii_lowercase();
+            let over = Over { function, arguments: build_arguments(arguments)?, window };
+            Ok(syntax::Expr { kind: ExprKind::Over(Box::new(over)), text: name.text.to(end) })
         }
         [
             function,

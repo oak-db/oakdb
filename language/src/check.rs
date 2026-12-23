@@ -8,6 +8,8 @@
 //! - in a `SELECT`, no aggregate is in the `WHERE` or `GROUP BY` or inside another, and a grouped
 //!   one reads columns only through its `GROUP BY` values and aggregates;
 //! - a `GROUP BY` or `ORDER BY` value reads a column;
+//! - a call with an `OVER` is a `lag`, not in the `WHERE`, over rows in the order of the table's key
+//!   (see `window`);
 //! - an `ASOF JOIN` compares the first columns of both tables' keys (see `join`).
 //!
 //! And a function's declaration (see `declaration` and `body`):
@@ -22,6 +24,7 @@ mod expr;
 mod insert;
 mod join;
 mod query;
+mod window;
 
 pub(crate) use declaration::{body, declaration};
 pub(crate) use expr::Table;

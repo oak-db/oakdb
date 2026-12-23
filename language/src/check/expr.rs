@@ -3,7 +3,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::schema::TableSchema;
-use crate::syntax::{self, ExprKind, TableReference};
+use crate::syntax::{self, ExprKind, Name, OrderItem, Over, TableReference, Window, WindowSpec};
 
 /// Whether `expr` is a call of an aggregate.
 pub(super) fn is_aggregate(expr: &syntax::Expr, functions: &Functions) -> bool {
@@ -63,7 +63,8 @@ pub(crate) fn constant<'t>(
 }
 
 /// Checks `expr` has no qualified name, as `t.price` or `LEFT.avg`: only a `SELECT` or a `DELETE`
-/// has tables to name, and only a `MERGE` has sides.
+/// has tables to name, and only a `MERGE` has sides. Nor an `OVER`: only a `SELECT` has rows in an
+/// order.
 ///
 /// # Errors
 /// At the first.
@@ -74,6 +75,18 @@ pub(super) fn unqualified<'t>(expr: &syntax::Expr<'t>) -> Result<(), Error<'t>> 
             part.text,
             format!("{part}: there's no table to read here, and only a MERGE has LEFT and RIGHT"),
         ));
+    }
+    no_window(expr, "only a value of a SELECT has one")
+}
+
+/// Checks `expr` has no `OVER`. `why` says so in the error.
+///
+/// # Errors
+/// At the first call with one.
+pub(super) fn no_window<'t>(expr: &syntax::Expr<'t>, why: &str) -> Result<(), Error<'t>> {
+    if let Some(part) = expr.walk().find(|part| matches!(part.kind, ExprKind::Over(_))) {
+        let message = format!("{part}: it can't have an OVER here, {why}");
+        return Err(Error::new(ErrorKind::Invalid, part.text, message));
     }
     Ok(())
 }
@@ -89,16 +102,56 @@ impl Table<'_, '_> {
     fn has(&self, column: &str) -> bool {
         self.schema.columns().iter().any(|c| c.name == column)
     }
+
+    /// The index of its column that `expr`, resolved, is, if it's one.
+    pub(super) fn column(self, expr: &syntax::Expr) -> Option<usize> {
+        let ExprKind::Qualified { qualifier, value } = &expr.kind else { return None };
+        let ExprKind::Column(name) = &value.kind else { return None };
+        if qualifier != self.reference.called() {
+            return None;
+        }
+        self.schema.columns().iter().position(|column| column.name == *name)
+    }
+
+    /// Its key, as a `CREATE TABLE` writes it.
+    pub(super) fn key(self) -> String {
+        let columns = self.schema.columns();
+        let names: Vec<&str> =
+            self.schema.key().iter().map(|&c| columns[c].name.as_str()).collect();
+        format!("({})", names.join(", "))
+    }
+}
+
+/// `spec`, of a query of `tables`, with each column as `t.price` (see `resolved`).
+///
+/// # Errors
+/// As `resolved`.
+pub(super) fn resolved_window<'t>(
+    spec: &WindowSpec<'t>,
+    tables: &[Table<'_, 't>],
+) -> Result<WindowSpec<'t>, Error<'t>> {
+    let partition_by = spec.partition_by.iter().map(|value| resolved(value, tables, &[]));
+    let order_by = spec.order_by.iter().map(|order| {
+        Ok(OrderItem { expr: resolved(&order.expr, tables, &[])?, descending: order.descending })
+    });
+    Ok(WindowSpec {
+        partition_by: partition_by.collect::<Result<_, _>>()?,
+        order_by: order_by.collect::<Result<_, _>>()?,
+        text: spec.text,
+    })
 }
 
 /// `expr`, of a query of `tables`, with each column as `t.price`, by what the query calls its
-/// table, so it's equal to the same column however it's written.
+/// table, and each window of an `OVER` in place of its name in `windows`, already resolved. So it's
+/// equal to the same value however it's written.
 ///
 /// # Errors
-/// At the first name that isn't a table's, or one of its columns, or that could be of either table.
+/// At the first name that isn't a table's, one of its columns, or a window's, or that could be of
+/// either table.
 pub(super) fn resolved<'t>(
     expr: &syntax::Expr<'t>,
     tables: &[Table<'_, 't>],
+    windows: &[(Name<'t>, WindowSpec<'t>)],
 ) -> Result<syntax::Expr<'t>, Error<'t>> {
     let error = |kind, message| Err(Error::new(kind, expr.text, message));
     let either = |names: &mut dyn Iterator<Item = &str>| {
@@ -115,7 +168,7 @@ pub(super) fn resolved<'t>(
                 let message = format!("{expr}: a table has columns, not functions");
                 return error(ErrorKind::Invalid, message);
             }
-            resolved(value, std::slice::from_ref(table))?.kind
+            resolved(value, std::slice::from_ref(table), windows)?.kind
         }
         ExprKind::Column(name) => {
             let mut with = tables.iter().filter(|table| table.has(name));
@@ -142,9 +195,31 @@ pub(super) fn resolved<'t>(
             types: types.clone(),
             arguments: arguments
                 .iter()
-                .map(|argument| resolved(argument, tables))
+                .map(|argument| resolved(argument, tables, windows))
                 .collect::<Result<_, _>>()?,
         },
+        ExprKind::Over(over) => {
+            let spec = match &over.window {
+                Window::Spec(spec) => resolved_window(spec, tables)?,
+                Window::Named(name) => {
+                    let Some((_, spec)) = windows.iter().find(|(named, _)| named == name) else {
+                        let name = &name.name;
+                        let message = format!(
+                            "no window '{name}' here: name it, as in WINDOW {name} AS (PARTITION \
+                             BY symbol ORDER BY ts)"
+                        );
+                        return error(ErrorKind::Invalid, message);
+                    };
+                    spec.clone()
+                }
+            };
+            let arguments = over.arguments.iter().map(|value| resolved(value, tables, windows));
+            ExprKind::Over(Box::new(Over {
+                function: over.function.clone(),
+                arguments: arguments.collect::<Result<_, _>>()?,
+                window: Window::Spec(spec),
+            }))
+        }
         kind => kind.clone(),
     };
     Ok(syntax::Expr { kind, text: expr.text })
@@ -190,7 +265,8 @@ pub(super) fn no_nested_aggregate<'t>(
     Ok(())
 }
 
-/// The first column `expr` reads outside its group's `keys` and aggregates, if any.
+/// The first column, or call with an `OVER`, that `expr` reads outside its group's `keys` and
+/// aggregates, if any.
 pub(super) fn uncovered<'e, 't>(
     expr: &'e syntax::Expr<'t>,
     keys: &[syntax::Expr<'t>],
@@ -198,7 +274,7 @@ pub(super) fn uncovered<'e, 't>(
 ) -> Option<&'e syntax::Expr<'t>> {
     match &expr.kind {
         _ if keys.contains(expr) || is_aggregate(expr, functions) => None,
-        ExprKind::Column(_) => Some(expr),
+        ExprKind::Column(_) | ExprKind::Over(_) => Some(expr),
         _ => expr.operands().iter().find_map(|operand| uncovered(operand, keys, functions)),
     }
 }

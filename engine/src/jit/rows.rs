@@ -6,7 +6,7 @@ use super::layout::{self, Field, Layout};
 use super::orc::{Batch, Compiled};
 use crate::error::EvaluationError;
 use crate::jit::Expr;
-use crate::row::{DataType, ValueRef};
+use crate::row::{self, DataType, ValueRef};
 use std::sync::Arc;
 
 /// A query compiled to write out a row of values for each row that passes. Tasks may share it, each
@@ -81,6 +81,55 @@ impl Rows {
             null_flags: &self.query.null_flags,
         })
     }
+}
+
+impl Rows {
+    /// Appends value `i` of each row that `rows()` has to `column`, an array of `field`s, which are
+    /// of its type.
+    ///
+    /// # Safety
+    /// As `rows`.
+    pub unsafe fn append_value(&self, i: usize, field: Field, column: &mut Vec<u8>) {
+        let output = self.query.compiled.output();
+        let values =
+            self.out.chunks(output.size).take(self.passed).map(|row| &row[output.offsets[i]..]);
+        if field.is_inline_bytes() {
+            // A row holds it as a reference.
+            let size = layout::field_size(field);
+            for value in values {
+                let start = column.len();
+                column.resize(start + size, 0);
+                // SAFETY: the caller vouches for the strings.
+                let value = unsafe { layout::read_ref(Field::of(field.data_type), value) };
+                row::write_inline(value, &mut column[start..]);
+            }
+            return;
+        }
+        match layout::field_size(field) {
+            1 => append::<1>(values, column),
+            2 => append::<2>(values, column),
+            4 => append::<4>(values, column),
+            8 => append::<8>(values, column),
+            _ => append::<16>(values, column),
+        }
+    }
+
+    /// Appends whether value `i` of each row that `rows()` has is `NULL` to `column`, a byte each.
+    ///
+    /// # Panics
+    /// If it can't be.
+    pub fn append_nulls(&self, i: usize, column: &mut Vec<u8>) {
+        let output = self.query.compiled.output();
+        let flag = output.offsets[self.query.null_flags[i].expect("a nullable value")];
+        append::<1>(self.out.chunks(output.size).take(self.passed).map(|row| &row[flag..]), column);
+    }
+}
+
+/// Appends the first `N` bytes of each of `values` to `column`.
+fn append<'a, const N: usize>(values: impl Iterator<Item = &'a [u8]>, column: &mut Vec<u8>) {
+    column.extend(
+        values.flat_map(|value| -> [u8; N] { value[..N].try_into().expect("a slice of N bytes") }),
+    );
 }
 
 /// A row the compiled loop wrote, read in place.

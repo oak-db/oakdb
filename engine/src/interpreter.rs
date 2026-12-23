@@ -10,6 +10,7 @@ mod select;
 mod show;
 mod state;
 mod tables;
+mod window;
 
 pub use direct_insert::direct_insert;
 pub use output::{MAX_RESULT_BYTES, ResultStream};

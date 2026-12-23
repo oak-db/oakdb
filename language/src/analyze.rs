@@ -133,6 +133,22 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
         let found = columns.find(|(_, (table, c))| table == qualifier && c.name == *name);
         Ok(found.map(|(i, (_, c))| (Expr::Input(ValueInput::Column(i)), c.data_type())))
     };
+    let mut lags = Vec::with_capacity(checked.lags.len());
+    let mut lag_types = Vec::with_capacity(checked.lags.len());
+    for lag in &checked.lags {
+        let (argument, data_type) = typing::value(lag.argument(), functions, &row)?;
+        let offset = lag.offset().map(|offset| row_count(offset, functions)).transpose()?;
+        lags.push(typed::Lag { argument, offset, partition: lag.partition });
+        lag_types.push(data_type);
+    }
+    // Past the `WHERE`, it reads them too, as the columns after its tables'.
+    let columns: usize = tables.iter().map(|table| table.schema.columns().len()).sum();
+    let row = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, ValueInput> {
+        match checked.lags.iter().position(|lag| lag.call == *expr) {
+            Some(i) => Ok(Some((Expr::Input(ValueInput::Column(columns + i)), lag_types[i]))),
+            None => row(expr),
+        }
+    };
     let keys = if checked.grouped {
         let keys = checked.group_by.iter().map(|key| typing::value(key, functions, &row));
         keys.collect::<Result<Vec<_>, _>>()?
@@ -169,17 +185,20 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
         None => None,
     };
 
-    let limit = match &query.limit {
-        Some(limit) => {
-            let expr = typing::value_of(limit, DataType::U64, functions, &|_| Ok(None))?;
-            Some(WrittenExpr { expr, written: limit.to_string() })
-        }
-        None => None,
-    };
+    let limit = query.limit.as_ref().map(|limit| row_count(limit, functions)).transpose()?;
 
     let table = query.table.name.name.clone();
     let group_by = checked.grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
-    Ok(typed::Select { table, join: checked.join, filter, group_by, items, order_by, limit })
+    Ok(typed::Select { table, join: checked.join, lags, filter, group_by, items, order_by, limit })
+}
+
+/// Types `expr`, a constant number of rows.
+///
+/// # Errors
+/// If it isn't a `U64`.
+fn row_count<'t>(expr: &syntax::Expr<'t>, functions: &Functions) -> Result<WrittenExpr, Error<'t>> {
+    let count = typing::value_of(expr, DataType::U64, functions, &|_| Ok(None))?;
+    Ok(WrittenExpr { expr: count, written: expr.to_string() })
 }
 
 /// The `SELECT` of a `DELETE`'s rows: of their key columns, in the key's order, where `filter`
@@ -210,6 +229,7 @@ fn delete_query<'t, C: Context>(
         projection: syntax::Projection::Named(items),
         filter: Some(filter.clone()),
         group_by: Vec::new(),
+        windows: Vec::new(),
         order_by: Vec::new(),
         limit: None,
     })

@@ -5,8 +5,9 @@ use super::order::Sorter;
 use super::output::{Batch, Batches, ResultColumn};
 use super::profile::{Profile, Ran};
 use super::select::SCAN_BATCH_ROWS;
+use super::window::{Link, Tail, Window, Windowed};
 use crate::error::{EvaluationError, ExecuteError};
-use crate::jit::{AggregateQuery, Aggregates, RowQuery, Rows};
+use crate::jit::{self, AggregateQuery, Aggregates, RowQuery, Rows};
 use crate::row::Value;
 use crate::storage::{Next, Part, Scan};
 use std::collections::VecDeque;
@@ -14,7 +15,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// What to run over each part.
@@ -47,6 +48,10 @@ pub(super) enum Output {
 /// A query over the parts of its scan.
 pub(super) struct Parts {
     query: Query,
+    /// What it reads of each part, if that isn't its rows as they're stored.
+    window: Option<Arc<Window>>,
+    /// Where the tail of the last part started comes from.
+    tail: Option<oneshot::Receiver<Tail>>,
     /// The parts started and not yet combined, in key order.
     started: VecDeque<PartTask>,
     /// The most parts to have started at once: for each core, one to run and one to follow it. Only
@@ -102,12 +107,21 @@ impl Query {
 }
 
 impl Parts {
-    pub(super) fn new(query: Query) -> Self {
+    pub(super) fn new(query: Query, window: Option<Window>) -> Self {
         let most = if query.merges() { 2 * Handle::current().metrics().num_workers() } else { 1 };
         let may_stop = matches!(&query, Query::Rows { descending, limit, .. }
             if descending.is_empty() && *limit < usize::MAX);
         let at_once = if may_stop { 1 } else { most };
-        Parts { query, started: VecDeque::new(), most, at_once, failed: None, combined: None }
+        Parts {
+            query,
+            window: window.map(Arc::new),
+            tail: None,
+            started: VecDeque::new(),
+            most,
+            at_once,
+            failed: None,
+            combined: None,
+        }
     }
 
     /// The next rows, in key order, running the parts of `scan` meanwhile. `None` once there are
@@ -177,7 +191,11 @@ impl Parts {
         let before = if self.query.merges() { None } else { self.combined.take() };
         let output = before.unwrap_or_else(|| self.query.start());
         let (sender, batches) = mpsc::channel(1);
-        let done = tokio::spawn(run(part, output, sender));
+        let window = self.window.as_ref().map(|window| {
+            let (after, tail) = oneshot::channel();
+            (Arc::clone(window), Link { before: self.tail.replace(tail), after })
+        });
+        let done = tokio::spawn(run(part, window, output, sender));
         self.started.push_back(PartTask { batches, done });
     }
 
@@ -204,13 +222,13 @@ impl Output {
         Ok(())
     }
 
-    /// Runs the query over the last batch of `part`.
-    fn run(&mut self, part: &Part, ran: &mut Ran) -> Result<(), EvaluationError> {
-        let (batch, scanned) = part.batch();
+    /// Runs the query over the last batch of `rows`.
+    fn run(&mut self, rows: &PartRows, ran: &mut Ran) -> Result<(), EvaluationError> {
+        let (batch, scanned) = rows.batch();
         ran.scanned += scanned;
         let running = Instant::now();
-        // SAFETY: the batch is of rows laid out as the table's blocks, or of its columns, which the
-        // query was compiled to read.
+        // SAFETY: the batch is of rows laid out as the table's blocks, of its columns, or of a
+        // window's, which the query was compiled to read.
         ran.passed += unsafe {
             match self {
                 Output::Rows { rows, .. } | Output::Sorted { rows, .. } => rows.run(batch),
@@ -244,21 +262,52 @@ impl Output {
     }
 }
 
-/// Runs a query over the rows of `part`, adding to `output`, and sends the rows it outputs to
-/// `sender`.
+/// The rows a query reads of a part: as they're stored, or with their lagged values.
+enum PartRows {
+    Stored(Part),
+    Windowed(Box<Windowed>),
+}
+
+impl PartRows {
+    /// Moves on to the next batch; `false` if there's none.
+    fn next_batch(&mut self) -> bool {
+        match self {
+            PartRows::Stored(part) => part.next_batch(SCAN_BATCH_ROWS),
+            PartRows::Windowed(rows) => rows.next_batch(),
+        }
+    }
+
+    /// The last batch, and how many rows it has that weren't counted yet as scanned.
+    fn batch(&self) -> (jit::Batch<'_>, usize) {
+        match self {
+            PartRows::Stored(part) => part.batch(),
+            PartRows::Windowed(rows) => (rows.batch(), 0),
+        }
+    }
+}
+
+/// Runs a query over the rows of `part`, with their lagged values if there's a `window`, adding to
+/// `output`, and sends the rows it outputs to `sender`.
 async fn run(
-    mut part: Part,
+    part: Part,
+    window: Option<(Arc<Window>, Link)>,
     mut output: Output,
     sender: mpsc::Sender<(Batch, Ran)>,
 ) -> Result<(Output, Ran), EvaluationError> {
     let mut ran = Ran::default();
+    let mut rows = match window {
+        Some((window, link)) => {
+            PartRows::Windowed(Box::new(Windowed::of(part, window, link, &mut ran).await?))
+        }
+        None => PartRows::Stored(part),
+    };
     loop {
         let merging = Instant::now();
         let full = matches!(output, Output::Rows { remaining: 0, .. });
-        let more = !full && part.next_batch(SCAN_BATCH_ROWS);
+        let more = !full && rows.next_batch();
         ran.merge += merging.elapsed();
         if more {
-            output.run(&part, &mut ran)?;
+            output.run(&rows, &mut ran)?;
         }
         if let Output::Rows { batches, .. } = &mut output {
             for batch in if more { batches.take_full() } else { batches.take() } {
