@@ -136,7 +136,7 @@ pub(crate) enum Token {
     Arrow,
     /// `...`, after a parameter that repeats.
     Ellipsis,
-    /// `.`, after `LEFT` or `RIGHT`.
+    /// `.`, after a table's name, or `LEFT` or `RIGHT`.
     Dot,
     /// The end of the statement, which the parser adds after the last token.
     Eof,
@@ -335,6 +335,7 @@ pub(crate) enum NonTerminal {
     Projection,
     SelectList,
     SelectItem,
+    TableReference,
     WhereClause,
     GroupByClause,
     OrderByClause,
@@ -399,7 +400,6 @@ pub(crate) enum NonTerminal {
     Unary,
     Power,
     Factor,
-    Side,
     TypeList,
     Arguments,
     Identifier,

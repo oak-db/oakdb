@@ -14,12 +14,13 @@
 //!                        | ShowFunctionsStatement | DescribeFunctionStatement
 //!                        | CreateFunctionStatement
 //!
-//! SelectStatement      ::= SELECT Projection FROM Identifier WhereClause GroupByClause OrderByClause LimitClause ;
+//! SelectStatement      ::= SELECT Projection FROM TableReference WhereClause GroupByClause OrderByClause LimitClause ;
 //! ExplainStatement     ::= EXPLAIN [ ANALYZE ] SelectStatement
 //! Projection           ::= * | SelectList
 //! SelectList           ::= SelectItem | SelectList , SelectItem
 //! SelectItem           ::= Expr [ AS Identifier ]
 //!
+//! TableReference       ::= Identifier [ AS Identifier ]
 //! WhereClause          ::= [ WHERE Expr ]
 //! GroupByClause        ::= [ GROUP BY ExprList ]
 //! OrderByClause        ::= [ ORDER BY OrderList ]
@@ -109,9 +110,8 @@
 //!                                                        -- a function, of these types
 //!                        | ( Expr )
 //!                        | ( DataType ) Factor           -- a cast
-//!                        | Side . Identifier             -- an aggregate in a MERGE
-//!                        | Side . Identifier ( Arguments )
-//! Side                 ::= LEFT | RIGHT
+//!                        | Identifier . Identifier       -- a table's column, or in a MERGE, an
+//!                        | Identifier . Identifier ( Arguments )   -- aggregate of LEFT or RIGHT
 //! TypeList             ::= DataType | TypeList , DataType
 //! Arguments            ::= [ ExprList ]
 //!
@@ -185,7 +185,7 @@ pub(super) fn productions() -> Vec<Production> {
                 T(Select),
                 NT(Projection),
                 T(From),
-                NT(Identifier),
+                NT(TableReference),
                 NT(WhereClause),
                 NT(GroupByClause),
                 NT(OrderByClause),
@@ -201,6 +201,8 @@ pub(super) fn productions() -> Vec<Production> {
         rule(SelectList, [NT(SelectList), T(Comma), NT(SelectItem)]),
         rule(SelectItem, [NT(Expr)]),
         rule(SelectItem, [NT(Expr), T(As), NT(Identifier)]),
+        rule(TableReference, [NT(Identifier)]),
+        rule(TableReference, [NT(Identifier), T(As), NT(Identifier)]),
         rule(WhereClause, []),
         rule(WhereClause, [T(Where), NT(Expr)]),
         rule(GroupByClause, []),
@@ -476,10 +478,8 @@ pub(super) fn productions() -> Vec<Production> {
         ),
         rule(Factor, [T(LParen), NT(Expr), T(RParen)]),
         rule(Factor, [T(LParen), NT(DataType), T(RParen), NT(Factor)]),
-        rule(Factor, [NT(Side), T(Dot), NT(Identifier)]),
-        rule(Factor, [NT(Side), T(Dot), NT(Identifier), T(LParen), NT(Arguments), T(RParen)]),
-        rule(Side, [T(Left)]),
-        rule(Side, [T(Right)]),
+        rule(Factor, [NT(Identifier), T(Dot), NT(Identifier)]),
+        rule(Factor, [NT(Identifier), T(Dot), NT(Identifier), T(LParen), NT(Arguments), T(RParen)]),
         rule(TypeList, [NT(DataType)]),
         rule(TypeList, [NT(TypeList), T(Comma), NT(DataType)]),
         rule(Arguments, []),

@@ -117,7 +117,7 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
 /// `         | FunctionName :: < TypeList > ( Arguments )`
 /// `         | ( Expr )`
 /// `         | ( DataType ) Factor           -- a cast`
-/// `         | Side . Identifier [ ( Arguments ) ]`
+/// `         | Identifier . Identifier [ ( Arguments ) ]`
 fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>> {
     match children(node, NonTerminal::Factor) {
         [SyntaxTree::Leaf(literal)] => {
@@ -147,8 +147,8 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
                 text: name.text,
             })
         }
-        [side @ SyntaxTree::Node(NonTerminal::Side, _), _dot, name, called @ ..] => {
-            let side_token = token(side, NonTerminal::Side);
+        [qualifier, SyntaxTree::Leaf(dot), name, called @ ..] if dot.token == Token::Dot => {
+            let qualifier = token(qualifier, NonTerminal::Identifier);
             let name = token(name, NonTerminal::Identifier);
             let value = match called {
                 [] => syntax::Expr {
@@ -163,13 +163,10 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
                 ),
                 _ => malformed(NonTerminal::Factor),
             };
-            let side = match side_token.token {
-                Token::Left => syntax::Side::Left,
-                Token::Right => syntax::Side::Right,
-                _ => malformed(NonTerminal::Side),
-            };
-            let text = side_token.text.to(value.text);
-            Ok(syntax::Expr { kind: ExprKind::Side { side, value: Box::new(value) }, text })
+            let text = qualifier.text.to(value.text);
+            let qualifier = qualifier.text.as_str().to_string();
+            let kind = ExprKind::Qualified { qualifier, value: Box::new(value) };
+            Ok(syntax::Expr { kind, text })
         }
         [function @ SyntaxTree::Node(..), _lparen, arguments, SyntaxTree::Leaf(rparen)] => {
             let name = function_token(function);

@@ -255,8 +255,7 @@ fn names<'t>(
     };
     // The nodes whose names, of one nonterminal, are all of one class.
     let same_class = match node {
-        NonTerminal::SelectStatement
-        | NonTerminal::InsertStatement
+        NonTerminal::InsertStatement
         | NonTerminal::DeleteStatement
         | NonTerminal::FlushStatement
         | NonTerminal::DropTableStatement
@@ -292,6 +291,12 @@ fn names<'t>(
                 mark(key, Class::Column, false);
             }
         }
+        // `trades AS t`
+        NonTerminal::TableReference => {
+            for (i, name) in children.iter().step_by(2).enumerate() {
+                mark(name, Class::Table, i == 1);
+            }
+        }
         NonTerminal::FunctionSignature => {
             if let Some(name) = children.first() {
                 mark(name, Class::Function, true);
@@ -313,6 +318,11 @@ fn names<'t>(
         NonTerminal::Factor => match children.as_slice() {
             [name] if is(name, NonTerminal::Identifier) => {
                 mark(name, if in_body { Class::Parameter } else { Class::Column }, false);
+            }
+            // `t.price`; in a body, it's an aggregate of `LEFT` or `RIGHT`.
+            [table, _dot, column, ..] if is(table, NonTerminal::Identifier) && !in_body => {
+                mark(table, Class::Table, false);
+                mark(column, Class::Column, false);
             }
             // A call: the `<` and `>` of `now::<time(s)>()` are punctuation too.
             [name, rest @ ..] if is(name, NonTerminal::FunctionName) => {

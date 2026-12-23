@@ -7,7 +7,7 @@
 
 use super::{Body, Functions, Kind, Signature};
 use crate::error::{Error, ErrorKind};
-use crate::syntax::{self, Declaration, Definition, ExprKind};
+use crate::syntax::{self, Declaration, Definition, ExprKind, Side};
 use crate::typed::{Aggregate, Expr, MergeInput, StepInput, ValueInput};
 use crate::types::DataType;
 use crate::typing::{self, LeafLookup};
@@ -104,13 +104,14 @@ fn build<'t>(
             };
             // It reads only aggregates on a side, its own included.
             let of_merge = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, MergeInput> {
-                let ExprKind::Side { side, value } = &expr.kind else { return Ok(None) };
+                let ExprKind::Qualified { qualifier, value } = &expr.kind else { return Ok(None) };
+                let side = Side::named(qualifier).expect("check passed only a side");
                 let (aggregate, t) = if is_own(value) {
                     (own.clone(), result)
                 } else {
                     read_aggregate(value)?.expect("check passed a side only of an aggregate")
                 };
-                Ok(Some((Expr::Input(MergeInput { side: *side, aggregate }), t)))
+                Ok(Some((Expr::Input(MergeInput { side, aggregate }), t)))
             };
             Body::Accumulator {
                 start: kept(start, result, functions, &row)?,

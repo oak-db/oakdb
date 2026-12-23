@@ -8,7 +8,7 @@ use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
 use crate::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage};
 use crate::symbols::{NonTerminal, Token};
-use crate::syntax::{self, Declaration, Name, Projection, Query, SelectItem};
+use crate::syntax::{self, Declaration, Name, Projection, Query, SelectItem, TableReference};
 use crate::tokenizer::LocatedToken;
 use crate::types::{DataType, TimeUnit};
 use expr::{build_expr, build_expr_list};
@@ -77,7 +77,7 @@ fn build_statement<'t>(tree: &SyntaxTree<'t>) -> Result<syntax::Statement<'t>, E
     Ok(syntax::Statement { kind, text: tree.text().expect("a statement has tokens") })
 }
 
-/// `SelectStatement ::= SELECT Projection FROM Identifier`
+/// `SelectStatement ::= SELECT Projection FROM TableReference`
 /// `                    WhereClause GroupByClause OrderByClause LimitClause ;`
 fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
     let [_select, projection, _from, table, filter, group_by, order_by, limit, _semicolon] =
@@ -86,7 +86,7 @@ fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
         malformed(NonTerminal::SelectStatement);
     };
     Ok(Query {
-        table: identifier(table),
+        table: build_table_reference(table),
         projection: build_projection(projection)?,
         filter: optional(filter, NonTerminal::WhereClause, build_expr)?,
         group_by: optional(group_by, NonTerminal::GroupByClause, build_expr_list)?
@@ -97,6 +97,17 @@ fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
         .unwrap_or_default(),
         limit: optional(limit, NonTerminal::LimitClause, build_expr)?,
     })
+}
+
+/// `TableReference ::= Identifier [ AS Identifier ]`
+fn build_table_reference<'t>(node: &SyntaxTree<'t>) -> TableReference<'t> {
+    match children(node, NonTerminal::TableReference) {
+        [name] => TableReference { name: identifier(name), alias: None },
+        [name, _as, alias] => {
+            TableReference { name: identifier(name), alias: Some(identifier(alias)) }
+        }
+        _ => malformed(NonTerminal::TableReference),
+    }
 }
 
 /// `Projection ::= * | SelectList`
