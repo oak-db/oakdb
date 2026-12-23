@@ -2,7 +2,7 @@
 
 use super::expr::{constant, is_aggregate, no_nested_aggregate, uncovered, unqualified};
 use crate::error::{Error, ErrorKind};
-use crate::functions::{Body, Function, Functions};
+use crate::functions::Functions;
 use crate::syntax::{self, Declaration, Definition, ExprKind, Kind, Name, Side, TypeExpr};
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -162,8 +162,6 @@ fn computed<'t>(
 /// - no parameter has its name, so its name reads only its own value;
 /// - its `START` reads no aggregate, nor its own value;
 /// - its `STEP` reads aggregates' values only with arguments of the row;
-/// - its `STEP` and `MERGE` read only aggregates declared with `START` and `STEP`, as only those
-///   have a value before the row;
 /// - its `MERGE` reads no row: every aggregate is on a side, `LEFT.` or `RIGHT.`, and the
 ///   parameters are only in their arguments;
 /// - its `EMPTY` is a constant.
@@ -223,7 +221,6 @@ fn kept<'t>(
     names(declaration, step, true)?;
     unqualified(step)?;
     no_nested_aggregate(step, functions)?;
-    only_kept(step, functions)?;
     let aggregates = step.walk().filter(|part| is_aggregate(part, functions));
     if let Some(own) = aggregates
         .flat_map(syntax::Expr::walk)
@@ -237,39 +234,9 @@ fn kept<'t>(
 
     if let Some(merge) = merge {
         merged(functions, declaration, merge)?;
-        only_kept(merge, functions)?;
     }
     if let Some(empty) = empty {
         constant(empty, functions)?;
-    }
-    Ok(())
-}
-
-/// Checks every aggregate `expr` reads is declared with `START` and `STEP`: each version that takes
-/// as many arguments, as `count()` is but `count(x)` isn't.
-fn only_kept<'t>(expr: &syntax::Expr<'t>, functions: &Functions) -> Result<(), Error<'t>> {
-    let computed = expr.walk().find_map(|part| match &part.kind {
-        ExprKind::Call { function, arguments, .. } if functions.is_aggregate(function) => {
-            let takes = |version: &&Function| {
-                let n = version.signature.parameters.len();
-                arguments.len() == n || (version.signature.variadic && arguments.len() > n)
-            };
-            let mut versions = functions.get(function).iter().filter(takes);
-            let kept =
-                versions.all(|version| matches!(version.body, Some(Body::Accumulator { .. })));
-            (!kept).then_some((part, function))
-        }
-        _ => None,
-    });
-    if let Some((part, function)) = computed {
-        return Err(Error::new(
-            ErrorKind::Invalid,
-            part.text,
-            format!(
-                "{part}: a STEP or MERGE reads only aggregates declared with START and STEP, \
-                 which {function} isn't"
-            ),
-        ));
     }
     Ok(())
 }

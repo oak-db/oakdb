@@ -28,13 +28,15 @@
 //! - [`value`]: values, used both in stored rows and in results;
 //! - [`schema`]: a table's schema;
 //! - [`functions`]: every function a statement can call;
-//! - [`time`]: reading and writing TIME values as dates.
+//! - [`time`]: reading and writing TIME values as dates;
+//! - [`duration`]: writing DURATION values with their units.
 //!
 //! [`highlight`] says what each stretch of a text is, for tools such as editors.
 
 mod analyze;
 mod ast;
 mod check;
+pub mod duration;
 pub mod error;
 pub mod functions;
 pub mod highlight;

@@ -169,6 +169,7 @@ enum ColumnType {
   COLUMN_TYPE_TEXT = 13;
   COLUMN_TYPE_BLOB = 14;
   COLUMN_TYPE_UUID = 15;
+  COLUMN_TYPE_DURATION = 16;
 }
 
 // A TIME's granularity: it counts units of it since 1970-01-01 00:00:00 UTC.
@@ -196,6 +197,7 @@ message Column {
   oneof values {
     // For an I8, I16 or I32 column.
     I32Column i32s = 1;
+    // For an I64 or DURATION column.
     I64Column i64s = 2;
     // For a U8, U16 or U32 column.
     U32Column u32s = 3;

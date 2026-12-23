@@ -5,6 +5,9 @@
 /// The absolute value of x. Fails for the most negative integer of its type, which has none.
 FUNCTION abs<N: number>(x N) -> N;
 
+/// The absolute value of d.
+FUNCTION abs(d duration) -> duration { greatest(d, -d) };
+
 /// The square root of x.
 FUNCTION sqrt<F: float>(x F) -> F;
 

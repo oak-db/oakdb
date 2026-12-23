@@ -40,29 +40,36 @@ AGGREGATE sum<F: float>(x F) -> f64 {
     MERGE LEFT.sum + RIGHT.sum
 };
 
+/// The sum of x over the group's rows.
+AGGREGATE sum(x duration) -> duration {
+    START x
+    STEP sum + x
+    MERGE LEFT.sum + RIGHT.sum
+};
+
 /// The least x of the group's rows.
-AGGREGATE min<T: number | time | uuid>(x T) -> T {
+AGGREGATE min<T: number | time | duration | uuid>(x T) -> T {
     START x
     STEP least(min, x)
     MERGE least(LEFT.min, RIGHT.min)
 };
 
 /// The greatest x of the group's rows.
-AGGREGATE max<T: number | time | uuid>(x T) -> T {
+AGGREGATE max<T: number | time | duration | uuid>(x T) -> T {
     START x
     STEP greatest(max, x)
     MERGE greatest(LEFT.max, RIGHT.max)
 };
 
 /// The x of the group's first row, in the table's key order.
-AGGREGATE first<T: number | bool | time | uuid>(x T) -> T {
+AGGREGATE first<T: number | bool | time | duration | uuid>(x T) -> T {
     START x
     STEP first
     MERGE LEFT.first
 };
 
 /// The x of the group's last row, in the table's key order.
-AGGREGATE last<T: number | bool | time | uuid>(x T) -> T {
+AGGREGATE last<T: number | bool | time | duration | uuid>(x T) -> T {
     START x
     STEP x
     MERGE RIGHT.last
@@ -92,6 +99,9 @@ AGGREGATE avg<N: number>(x N) -> f64 {
     MERGE LEFT.avg + (RIGHT.avg - LEFT.avg) * (f64) RIGHT.count()
         / (f64) (LEFT.count() + RIGHT.count())
 };
+
+/// The mean of x over the group's rows.
+AGGREGATE avg(x duration) -> duration { (i64) round(avg(x / 1ns)) * 1ns };
 
 /// The sum of the products of a's and b's differences from their means.
 AGGREGATE comoment<A: number, B: number>(a A, b B) -> f64 {
@@ -128,3 +138,6 @@ AGGREGATE quantile<N: number>(x N, q CONST f64) -> f64;
 
 /// The median of x: its 0.5 quantile.
 AGGREGATE median<N: number>(x N) -> f64 { quantile(x, 0.5) };
+
+/// The median of x: its 0.5 quantile.
+AGGREGATE median(x duration) -> duration { (i64) round(median(x / 1ns)) * 1ns };

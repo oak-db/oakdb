@@ -32,8 +32,8 @@ use std::sync::Arc;
 pub const STD: [(&str, &str); 11] = [
     ("std/arithmetic.oak", include_str!("../std/arithmetic.oak")),
     ("std/bits.oak", include_str!("../std/bits.oak")),
-    ("std/math.oak", include_str!("../std/math.oak")),
     ("std/compare.oak", include_str!("../std/compare.oak")),
+    ("std/math.oak", include_str!("../std/math.oak")),
     ("std/logic.oak", include_str!("../std/logic.oak")),
     ("std/text.oak", include_str!("../std/text.oak")),
     ("std/blob.oak", include_str!("../std/blob.oak")),

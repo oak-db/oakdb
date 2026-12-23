@@ -32,6 +32,7 @@
 mod literal;
 mod pick;
 
+use crate::duration;
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::syntax::{self, ExprKind};
@@ -177,6 +178,14 @@ fn resolve<'t, R: Clone>(
         }
         ExprKind::OctalLiteral(digits) => Resolved::Literal(Literal::Octal(digits.as_str().into())),
         ExprKind::HexLiteral(digits) => Resolved::Literal(Literal::Hex(digits.as_str().into())),
+        ExprKind::DurationLiteral { count, unit } => {
+            let Some(nanoseconds) = duration::nanoseconds(count, *unit) else {
+                let message =
+                    format!("{expr} is out of range for a duration, of at most 292 years");
+                return Err(Error::new(ErrorKind::OutOfRange, expr.text, message));
+            };
+            Resolved::Typed(Expr::Constant(Value::Duration(nanoseconds)), DataType::Duration)
+        }
         ExprKind::StringLiteral(text) => {
             Resolved::Typed(Expr::Constant(Value::Text(text.clone())), DataType::Text)
         }
@@ -268,10 +277,12 @@ impl<R: Clone> Resolved<R> {
 }
 
 /// The error for `expr`, of `value_type`, where a `to` is wanted. Between number types, it hints
-/// at a cast.
+/// at a cast, and from a number to a `DURATION`, at a unit.
 fn mismatch<'t>(expr: &syntax::Expr<'t>, value_type: DataType, to: DataType) -> Error<'t> {
     let message = if to.is_number() && value_type.is_number() {
         format!("{expr} is {value_type}, not {to}: cast it, as in {}", cast_hint(expr, to))
+    } else if to == DataType::Duration && value_type.is_number() {
+        format!("{expr} is {value_type}, not {to}: write one with its unit, as in 5m")
     } else {
         format!("{expr} is {value_type}, not {to}")
     };

@@ -161,21 +161,22 @@ impl ColumnSchema {
         let name = &self.name;
         for &codec in &self.codecs {
             let data_type = self.data_type();
-            let fixed = data_type.is_number() || data_type.is_time();
+            let fixed =
+                data_type.is_number() || data_type.is_time() || data_type == DataType::Duration;
             let inline_bytes = matches!(self.column_type, ColumnType::Limited { inline: true, .. });
             let (takes, which) = match codec {
-                Codec::Delta | Codec::Zigzag => (fixed, "a number or TIME"),
+                Codec::Delta | Codec::Zigzag => (fixed, "a number, TIME or DURATION"),
                 Codec::Xor => (
                     fixed || matches!(data_type, DataType::Uuid | DataType::Bool),
-                    "a number, TIME, UUID or BOOL",
+                    "a number, TIME, DURATION, UUID or BOOL",
                 ),
                 Codec::ByteSplit => (
                     fixed || data_type == DataType::Uuid || inline_bytes,
-                    "a number, TIME, UUID or INLINE",
+                    "a number, TIME, DURATION, UUID or INLINE",
                 ),
                 Codec::Bitpack => (
                     (fixed && !data_type.is_float()) || data_type == DataType::Bool,
-                    "an integer, TIME or BOOL",
+                    "an integer, TIME, DURATION or BOOL",
                 ),
                 Codec::Rle | Codec::Dictionary => (true, "any"),
             };

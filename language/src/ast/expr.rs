@@ -4,6 +4,7 @@ use super::{
     build_data_type, build_window_spec, children, function_token, identifier, list, malformed,
     optional, token,
 };
+use crate::duration;
 use crate::error::{Error, ErrorKind};
 use crate::parser::{MAX_DEPTH, SyntaxTree};
 use crate::symbols::{NonTerminal, Token};
@@ -114,7 +115,7 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
 }
 
 /// `Factor ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral | HexLiteral`
-/// `         | StringLiteral | TRUE | FALSE | NULL`
+/// `         | DurationLiteral | StringLiteral | TRUE | FALSE | NULL`
 /// `         | Identifier                    -- a column`
 /// `         | FunctionName ( Arguments )    -- a function`
 /// `         | FunctionName ( Arguments ) OVER Window`
@@ -133,6 +134,12 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
                 Token::BinaryLiteral => ExprKind::BinaryLiteral(text[2..].to_string()),
                 Token::OctalLiteral => ExprKind::OctalLiteral(text[2..].to_string()),
                 Token::HexLiteral => ExprKind::HexLiteral(text[2..].to_string()),
+                Token::DurationLiteral => {
+                    let count = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    let unit = duration::unit(&text[count.len()..]);
+                    let unit = unit.expect("the tokenizer takes only units");
+                    ExprKind::DurationLiteral { count: count.to_string(), unit }
+                }
                 // Without its quotes.
                 Token::StringLiteral => {
                     ExprKind::StringLiteral(text[1..text.len() - 1].to_string())

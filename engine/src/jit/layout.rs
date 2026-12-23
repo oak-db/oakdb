@@ -6,7 +6,7 @@
 //! |------------------------|-----------------------------------------|
 //! | `I8`…`I64`, `U8`…`U64` | an integer of its width                 |
 //! | `F32`, `F64`           | `float`, `double`                       |
-//! | `TIME`                 | `i64`                                   |
+//! | `TIME`, `DURATION`     | `i64`                                   |
 //! | `BOOL`                 | `i8`, 0 or 1                            |
 //! | `UUID`                 | `i128`                                  |
 //! | `TEXT`                 | `{ ptr, i64 }`: its UTF-8, and length   |

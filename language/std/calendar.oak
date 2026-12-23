@@ -24,9 +24,9 @@ FUNCTION day_of_week<T: time>(t T) -> i64;
 /// The day of a TIME's year, from 1 to 366.
 FUNCTION day_of_year<T: time>(t T) -> i64;
 
-/// t rounded down to a multiple of width units: for a TIME(s), bucket(ts, 60) is its minute. Fails
-/// for a width of 0.
-FUNCTION bucket<T: time>(t T, width u64) -> T;
+/// t rounded down to a multiple of width: bucket(ts, 1m) is its minute. Fails for a width that isn't
+/// more than 0, or isn't whole in t's unit, as 1h for a TIME(d).
+FUNCTION bucket<T: time>(t T, width duration) -> T;
 
 /// The time the statement runs, the same for every row. Its unit comes from its use, as in
 /// ts > now(), or is given: now::<time(s)>().

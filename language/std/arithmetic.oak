@@ -1,37 +1,59 @@
-// Arithmetic: a + b and the other operators of numbers and TIMEs.
+// Arithmetic: a + b and the other operators of numbers, TIMEs and DURATIONs.
 //
 // Integer overflow and integer division by 0 fail the query. Float arithmetic is IEEE: it never
-// fails, and gives an infinity or NaN instead.
+// fails, and gives an infinity or NaN instead. A TIME moved by a DURATION that isn't whole in its
+// unit fails, as a TIME(d) by 1h: cast the TIME to a finer one.
 
 /// a + b: the sum of two numbers.
 FUNCTION add<N: number>(a N, b N) -> N;
 
-/// t + n: t moved n of its units later.
-FUNCTION add<T: time>(t T, n i64) -> T;
+/// t + d: the TIME d after t.
+FUNCTION add<T: time>(t T, d duration) -> T;
 
-/// n + t: t moved n of its units later.
-FUNCTION add<T: time>(n i64, t T) -> T { add(t, n) };
+/// d + t: the TIME d after t.
+FUNCTION add<T: time>(d duration, t T) -> T { t + d };
+
+/// a + b: the sum of two DURATIONs.
+FUNCTION add(a duration, b duration) -> duration;
 
 /// a - b: the difference of two numbers.
 FUNCTION subtract<N: number>(a N, b N) -> N;
 
-/// t - n: t moved n of its units earlier.
-FUNCTION subtract<T: time>(t T, n i64) -> T;
+/// t - d: the TIME d before t.
+FUNCTION subtract<T: time>(t T, d duration) -> T;
 
-/// a - b: how many units a is after b, negative if before.
-FUNCTION subtract<T: time>(a T, b T) -> i64;
+/// a - b: how long a is after b, negative if before.
+FUNCTION subtract<T: time>(a T, b T) -> duration;
+
+/// a - b: the difference of two DURATIONs.
+FUNCTION subtract(a duration, b duration) -> duration;
 
 /// a * b: the product of two numbers.
 FUNCTION multiply<N: number>(a N, b N) -> N;
 
+/// d * n: a DURATION n times.
+FUNCTION multiply(d duration, n i64) -> duration;
+
+/// n * d: a DURATION n times.
+FUNCTION multiply(n i64, d duration) -> duration { d * n };
+
 /// a / b: a number divided by another; for integers, rounded toward 0.
 FUNCTION divide<N: number>(a N, b N) -> N;
+
+/// d / n: a DURATION divided by a number, rounded toward 0 to the nanosecond.
+FUNCTION divide(d duration, n i64) -> duration;
+
+/// a / b: how many whole times b fits in a: d / 1ms is d in milliseconds.
+FUNCTION divide(a duration, b duration) -> i64;
 
 /// a % b: the remainder of a / b, with a's sign.
 FUNCTION remainder<N: number>(a N, b N) -> N;
 
 /// -x: a number negated.
 FUNCTION negate<N: signed | float>(x N) -> N;
+
+/// -d: a DURATION negated.
+FUNCTION negate(d duration) -> duration;
 
 /// a ^ b: a raised to the power b.
 FUNCTION pow<F: float>(a F, b F) -> F;

@@ -39,6 +39,8 @@ impl ExecuteError {
         let code = match error {
             EvaluationError::OutOfRange => ErrorCode::OutOfRange,
             EvaluationError::DivisionByZero
+            | EvaluationError::NotWhole
+            | EvaluationError::NoWidth
             | EvaluationError::NotADate
             | EvaluationError::NotAUuid
             | EvaluationError::TooLarge => ErrorCode::Invalid,
@@ -95,6 +97,10 @@ pub enum EvaluationError {
     /// A result outside its type's range: an integer that overflowed, a float cast to an integer it
     /// doesn't fit, or a `TIME` before 0 or past the last one.
     OutOfRange,
+    /// A `DURATION` that isn't whole in the unit of the `TIME` it's used with.
+    NotWhole,
+    /// `bucket`'s width isn't more than 0.
+    NoWidth,
     /// `date`'s text isn't a date its `TIME`'s unit holds.
     NotADate,
     /// `uuid`'s text isn't a UUID.
@@ -108,6 +114,12 @@ impl fmt::Display for EvaluationError {
         match self {
             EvaluationError::DivisionByZero => write!(f, "division by zero"),
             EvaluationError::OutOfRange => write!(f, "a value is out of range for its type"),
+            EvaluationError::NotWhole => write!(
+                f,
+                "a duration isn't whole in its TIME's unit, as 1h isn't for a TIME(d): cast the \
+                 TIME to a finer one, as in (time(s)) ts"
+            ),
+            EvaluationError::NoWidth => write!(f, "a bucket's width must be more than 0"),
             EvaluationError::TooLarge => write!(
                 f,
                 "the query's computed TEXT or BLOB values are too large: one may take {} MB, and those \

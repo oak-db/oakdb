@@ -186,6 +186,7 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::TypeText
         | Token::TypeBlob
         | Token::TypeUuid
+        | Token::TypeDuration
         | Token::SetSigned
         | Token::SetUnsigned
         | Token::SetInteger
@@ -198,7 +199,8 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::FloatLiteral
         | Token::BinaryLiteral
         | Token::OctalLiteral
-        | Token::HexLiteral => Some(Class::Number),
+        | Token::HexLiteral
+        | Token::DurationLiteral => Some(Class::Number),
         Token::StringLiteral => Some(Class::String),
         Token::Comment => Some(Class::Comment),
         Token::Plus

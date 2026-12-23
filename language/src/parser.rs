@@ -134,7 +134,8 @@ fn expected(state: usize) -> String {
             | Token::FloatLiteral
             | Token::BinaryLiteral
             | Token::OctalLiteral
-            | Token::HexLiteral => "a number".to_string(),
+            | Token::HexLiteral
+            | Token::DurationLiteral => "a number".to_string(),
             Token::StringLiteral => "a string".to_string(),
             Token::Word => "a name".to_string(),
             Token::Whitespace => "a space".to_string(),

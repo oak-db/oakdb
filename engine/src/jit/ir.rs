@@ -142,7 +142,7 @@ impl Ir {
         unsafe { self.const_int(self.i64, n) }
     }
 
-    /// The constant `value`, of its type: a number, `BOOL`, `TIME` or `UUID`.
+    /// The constant `value`, of its type: a number, `BOOL`, `TIME`, `DURATION` or `UUID`.
     ///
     /// # Panics
     /// For a string, as `type_of`.
@@ -157,7 +157,9 @@ impl Ir {
                 ValueRef::I8(value) => self.const_int(ty, i64::from(value).cast_unsigned()),
                 ValueRef::I16(value) => self.const_int(ty, i64::from(value).cast_unsigned()),
                 ValueRef::I32(value) => self.const_int(ty, i64::from(value).cast_unsigned()),
-                ValueRef::I64(value) => self.const_int(ty, value.cast_unsigned()),
+                ValueRef::I64(value) | ValueRef::Duration(value) => {
+                    self.const_int(ty, value.cast_unsigned())
+                }
                 ValueRef::U8(value) => self.const_int(ty, value.into()),
                 ValueRef::U16(value) => self.const_int(ty, value.into()),
                 ValueRef::U32(value) => self.const_int(ty, value.into()),

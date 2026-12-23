@@ -103,7 +103,7 @@ WHERE ts >= date('2024-01-15')
 GROUP BY symbol
 ORDER BY symbol;
 
-SELECT bucket(ts, 60000) AS minute, sum(size) FROM trades GROUP BY bucket(ts, 60000);
+SELECT bucket(ts, 1m) AS minute, sum(size) FROM trades GROUP BY bucket(ts, 1m);
 
 DELETE FROM trades WHERE symbol = 'MSFT';
 ```
