@@ -122,23 +122,54 @@ impl Table<'_, '_> {
     }
 }
 
-/// `spec`, of a query of `tables`, with each column as `t.price` (see `resolved`).
+/// `spec`, of a query of `tables`, with each column as `t.price`, and what it takes of one of
+/// `windows` in place of its name (see `resolved`).
 ///
 /// # Errors
 /// As `resolved`.
 pub(super) fn resolved_window<'t>(
     spec: &WindowSpec<'t>,
     tables: &[Table<'_, 't>],
+    windows: &[(Name<'t>, WindowSpec<'t>)],
 ) -> Result<WindowSpec<'t>, Error<'t>> {
+    if let Some(name) = &spec.base {
+        let base = window_named(name, windows)?;
+        if base.frame.is_some() && spec.frame.is_some() {
+            let message = format!("the window '{}' already has a ROWS or a RANGE", name.name);
+            return Err(Error::new(ErrorKind::Invalid, name.text, message));
+        }
+        let frame = spec.frame.clone().or_else(|| base.frame.clone());
+        return Ok(WindowSpec { frame, text: spec.text, ..base.clone() });
+    }
     let partition_by = spec.partition_by.iter().map(|value| resolved(value, tables, &[]));
     let order_by = spec.order_by.iter().map(|order| {
         Ok(OrderItem { expr: resolved(&order.expr, tables, &[])?, descending: order.descending })
     });
     Ok(WindowSpec {
+        base: None,
+        frame: spec.frame.clone(),
         partition_by: partition_by.collect::<Result<_, _>>()?,
         order_by: order_by.collect::<Result<_, _>>()?,
         text: spec.text,
     })
+}
+
+/// The window that `windows` call `name`.
+///
+/// # Errors
+/// If there's none.
+fn window_named<'w, 't>(
+    name: &Name<'t>,
+    windows: &'w [(Name<'t>, WindowSpec<'t>)],
+) -> Result<&'w WindowSpec<'t>, Error<'t>> {
+    let Some((_, spec)) = windows.iter().find(|(named, _)| named == name) else {
+        let message = format!(
+            "no window '{0}' here: name it, as in WINDOW {0} AS (PARTITION BY symbol ORDER BY ts)",
+            name.name
+        );
+        return Err(Error::new(ErrorKind::Invalid, name.text, message));
+    };
+    Ok(spec)
 }
 
 /// `expr`, of a query of `tables`, with each column as `t.price`, by what the query calls its
@@ -200,24 +231,14 @@ pub(super) fn resolved<'t>(
         },
         ExprKind::Over(over) => {
             let spec = match &over.window {
-                Window::Spec(spec) => resolved_window(spec, tables)?,
-                Window::Named(name) => {
-                    let Some((_, spec)) = windows.iter().find(|(named, _)| named == name) else {
-                        let name = &name.name;
-                        let message = format!(
-                            "no window '{name}' here: name it, as in WINDOW {name} AS (PARTITION \
-                             BY symbol ORDER BY ts)"
-                        );
-                        return error(ErrorKind::Invalid, message);
-                    };
-                    spec.clone()
-                }
+                Window::Spec(spec) => resolved_window(spec, tables, windows)?,
+                Window::Named(name) => window_named(name, windows)?.clone(),
             };
             let arguments = over.arguments.iter().map(|value| resolved(value, tables, windows));
             ExprKind::Over(Box::new(Over {
                 function: over.function.clone(),
                 arguments: arguments.collect::<Result<_, _>>()?,
-                window: Window::Spec(spec),
+                window: Window::Spec(Box::new(spec)),
             }))
         }
         kind => kind.clone(),

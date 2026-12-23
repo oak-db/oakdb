@@ -110,6 +110,33 @@ impl Functions {
         self.get(name).iter().find(|function| function.signature == *signature)
     }
 
+    /// Whether what `aggregate` comes to over two groups can be merged: it and every aggregate it's
+    /// computed from have a `MERGE`.
+    pub(crate) fn merges(&self, aggregate: &Aggregate) -> bool {
+        let version = self.version(&aggregate.function, &aggregate.signature);
+        match version.and_then(|version| version.body.as_ref()) {
+            Some(Body::Aggregate { value, condition }) => {
+                let mut merges = |inner: &Aggregate| self.merges(inner);
+                value.all_inputs(&mut merges)
+                    && condition.as_ref().is_none_or(|condition| condition.all_inputs(&mut merges))
+            }
+            Some(Body::Accumulator { step, merge: Some(merge), .. }) => {
+                // Its own value is there too.
+                let merges = |inner: &Aggregate| {
+                    (&inner.function, &inner.signature)
+                        == (&aggregate.function, &aggregate.signature)
+                        || self.merges(inner)
+                };
+                merge.all_inputs(&mut |input| merges(&input.aggregate))
+                    && step.all_inputs(&mut |input| match input {
+                        StepInput::Parameter(_) => true,
+                        StepInput::Aggregate(inner) => merges(inner),
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the function called `name`, in lowercase, is an aggregate.
     pub(crate) fn is_aggregate(&self, name: &str) -> bool {
         self.by_name.get(name).is_some_and(|overloads| overloads.kind == Kind::Aggregate)

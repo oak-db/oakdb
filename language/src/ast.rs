@@ -9,11 +9,12 @@ use crate::parser::SyntaxTree;
 use crate::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage};
 use crate::symbols::{NonTerminal, Token};
 use crate::syntax::{
-    self, Declaration, Join, Name, Projection, Query, SelectItem, TableReference, WindowSpec,
+    self, Declaration, Frame, FrameStart, FrameUnit, Join, Name, Projection, Query, SelectItem,
+    TableReference, WindowSpec,
 };
 use crate::tokenizer::LocatedToken;
 use crate::types::{DataType, TimeUnit};
-use expr::{build_expr, build_expr_list};
+use expr::{build_expr, build_expr_list, build_literal};
 use std::num::NonZeroU32;
 
 /// A parsed statement or declaration.
@@ -164,23 +165,66 @@ fn build_named_window<'t>(node: &SyntaxTree<'t>) -> Result<(Name<'t>, WindowSpec
     Ok((identifier(name), build_window_spec(lparen, spec, rparen)?))
 }
 
-/// `WindowSpec ::= PartitionByClause OrderByClause`, in its parentheses.
+/// `WindowSpec ::= [ PARTITION BY ExprList OrderByClause FrameClause ]`
+/// `             | ORDER BY OrderList FrameClause | Identifier FrameClause`, in its parentheses.
 fn build_window_spec<'t>(
     lparen: &SyntaxTree<'t>,
     spec: &SyntaxTree<'t>,
     rparen: &SyntaxTree<'t>,
 ) -> Result<WindowSpec<'t>, Error<'t>> {
-    let ([partition_by, order_by], SyntaxTree::Leaf(lparen), SyntaxTree::Leaf(rparen)) =
-        (children(spec, NonTerminal::WindowSpec), lparen, rparen)
-    else {
+    let (SyntaxTree::Leaf(lparen), SyntaxTree::Leaf(rparen)) = (lparen, rparen) else {
         malformed(NonTerminal::WindowSpec);
     };
-    Ok(WindowSpec {
-        partition_by: optional(partition_by, NonTerminal::PartitionByClause, build_expr_list)?
-            .unwrap_or_default(),
-        order_by: build_order_by(order_by)?,
+    let mut window = WindowSpec {
+        base: None,
+        partition_by: Vec::new(),
+        order_by: Vec::new(),
+        frame: None,
         text: lparen.text.to(rparen.text),
-    })
+    };
+    let frame = match children(spec, NonTerminal::WindowSpec) {
+        [] => return Ok(window),
+        [_partition, _by, partition_by, order_by, frame] => {
+            window.partition_by = build_expr_list(partition_by)?;
+            window.order_by = build_order_by(order_by)?;
+            frame
+        }
+        [_order, _by, order_by, frame] => {
+            window.order_by = list(order_by, NonTerminal::OrderList, build_order_item)?;
+            frame
+        }
+        [base, frame] => {
+            window.base = Some(identifier(base));
+            frame
+        }
+        _ => malformed(NonTerminal::WindowSpec),
+    };
+    window.frame = build_frame(frame);
+    Ok(window)
+}
+
+/// `FrameClause ::= [ FrameUnit FrameStart ] | FrameUnit BETWEEN FrameStart AND CURRENT ROW`
+fn build_frame<'t>(node: &SyntaxTree<'t>) -> Option<Frame<'t>> {
+    let (unit, start) = match children(node, NonTerminal::FrameClause) {
+        [] => return None,
+        [unit, start] | [unit, _, start, ..] => (unit, start),
+        _ => malformed(NonTerminal::FrameClause),
+    };
+    let unit = match token(unit, NonTerminal::FrameUnit).token {
+        Token::Rows => FrameUnit::Rows,
+        _ => FrameUnit::Range,
+    };
+    // `FrameStart ::= UNBOUNDED PRECEDING | CURRENT ROW | DecimalLiteral PRECEDING`
+    // `             | DurationLiteral PRECEDING`
+    let [SyntaxTree::Leaf(start), _] = children(start, NonTerminal::FrameStart) else {
+        malformed(NonTerminal::FrameStart);
+    };
+    let start = match start.token {
+        Token::Unbounded => FrameStart::Unbounded,
+        Token::Current => FrameStart::CurrentRow,
+        _ => FrameStart::Preceding(build_literal(start)),
+    };
+    Some(Frame { unit, start, text: node.text().expect("a frame has tokens") })
 }
 
 /// `OrderByClause ::= [ ORDER BY OrderList ]`

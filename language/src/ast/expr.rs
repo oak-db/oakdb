@@ -9,6 +9,7 @@ use crate::error::{Error, ErrorKind};
 use crate::parser::{MAX_DEPTH, SyntaxTree};
 use crate::symbols::{NonTerminal, Token};
 use crate::syntax::{self, ExprKind, Over, Text, Window};
+use crate::tokenizer::LocatedToken;
 use crate::types::DataType;
 
 /// `ExprList ::= Expr | ExprList , Expr`
@@ -125,32 +126,7 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
 /// `         | Identifier . Identifier [ ( Arguments ) ]`
 fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>> {
     match children(node, NonTerminal::Factor) {
-        [SyntaxTree::Leaf(literal)] => {
-            let text = literal.text.as_str();
-            let kind = match literal.token {
-                Token::DecimalLiteral => ExprKind::DecimalLiteral(text.to_string()),
-                Token::FloatLiteral => ExprKind::FloatLiteral(text.to_string()),
-                // Without their prefix.
-                Token::BinaryLiteral => ExprKind::BinaryLiteral(text[2..].to_string()),
-                Token::OctalLiteral => ExprKind::OctalLiteral(text[2..].to_string()),
-                Token::HexLiteral => ExprKind::HexLiteral(text[2..].to_string()),
-                Token::DurationLiteral => {
-                    let count = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-                    let unit = duration::unit(&text[count.len()..]);
-                    let unit = unit.expect("the tokenizer takes only units");
-                    ExprKind::DurationLiteral { count: count.to_string(), unit }
-                }
-                // Without its quotes.
-                Token::StringLiteral => {
-                    ExprKind::StringLiteral(text[1..text.len() - 1].to_string())
-                }
-                Token::True => ExprKind::BoolLiteral(true),
-                Token::False => ExprKind::BoolLiteral(false),
-                Token::Null => ExprKind::NullLiteral,
-                _ => malformed(NonTerminal::Factor),
-            };
-            Ok(syntax::Expr { kind, text: literal.text })
-        }
+        [SyntaxTree::Leaf(literal)] => Ok(build_literal(literal)),
         [column] => {
             let name = token(column, NonTerminal::Identifier);
             Ok(syntax::Expr {
@@ -190,7 +166,9 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
             let end = window.text().expect("a window has tokens");
             let window = match children(window, NonTerminal::Window) {
                 [name] => Window::Named(identifier(name)),
-                [lparen, spec, rparen] => Window::Spec(build_window_spec(lparen, spec, rparen)?),
+                [lparen, spec, rparen] => {
+                    Window::Spec(Box::new(build_window_spec(lparen, spec, rparen)?))
+                }
                 _ => malformed(NonTerminal::Window),
             };
             let function = name.text.as_str().to_ascii_lowercase();
@@ -226,6 +204,32 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
         }
         _ => malformed(NonTerminal::Factor),
     }
+}
+
+/// A value of one token.
+pub(super) fn build_literal<'t>(literal: &LocatedToken<'t>) -> syntax::Expr<'t> {
+    let text = literal.text.as_str();
+    let kind = match literal.token {
+        Token::DecimalLiteral => ExprKind::DecimalLiteral(text.to_string()),
+        Token::FloatLiteral => ExprKind::FloatLiteral(text.to_string()),
+        // Without their prefix.
+        Token::BinaryLiteral => ExprKind::BinaryLiteral(text[2..].to_string()),
+        Token::OctalLiteral => ExprKind::OctalLiteral(text[2..].to_string()),
+        Token::HexLiteral => ExprKind::HexLiteral(text[2..].to_string()),
+        Token::DurationLiteral => {
+            let count = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let unit = duration::unit(&text[count.len()..]);
+            let unit = unit.expect("the tokenizer takes only units");
+            ExprKind::DurationLiteral { count: count.to_string(), unit }
+        }
+        // Without its quotes.
+        Token::StringLiteral => ExprKind::StringLiteral(text[1..text.len() - 1].to_string()),
+        Token::True => ExprKind::BoolLiteral(true),
+        Token::False => ExprKind::BoolLiteral(false),
+        Token::Null => ExprKind::NullLiteral,
+        _ => malformed(NonTerminal::Factor),
+    };
+    syntax::Expr { kind, text: literal.text }
 }
 
 /// `Arguments ::= [ ExprList ]`

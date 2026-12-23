@@ -27,8 +27,14 @@
 //! WindowClause         ::= [ WINDOW NamedWindowList ]
 //! NamedWindowList      ::= NamedWindow | NamedWindowList , NamedWindow
 //! NamedWindow          ::= Identifier AS ( WindowSpec )
-//! WindowSpec           ::= PartitionByClause OrderByClause
-//! PartitionByClause    ::= [ PARTITION BY ExprList ]
+//! WindowSpec           ::= [ PARTITION BY ExprList OrderByClause FrameClause ]
+//!                        | ORDER BY OrderList FrameClause
+//!                        | Identifier FrameClause        -- one that WINDOW names
+//! FrameClause          ::= [ FrameUnit FrameStart ]
+//!                        | FrameUnit BETWEEN FrameStart AND CURRENT ROW
+//! FrameUnit            ::= ROWS | RANGE
+//! FrameStart           ::= UNBOUNDED PRECEDING | CURRENT ROW
+//!                        | DecimalLiteral PRECEDING | DurationLiteral PRECEDING
 //! OrderByClause        ::= [ ORDER BY OrderList ]
 //! LimitClause          ::= [ LIMIT Expr ]
 //! OrderList            ::= OrderItem | OrderList , OrderItem
@@ -133,7 +139,9 @@
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
-//!                        | ASOF | JOIN | ON | WINDOW | PARTITION | OVER | KEY | INLINE | NULLABLE | ASC | DESC | IS
+//!                        | ASOF | JOIN | ON | WINDOW | PARTITION | OVER | ROWS | RANGE | BETWEEN
+//!                        | UNBOUNDED | PRECEDING | CURRENT | ROW
+//!                        | KEY | INLINE | NULLABLE | ASC | DESC | IS
 //!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | RLE | BITPACK | DICTIONARY
 //!                        | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
@@ -226,9 +234,20 @@ pub(super) fn productions() -> Vec<Production> {
         rule(NamedWindowList, [NT(NamedWindow)]),
         rule(NamedWindowList, [NT(NamedWindowList), T(Comma), NT(NamedWindow)]),
         rule(NamedWindow, [NT(Identifier), T(As), T(LParen), NT(WindowSpec), T(RParen)]),
-        rule(WindowSpec, [NT(PartitionByClause), NT(OrderByClause)]),
-        rule(PartitionByClause, []),
-        rule(PartitionByClause, [T(Partition), T(By), NT(ExprList)]),
+        // `PARTITION` and `ROWS` can be names, so no clause that may be empty comes first.
+        rule(WindowSpec, []),
+        rule(WindowSpec, [T(Partition), T(By), NT(ExprList), NT(OrderByClause), NT(FrameClause)]),
+        rule(WindowSpec, [T(Order), T(By), NT(OrderList), NT(FrameClause)]),
+        rule(WindowSpec, [NT(Identifier), NT(FrameClause)]),
+        rule(FrameClause, []),
+        rule(FrameClause, [NT(FrameUnit), NT(FrameStart)]),
+        rule(FrameClause, [NT(FrameUnit), T(Between), NT(FrameStart), T(And), T(Current), T(Row)]),
+        rule(FrameUnit, [T(Rows)]),
+        rule(FrameUnit, [T(Range)]),
+        rule(FrameStart, [T(Unbounded), T(Preceding)]),
+        rule(FrameStart, [T(Current), T(Row)]),
+        rule(FrameStart, [T(DecimalLiteral), T(Preceding)]),
+        rule(FrameStart, [T(DurationLiteral), T(Preceding)]),
         rule(OrderByClause, []),
         rule(OrderByClause, [T(Order), T(By), NT(OrderList)]),
         rule(LimitClause, []),

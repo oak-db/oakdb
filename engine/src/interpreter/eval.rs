@@ -104,7 +104,14 @@ pub(super) fn bodies<'e>(
 }
 
 /// Adds to `bodies` those `expr` calls that it doesn't have yet (see `bodies`).
-fn add_bodies(expr: &Expr, functions: &Functions, bodies: &mut Bodies) -> Result<(), ExecuteError> {
+///
+/// # Errors
+/// As `bodies`.
+pub(super) fn add_bodies(
+    expr: &Expr,
+    functions: &Functions,
+    bodies: &mut Bodies,
+) -> Result<(), ExecuteError> {
     match expr {
         Expr::Constant(_) | Expr::Null(_) | Expr::Input(_) => {}
         Expr::Call { function, arguments, signature } => {

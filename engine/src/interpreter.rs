@@ -15,6 +15,7 @@ mod window;
 pub use direct_insert::direct_insert;
 pub use output::{MAX_RESULT_BYTES, ResultStream};
 pub use state::EngineState;
+pub use window::MAX_ROWS;
 
 use crate::error::ExecuteError;
 use crate::storage::TableSchema;

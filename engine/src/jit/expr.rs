@@ -5,8 +5,7 @@ use super::ir::Ir;
 use super::layout::{self, Field};
 use crate::error::EvaluationError;
 use crate::functions::{self, Bodies};
-use crate::jit::Expr;
-use crate::jit::Input;
+use crate::jit::{Expr, Input, Query};
 use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::{Functions, Signature};
 use language::typed::call_can_be_null;
@@ -30,8 +29,8 @@ pub(crate) struct RowContext<'a> {
     pub access: RowAccess,
     /// Where computing the row's values raises its errors.
     pub errors: &'a Errors,
-    /// In a `STEP`, each slot's value before the row, which `Slot(k)` reads.
-    pub slots: &'a [LLVMValueRef],
+    /// What `Slot(k)` reads: in a `STEP`, each slot's value before the row.
+    pub slots: &'a [Emitted],
     /// In a function's body, its parameters, which `Parameter(i)` reads.
     pub parameters: &'a [Emitted],
     /// The bodies of the functions the values call that have one.
@@ -51,7 +50,30 @@ pub(crate) enum RowAccess {
     Columns { bases: Vec<LLVMValueRef>, i: LLVMValueRef },
 }
 
-impl RowContext<'_> {
+impl<'a> RowContext<'a> {
+    /// The row at `access` of `query`'s, with no slots or parameters.
+    pub(super) fn of(
+        ir: &'a Ir,
+        query: &'a Query<'a>,
+        access: RowAccess,
+        errors: &'a Errors,
+        arena: LLVMValueRef,
+    ) -> Self {
+        RowContext {
+            ir,
+            column_types: query.types,
+            fields: query.fields,
+            null_flags: query.null_flags,
+            access,
+            errors,
+            slots: &[],
+            parameters: &[],
+            bodies: query.bodies,
+            functions: query.functions,
+            arena,
+        }
+    }
+
     /// Emits the address of field `f`: `&row->f`, or `&f[i]`.
     pub unsafe fn address(&self, f: usize) -> LLVMValueRef {
         unsafe {
@@ -142,7 +164,7 @@ impl Emit for Expr {
                     };
                     return Emitted { value, null: row.emit_null(*c) };
                 }
-                Expr::Input(Input::Slot(k)) => row.slots[*k],
+                Expr::Input(Input::Slot(k)) => return row.slots[*k],
                 Expr::Input(Input::Parameter(i)) => return row.parameters[*i],
                 Expr::Input(Input::Key(_)) => {
                     unreachable!("a group's values are computed by eval")
@@ -385,8 +407,8 @@ fn flag(error: EvaluationError) -> u64 {
         EvaluationError::TooLarge => TOO_LARGE,
         EvaluationError::NotWhole => NOT_WHOLE,
         EvaluationError::NoWidth => NO_WIDTH,
-        EvaluationError::NotADate | EvaluationError::NotAUuid => {
-            unreachable!("a date or a UUID is computed before the loop (see `fold`)")
+        EvaluationError::NotADate | EvaluationError::NotAUuid | EvaluationError::FrameTooLong => {
+            unreachable!("the loop doesn't compute a date, a UUID or a frame")
         }
     }
 }
