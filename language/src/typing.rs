@@ -187,7 +187,7 @@ fn resolve<'t, R: Clone>(
         ExprKind::Call { function, types, arguments } => {
             call(expr, function, types, arguments, functions, leaf)?
         }
-        ExprKind::Column(_) | ExprKind::Side { .. } => {
+        ExprKind::Column(_) | ExprKind::Qualified { .. } => {
             unreachable!("check passed {expr} only where it's a leaf")
         }
     })

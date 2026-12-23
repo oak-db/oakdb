@@ -3,7 +3,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::schema::ColumnSchema;
-use crate::syntax::{self, ExprKind};
+use crate::syntax::{self, ExprKind, TableReference};
 
 /// Whether `expr` is a call of an aggregate.
 pub(super) fn is_aggregate(expr: &syntax::Expr, functions: &Functions) -> bool {
@@ -48,7 +48,7 @@ pub(crate) fn constant<'t>(
     expr: &syntax::Expr<'t>,
     functions: &Functions,
 ) -> Result<(), Error<'t>> {
-    no_side(expr)?;
+    unqualified(expr)?;
     let read = expr
         .walk()
         .find(|part| matches!(part.kind, ExprKind::Column(_)) || is_aggregate(part, functions));
@@ -62,43 +62,60 @@ pub(crate) fn constant<'t>(
     Ok(())
 }
 
-/// Checks `expr` has no `LEFT.` or `RIGHT.`, which only a `MERGE` has.
+/// Checks `expr` has no qualified name, as `t.price` or `LEFT.avg`: only a `SELECT` or a `DELETE`
+/// has tables to name, and only a `MERGE` has sides.
 ///
 /// # Errors
 /// At the first.
-pub(super) fn no_side<'t>(expr: &syntax::Expr<'t>) -> Result<(), Error<'t>> {
-    if let Some(part) = expr.walk().find(|part| matches!(part.kind, ExprKind::Side { .. })) {
+pub(super) fn unqualified<'t>(expr: &syntax::Expr<'t>) -> Result<(), Error<'t>> {
+    if let Some(part) = expr.walk().find(|part| matches!(part.kind, ExprKind::Qualified { .. })) {
         return Err(Error::new(
             ErrorKind::Invalid,
             part.text,
-            format!("{part}: LEFT. and RIGHT. are only in an aggregate's MERGE"),
+            format!("{part}: there's no table to read here, and only a MERGE has LEFT and RIGHT"),
         ));
     }
     Ok(())
 }
 
-/// Checks every name in `expr` is one of `columns`, of the table `table`, and it has no side.
+/// `expr`, of a query of `table`, with each `t.price` as the column `price`, so it's equal to a
+/// `price` written alone.
 ///
 /// # Errors
-/// At the first name that isn't.
-pub(super) fn columns_exist<'t>(
+/// At the first name that isn't the table's, or one of its `columns`.
+pub(super) fn resolved<'t>(
     expr: &syntax::Expr<'t>,
+    table: &TableReference<'t>,
     columns: &[ColumnSchema],
-    table: &str,
-) -> Result<(), Error<'t>> {
-    no_side(expr)?;
-    for part in expr.walk() {
-        if let ExprKind::Column(name) = &part.kind
-            && !columns.iter().any(|c| c.name == *name)
-        {
-            return Err(Error::new(
-                ErrorKind::ColumnNotFound,
-                part.text,
-                format!("no such column '{name}' in table '{table}'"),
-            ));
+) -> Result<syntax::Expr<'t>, Error<'t>> {
+    let error = |kind, message| Err(Error::new(kind, expr.text, message));
+    let kind = match &expr.kind {
+        ExprKind::Qualified { qualifier, .. } if qualifier != table.called() => {
+            let message = format!("no table '{qualifier}' here, only '{}'", table.called());
+            return error(ErrorKind::TableNotFound, message);
         }
-    }
-    Ok(())
+        ExprKind::Qualified { value, .. } => {
+            if !matches!(value.kind, ExprKind::Column(_)) {
+                let message = format!("{expr}: a table has columns, not functions");
+                return error(ErrorKind::Invalid, message);
+            }
+            resolved(value, table, columns)?.kind
+        }
+        ExprKind::Column(name) if !columns.iter().any(|c| c.name == *name) => {
+            let message = format!("no such column '{name}' in table '{}'", table.name.name);
+            return error(ErrorKind::ColumnNotFound, message);
+        }
+        ExprKind::Call { function, types, arguments } => ExprKind::Call {
+            function: function.clone(),
+            types: types.clone(),
+            arguments: arguments
+                .iter()
+                .map(|argument| resolved(argument, table, columns))
+                .collect::<Result<_, _>>()?,
+        },
+        kind => kind.clone(),
+    };
+    Ok(syntax::Expr { kind, text: expr.text })
 }
 
 /// Checks `expr`, a `WHERE` or `GROUP BY` value, has no aggregate.

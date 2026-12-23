@@ -115,7 +115,7 @@ pub fn statement<'t, C: Context>(
 /// At the first rule it breaks, or the first value of a type its use doesn't take.
 fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Select, Error<'t>> {
     let functions = context.functions();
-    let columns = check::table(context, &query.table)?.columns();
+    let columns = check::table(context, &query.table.name)?.columns();
     let checked = check::query(query, columns, functions)?;
 
     // A row's value reads its columns.
@@ -125,14 +125,14 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
         Ok(typing::named(expr, &names, ValueInput::Column))
     };
     let keys = if checked.grouped {
-        let keys = query.group_by.iter().map(|key| typing::value(key, functions, &row));
+        let keys = checked.group_by.iter().map(|key| typing::value(key, functions, &row));
         keys.collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
     };
     // A group's value reads its keys, written as in the `GROUP BY`, and aggregates over it.
     let group = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, ValueInput> {
-        if let Some(i) = query.group_by.iter().position(|key| key == expr) {
+        if let Some(i) = checked.group_by.iter().position(|key| key == expr) {
             return Ok(Some((Expr::Input(ValueInput::Key(i)), keys[i].1)));
         }
         let aggregate = typing::aggregate(expr, functions, &row)?;
@@ -149,13 +149,13 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
             item.alias.as_ref().map_or_else(|| item.expr.to_string(), |alias| alias.name.clone());
         items.push(Item { value, name, column_type });
     }
-    let mut order_by = Vec::with_capacity(query.order_by.len());
-    for order in &query.order_by {
+    let mut order_by = Vec::with_capacity(checked.order_by.len());
+    for order in &checked.order_by {
         let (value, _) = typing::value(&order.expr, functions, of_result)?;
         order_by.push(typed::OrderItem { value, descending: order.descending });
     }
 
-    let filter = match &query.filter {
+    let filter = match &checked.filter {
         Some(filter) => Some(typing::condition(filter, functions, &row)?),
         None => None,
     };
@@ -168,7 +168,7 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
         None => None,
     };
 
-    let table = query.table.name.clone();
+    let table = query.table.name.name.clone();
     let group_by = checked.grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
     Ok(typed::Select { table, filter, group_by, items, order_by, limit })
 }
@@ -196,7 +196,7 @@ fn delete_query<'t, C: Context>(
         })
         .collect();
     Ok(Query {
-        table: table.clone(),
+        table: syntax::TableReference { name: table.clone(), alias: None },
         projection: syntax::Projection::Named(items),
         filter: Some(filter.clone()),
         group_by: Vec::new(),

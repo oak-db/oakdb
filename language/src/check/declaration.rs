@@ -1,9 +1,9 @@
 //! A function's declaration: its names and type variables, and its body.
 
-use super::expr::{constant, is_aggregate, no_nested_aggregate, no_side, uncovered};
+use super::expr::{constant, is_aggregate, no_nested_aggregate, uncovered, unqualified};
 use crate::error::{Error, ErrorKind};
 use crate::functions::{Body, Function, Functions};
-use crate::syntax::{self, Declaration, Definition, ExprKind, Kind, Name, TypeExpr};
+use crate::syntax::{self, Declaration, Definition, ExprKind, Kind, Name, Side, TypeExpr};
 use std::collections::HashSet;
 use std::hash::Hash;
 
@@ -126,7 +126,7 @@ fn computed<'t>(
         ));
     }
     names(declaration, expr, false)?;
-    no_side(expr)?;
+    unqualified(expr)?;
     no_nested_aggregate(expr, functions)?;
     match declaration.kind {
         Kind::Aggregate => {
@@ -218,10 +218,10 @@ fn kept<'t>(
         );
     }
     names(declaration, start, false)?;
-    no_side(start)?;
+    unqualified(start)?;
 
     names(declaration, step, true)?;
-    no_side(step)?;
+    unqualified(step)?;
     no_nested_aggregate(step, functions)?;
     only_kept(step, functions)?;
     let aggregates = step.walk().filter(|part| is_aggregate(part, functions));
@@ -283,12 +283,15 @@ fn merged<'t>(
     let function = &declaration.name.name;
     let invalid = |message| Err(Error::new(ErrorKind::Invalid, expr.text, message));
     match &expr.kind {
-        ExprKind::Side { value, .. } => match &value.kind {
+        ExprKind::Qualified { qualifier, .. } if Side::named(qualifier).is_none() => {
+            invalid(format!("{expr}: a MERGE reads only LEFT and RIGHT, not {qualifier}"))
+        }
+        ExprKind::Qualified { value, .. } => match &value.kind {
             ExprKind::Column(name) if name == function => Ok(()),
             ExprKind::Call { arguments, .. } if is_aggregate(value, functions) => {
                 for argument in arguments {
                     names(declaration, argument, false)?;
-                    no_side(argument)?;
+                    unqualified(argument)?;
                 }
                 no_nested_aggregate(value, functions)
             }

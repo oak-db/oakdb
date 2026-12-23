@@ -68,7 +68,7 @@ impl Statement<'_> {
             StatementKind::Select(query)
             | StatementKind::Explain(query)
             | StatementKind::ExplainAnalyze(query) => {
-                vec![&query.table.name]
+                vec![&query.table.name.name]
             }
             StatementKind::Insert { table, .. }
             | StatementKind::Delete { table, .. }
@@ -86,12 +86,26 @@ impl Statement<'_> {
 
 #[derive(Debug)]
 pub struct Query<'t> {
-    pub table: Name<'t>,
+    pub table: TableReference<'t>,
     pub projection: Projection<'t>,
     pub filter: Option<Expr<'t>>,
     pub group_by: Vec<Expr<'t>>,
     pub order_by: Vec<OrderItem<'t>>,
     pub limit: Option<Expr<'t>>,
+}
+
+/// A table a `SELECT` reads, and its `AS` name.
+#[derive(Debug)]
+pub struct TableReference<'t> {
+    pub name: Name<'t>,
+    pub alias: Option<Name<'t>>,
+}
+
+impl TableReference<'_> {
+    /// What the `SELECT` calls it: its `AS` name, if it has one.
+    pub(crate) fn called(&self) -> &str {
+        &self.alias.as_ref().unwrap_or(&self.name).name
+    }
 }
 
 /// What a `SELECT` returns.
@@ -148,10 +162,10 @@ pub enum ExprKind<'t> {
         types: Vec<DataType>,
         arguments: Vec<Expr<'t>>,
     },
-    /// In a `MERGE`, an aggregate of one side: `LEFT.avg`, or `RIGHT.count()`. `value` is a
-    /// `Column`, the aggregate being declared, or a `Call`.
-    Side {
-        side: Side,
+    /// `t.price`, a table's column, or in a `MERGE`, an aggregate of one side: `LEFT.avg`, or
+    /// `RIGHT.count()`. `value` is a `Column` or a `Call`.
+    Qualified {
+        qualifier: String,
         value: Box<Expr<'t>>,
     },
 }
@@ -161,6 +175,17 @@ pub enum ExprKind<'t> {
 pub enum Side {
     Left,
     Right,
+}
+
+impl Side {
+    /// The side a `MERGE` calls `name`.
+    pub(crate) fn named(name: &str) -> Option<Side> {
+        match name.to_ascii_lowercase().as_str() {
+            "left" => Some(Side::Left),
+            "right" => Some(Side::Right),
+            _ => None,
+        }
+    }
 }
 
 impl<'t> Expr<'t> {
@@ -174,11 +199,11 @@ impl<'t> Expr<'t> {
         })
     }
 
-    /// A call's arguments, or a side's value; none for anything else.
+    /// A call's arguments, or a qualified value; none for anything else.
     pub(crate) fn operands(&self) -> &[Expr<'t>] {
         match &self.kind {
             ExprKind::Call { arguments, .. } => arguments,
-            ExprKind::Side { value, .. } => std::slice::from_ref(value),
+            ExprKind::Qualified { value, .. } => std::slice::from_ref(value),
             _ => &[],
         }
     }

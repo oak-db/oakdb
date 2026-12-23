@@ -1,18 +1,20 @@
 //! Checks a `SELECT`, and so an `EXPLAIN` of one.
 
 use super::expr::{
-    columns_exist, constant, has_aggregate, no_aggregate, no_nested_aggregate, reads_rows,
-    uncovered,
+    constant, has_aggregate, no_aggregate, no_nested_aggregate, reads_rows, resolved, uncovered,
 };
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::schema::ColumnSchema;
-use crate::syntax::{self, ExprKind, Name, Projection, Query, SelectItem};
+use crate::syntax::{self, ExprKind, Name, OrderItem, Projection, Query, SelectItem};
 
-/// The expanded items, and whether the query is grouped.
+/// A query's values, each column by its name alone, and whether it's grouped.
 pub(crate) struct CheckedQuery<'t> {
     /// With `*` as one item per column.
     pub items: Vec<SelectItem<'t>>,
+    pub filter: Option<syntax::Expr<'t>>,
+    pub group_by: Vec<syntax::Expr<'t>>,
+    pub order_by: Vec<OrderItem<'t>>,
     /// It has a `GROUP BY` or an aggregate.
     pub grouped: bool,
 }
@@ -26,7 +28,7 @@ pub(crate) fn check<'t>(
     columns: &[ColumnSchema],
     functions: &Functions,
 ) -> Result<CheckedQuery<'t>, Error<'t>> {
-    let table = &query.table.name;
+    let resolved = |expr: &syntax::Expr<'t>| resolved(expr, &query.table, columns);
 
     // `SELECT *` has no `GROUP BY`.
     if let Projection::All(star) = &query.projection
@@ -40,36 +42,38 @@ pub(crate) fn check<'t>(
     }
 
     // SELECT and ORDER BY values: aggregates allowed, but not nested.
-    let items = items(&query.projection, columns);
-    for item in &items {
-        columns_exist(&item.expr, columns, table)?;
+    let mut items = items(&query.projection, columns);
+    for item in &mut items {
+        item.expr = resolved(&item.expr)?;
         no_nested_aggregate(&item.expr, functions)?;
     }
-    for order in &query.order_by {
-        columns_exist(&order.expr, columns, table)?;
+    let mut order_by = query.order_by.clone();
+    for order in &mut order_by {
+        order.expr = resolved(&order.expr)?;
         no_nested_aggregate(&order.expr, functions)?;
         reads_rows(&order.expr, "ORDER BY", functions)?;
     }
 
     // WHERE and GROUP BY values are of a row: no aggregates.
-    for key in &query.group_by {
-        columns_exist(key, columns, table)?;
+    let mut group_by = query.group_by.clone();
+    for key in &mut group_by {
+        *key = resolved(key)?;
         no_aggregate(key, functions)?;
         reads_rows(key, "GROUP BY", functions)?;
     }
-    if let Some(filter) = &query.filter {
-        columns_exist(filter, columns, table)?;
+    let filter = query.filter.as_ref().map(resolved).transpose()?;
+    if let Some(filter) = &filter {
         no_aggregate(filter, functions)?;
     }
 
     // Grouped, it reads columns only through its `GROUP BY` values and aggregates.
-    let grouped = !query.group_by.is_empty()
+    let grouped = !group_by.is_empty()
         || items.iter().any(|item| has_aggregate(&item.expr, functions))
-        || query.order_by.iter().any(|order| has_aggregate(&order.expr, functions));
+        || order_by.iter().any(|order| has_aggregate(&order.expr, functions));
     if grouped {
         let values = items.iter().map(|item| &item.expr);
-        let mut values = values.chain(query.order_by.iter().map(|order| &order.expr));
-        if let Some(column) = values.find_map(|value| uncovered(value, &query.group_by, functions))
+        let mut values = values.chain(order_by.iter().map(|order| &order.expr));
+        if let Some(column) = values.find_map(|value| uncovered(value, &group_by, functions))
             && let ExprKind::Column(name) = &column.kind
         {
             return Err(Error::new(
@@ -86,7 +90,7 @@ pub(crate) fn check<'t>(
     if let Some(limit) = &query.limit {
         constant(limit, functions)?;
     }
-    Ok(CheckedQuery { items, grouped })
+    Ok(CheckedQuery { items, filter, group_by, order_by, grouped })
 }
 
 /// The items of `projection`, with `*` as one item per column of `columns`. Each points at the `*`,
