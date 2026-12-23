@@ -131,6 +131,7 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::Tables
         | Token::Key
         | Token::Inline
+        | Token::Nullable
         | Token::Codec
         | Token::Delta
         | Token::Zigzag
@@ -159,6 +160,8 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::Right
         | Token::True
         | Token::False
+        | Token::Null
+        | Token::Is
         | Token::And
         | Token::Or
         | Token::Not => Some(Class::Keyword),

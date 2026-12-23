@@ -26,6 +26,8 @@ pub enum ErrorKind {
     TypeMismatch,
     /// A value outside the range its type can hold.
     OutOfRange,
+    /// A `NULL` for a column that isn't nullable.
+    ColumnNotNullable,
     /// Anything else that can't run as written (e.g. an aggregate in a `WHERE`).
     Invalid,
 }

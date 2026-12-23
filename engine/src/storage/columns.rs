@@ -6,11 +6,13 @@
 //! which the manifest records too.
 //!
 //! ```text
-//! [rows: u64][columns: u64]
-//! [each section's stored length: (columns + 1) * u64]
+//! [rows: u64][sections but the deleted one: u64]
+//! [each section's stored length: (columns + nullable columns + 1) * u64]
 //! [a section per column, compressed, if it is]
 //!     [values: rows * field size]     -- each as in a row (see `jit::layout`)
 //!     [text]                          -- for a TEXT, its contents, back to back
+//! [a section per nullable column, bit-packed, and compressed as the table is]
+//!     [flags: rows * u8]              -- 1 for a NULL
 //! [the deleted section, compressed as the table is]
 //!     [deleted: rows * u8]            -- 1 for a tombstone, whose key is all it holds
 //! ```
@@ -22,29 +24,39 @@ use super::codecs::{StoredColumn, encode_values, join_bytes, split_bytes, stored
 use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
 use super::packing::{self, Values};
 use super::{Codec, Compression, Entry, TableSchema};
-use crate::jit::layout::{self, Field, Place};
+use crate::jit::layout::{self, Place};
 use crate::row::Value;
 use std::io;
+use std::iter::repeat;
 use std::mem::{size_of, size_of_val};
 use std::ops::Range;
 
-/// How many rows and columns the sstable holds.
+/// How many rows and sections the sstable holds.
 const HEADER_LEN: usize = 2 * size_of::<u64>();
 
-/// `entries` as a section per column of `fields`, and their deleted flags.
-/// `write(column, value, field)` writes each field.
+/// `entries`, of a table of `schema`, as a section per field of `layout::fields`, and their deleted
+/// flags. `write(column, value, field)` writes each column's field; a `NULL`'s repeats the previous
+/// row's, which compresses well.
 pub(super) fn lay_out_columns(
     entries: &[Entry],
-    fields: &[Field],
-    key: &[usize],
+    schema: &TableSchema,
     mut write: impl FnMut(usize, &Value, &mut [u8]),
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let sizes: Vec<usize> = fields.iter().map(|&field| layout::field_size(field)).collect();
+    let null_flags = layout::null_flags(schema);
+    let sizes: Vec<usize> = layout::fields(schema).into_iter().map(layout::field_size).collect();
     let mut sections: Vec<Vec<u8>> =
         sizes.iter().map(|size| vec![0; entries.len() * size]).collect();
     let mut deleted = vec![0; entries.len()];
-    write_entries(entries, key, &mut deleted, |i, c, value| {
-        write(c, value, &mut sections[c][i * sizes[c]..]);
+    write_entries(entries, schema.key(), &mut deleted, |i, c, value| {
+        let (at, size) = (i * sizes[c], sizes[c]);
+        if let Some(value) = value {
+            write(c, value, &mut sections[c][at..]);
+            return;
+        }
+        sections[null_flags[c].expect("a NULL's column is nullable")][i] = 1;
+        if i > 0 {
+            sections[c].copy_within(at - size..at, at);
+        }
     });
     (sections, deleted)
 }
@@ -55,7 +67,7 @@ pub(super) struct Section {
     values: Vec<u8>,
     /// What its values refer to.
     text: Vec<u8>,
-    /// Its column, unless it's the deleted section.
+    /// Its column, or a nullable one's flags, unless it's the deleted section.
     column: Option<StoredColumn>,
     /// How to compress it.
     pub compression: Compression,
@@ -95,22 +107,27 @@ pub(super) fn sections(
     codecs: &[Vec<Codec>],
 ) -> io::Result<Vec<Section>> {
     let fields = layout::fields(schema);
-    check_row_widths(entries, fields.len())?;
+    check_row_widths(entries, schema.columns().len())?;
     let mut texts = vec![Vec::new(); fields.len()];
-    let (columns, deleted) = lay_out_columns(entries, &fields, schema.key(), |c, value, bytes| {
+    let (columns, deleted) = lay_out_columns(entries, schema, |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut texts[c]);
     });
-    let stored = stored_columns(schema, codecs, |_| 0).into_iter().zip(schema.columns());
-    let columns = columns.into_iter().zip(texts).zip(stored);
+    let compression = schema.compression();
+    // The flags after the columns are compressed as the table is.
+    let own = schema.columns().iter().map(|column| column.compression).chain(repeat(None));
+    let stored = stored_columns(schema, codecs, |_| 0);
     let mut sections: Vec<Section> = columns
-        .map(|((values, text), (stored, column))| Section {
+        .into_iter()
+        .zip(texts)
+        .zip(stored)
+        .zip(own)
+        .map(|(((values, text), stored), own)| Section {
             values,
             text,
             column: Some(stored),
-            compression: column.compression.unwrap_or(schema.compression()),
+            compression: own.unwrap_or(compression),
         })
         .collect();
-    let compression = schema.compression();
     sections.push(Section { values: deleted, text: Vec::new(), column: None, compression });
     Ok(sections)
 }

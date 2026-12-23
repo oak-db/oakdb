@@ -1,5 +1,6 @@
 //! How rows sit in the batches the compiled loop reads and writes: as arrays of LLVM structs, one
-//! field per column.
+//! field per column, then a `BOOL` per nullable column, its flag, true if the column is `NULL`. Then
+//! the column's own field holds any value of its type.
 //!
 //! | Type                   | Field                                   |
 //! |------------------------|-----------------------------------------|
@@ -69,7 +70,7 @@ impl Field {
     }
 }
 
-/// The fields of a row of `schema`'s table.
+/// The fields of a row of `schema`'s table: its columns', then the flags of the nullable ones.
 #[must_use]
 pub fn fields(schema: &TableSchema) -> Vec<Field> {
     let field = |column: &ColumnSchema| match column.column_type {
@@ -78,7 +79,22 @@ pub fn fields(schema: &TableSchema) -> Vec<Field> {
         }
         column_type => Field::of(column_type.data_type()),
     };
-    schema.columns().iter().map(field).collect()
+    let flags = schema.columns().iter().filter(|column| column.nullable);
+    let flags = flags.map(|_| Field::of(DataType::Bool));
+    schema.columns().iter().map(field).chain(flags).collect()
+}
+
+/// Which of `fields(schema)` is each column's flag; `None` for one that isn't nullable.
+#[must_use]
+pub fn null_flags(schema: &TableSchema) -> Vec<Option<usize>> {
+    flags_after(schema.columns().iter().map(|column| column.nullable))
+}
+
+/// Which field is the flag of each value of a row, where `nullable` says whether each has one, and
+/// they come after the values' own.
+pub(super) fn flags_after(nullable: impl ExactSizeIterator<Item = bool>) -> Vec<Option<usize>> {
+    let mut flags = nullable.len()..;
+    nullable.map(|nullable| if nullable { flags.next() } else { None }).collect()
 }
 
 /// Where each field of a row's struct starts, and the struct's size, in bytes.

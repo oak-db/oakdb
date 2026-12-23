@@ -38,7 +38,8 @@ pub fn statement<'t, C: Context>(
             let schema = check::table(context, table)?;
             let value_of = check::insert(table, schema, columns.as_deref(), rows, functions)?;
             // Types each row's values, in the table's column order: `value_of[i]` is where column
-            // `i`'s value is in the row as written, which may list the columns in another order.
+            // `i`'s value is in the row as written, which may list the columns in another order. One
+            // it leaves out is `NULL`.
             let rows = rows
                 .iter()
                 .map(|row| {
@@ -47,6 +48,10 @@ pub fn statement<'t, C: Context>(
                         .iter()
                         .zip(&value_of)
                         .map(|(column, &value)| {
+                            let Some(value) = value else {
+                                let expr = Expr::Null(column.data_type());
+                                return Ok(WrittenExpr { expr, written: "NULL".to_string() });
+                            };
                             // An error points at the column's name in the INSERT, or at the table.
                             let named =
                                 columns.iter().flatten().find(|name| name.name == column.name);
@@ -205,7 +210,8 @@ fn delete_query<'t, C: Context>(
 /// type.
 ///
 /// # Errors
-/// If it isn't of the column's type, or it's a string the column can't hold.
+/// If it isn't of the column's type, or it's a string the column can't hold, or a `NULL` in one
+/// that isn't nullable.
 fn constant_of<'t>(
     expr: &syntax::Expr<'t>,
     column: &ColumnSchema,
@@ -217,8 +223,10 @@ fn constant_of<'t>(
     let typed =
         typing::value_of(expr, column.data_type(), functions, &|_| Ok(None)).map_err(of_column)?;
     // Check a literal now, so an error can point at it. A computed value is checked when it runs.
-    if let typed::Expr::Constant(value) = &typed {
-        column.check(value, Some(expr.text)).map_err(of_column)?;
+    match &typed {
+        Expr::Constant(value) => column.check(Some(value), Some(expr.text)).map_err(of_column)?,
+        Expr::Null(_) => column.check(None, Some(expr.text)).map_err(of_column)?,
+        _ => {}
     }
     Ok(WrittenExpr { expr: typed, written: expr.to_string() })
 }

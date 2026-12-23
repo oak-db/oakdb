@@ -7,7 +7,7 @@
 //!
 //! Each body is typed against the functions added before it.
 
-use super::{Description, Function, Functions, Origin, Overloads, Signature, body};
+use super::{Body, Description, Function, Functions, Origin, Overloads, Signature, body};
 use crate::check;
 use crate::error::{Error, ErrorKind};
 use crate::syntax::{self, Definition};
@@ -80,10 +80,14 @@ pub(super) fn overloads<'t>(
     });
     let description = Arc::new(Description::new(declaration));
     for (signature, body) in bodies {
-        overloads.add(
-            declaration,
-            Function { signature, description: Arc::clone(&description), body },
-        )?;
+        let can_be_null = |arguments: bool| {
+            matches!(&body, Some(Body::Function(value))
+                if value.can_be_null(functions, &|_| arguments))
+        };
+        let (gives_null, passes_null) = (can_be_null(false), can_be_null(true));
+        let description = Arc::clone(&description);
+        overloads
+            .add(declaration, Function { signature, description, body, gives_null, passes_null })?;
     }
     Ok(overloads)
 }

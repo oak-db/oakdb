@@ -86,6 +86,9 @@ pub(crate) fn condition<'t, R: Clone>(
     functions: &Functions,
     leaf: &dyn Fn(&syntax::Expr<'t>) -> LeafLookup<'t, R>,
 ) -> Result<Expr<R>, Error<'t>> {
+    if matches!(expr.kind, ExprKind::NullLiteral) {
+        return Ok(Expr::Null(DataType::Bool));
+    }
     let (value, value_type) = value(expr, functions, leaf)?;
     if value_type != DataType::Bool {
         return Err(Error::new(
@@ -147,6 +150,8 @@ enum Resolved<R> {
     Typed(Expr<R>, DataType),
     /// A literal whose type comes from where it's used: for now, a bare number, as `1`.
     Literal(Literal),
+    /// A bare `NULL`, of the type where it's used wants.
+    Null,
     /// A call whose versions fit of more than one result type, as `cast(qty)`. Where it's used
     /// chooses one.
     Open(Open<R>),
@@ -178,6 +183,7 @@ fn resolve<'t, R: Clone>(
         ExprKind::BoolLiteral(b) => {
             Resolved::Typed(Expr::Constant(Value::Bool(*b)), DataType::Bool)
         }
+        ExprKind::NullLiteral => Resolved::Null,
         ExprKind::Call { function, types, arguments } => {
             call(expr, function, types, arguments, functions, leaf)?
         }
@@ -220,13 +226,14 @@ impl<R: Clone> Resolved<R> {
     /// Closes an open type, given `to`, the type where it's used wants, if it wants one:
     /// - `Typed` is already closed;
     /// - `Literal` becomes a `to`, or, with no `to`, its default type;
+    /// - `Null` becomes a `to`;
     /// - `Open` chooses its version of result `to`, or, with no `to`, the one it prefers, and
     ///   settles its arguments as that version's parameters (see `Open::choose`).
     ///
     /// With a `to`, the result is always a `to`.
     ///
     /// # Errors
-    /// If a bare number doesn't fit `to`, an `Open` has no version of `to` or can't tell which,
+    /// If a bare number doesn't fit `to`, a bare `NULL` has no `to`, an `Open` has no version of `to` or can't tell which,
     /// or the value is of another type than `to`.
     fn settle<'t>(
         self,
@@ -236,6 +243,17 @@ impl<R: Clone> Resolved<R> {
         let (value, value_type) = match self {
             Resolved::Typed(value, value_type) => (value, value_type),
             Resolved::Literal(literal) => literal.typed(expr, to)?,
+            Resolved::Null => match to {
+                Some(to) => (Expr::Null(to), to),
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::TypeMismatch,
+                        expr.text,
+                        "nothing says which type this NULL is: cast it, as in (f64) NULL"
+                            .to_string(),
+                    ));
+                }
+            },
             Resolved::Open(open) => {
                 let (function, signature, arguments) = open.choose(expr, to)?;
                 let result = signature.result;

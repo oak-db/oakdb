@@ -3,9 +3,9 @@
 pub use language::types::{DataType, TimeUnit};
 pub use language::value::{Value, ValueRef};
 
-/// One table row's values, in the table's declared column order.
+/// One table row's values, in the table's declared column order; `None` for a `NULL`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Row(pub Box<[Value]>);
+pub struct Row(pub Box<[Option<Value>]>);
 
 impl Row {
     #[must_use]

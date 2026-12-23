@@ -204,9 +204,10 @@ fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind
     })
 }
 
-/// `ColumnDef ::= Identifier ColumnType CodecClause ColumnCompressClause`
+/// `ColumnDef ::= Identifier ColumnType NullableClause CodecClause ColumnCompressClause`
 fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>> {
-    let [name, column_type, codecs, compression] = children(node, NonTerminal::ColumnDef) else {
+    let [name, column_type, nullable, codecs, compression] = children(node, NonTerminal::ColumnDef)
+    else {
         malformed(NonTerminal::ColumnDef);
     };
     // `ColumnType ::= DataType | TEXT ( DecimalLiteral ) [ INLINE ] | BLOB ( DecimalLiteral ) [ INLINE ]`
@@ -232,6 +233,8 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     Ok(ColumnSchema {
         name: identifier(name).name,
         column_type,
+        // `NullableClause ::= [ NULLABLE ]`
+        nullable: !children(nullable, NonTerminal::NullableClause).is_empty(),
         codecs,
         compression: build_column_compression(compression)?,
     })

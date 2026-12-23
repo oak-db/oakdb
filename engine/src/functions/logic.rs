@@ -1,12 +1,16 @@
-//! `logical_and`, `logical_or` and `logical_not` of `BOOL`s, which `AND`, `OR` and `NOT` call. Both
-//! arguments are always computed: there's no short-circuit.
+//! `logical_and`, `logical_or` and `logical_not` of `BOOL`s, which `AND`, `OR` and `NOT` call, and
+//! `is_null`, which `IS NULL` does. Both arguments are always computed: there's no short-circuit.
+//!
+//! `AND` is `FALSE` if either side is, even if the other is `NULL`, and `OR` likewise `TRUE`: the
+//! value that decides it.
 
-use super::{Function, emit_binary, values_of};
+use super::{Function, emit_any_null, emit_binary, values_of};
 use crate::error::EvaluationError;
-use crate::jit::expr::{Argument, RowContext};
+use crate::jit::expr::{Argument, Emitted, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::Value;
 use language::functions::Signature;
+use llvm_sys::LLVMIntPredicate;
 use llvm_sys::prelude::LLVMValueRef;
 
 /// `logical_and` of two `BOOL`s.
@@ -21,6 +25,23 @@ impl Function for And {
     unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe { emit_binary(row.ir, arguments, Ir::and) }
     }
+
+    fn of_nullable(
+        &self,
+        signature: &Signature,
+        arguments: &[Option<Value>],
+    ) -> Result<Option<Value>, EvaluationError> {
+        of_unless_decided(self, signature, arguments, false)
+    }
+
+    unsafe fn emit_nullable(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> Emitted {
+        unsafe { emit_unless_decided(self, row, signature, arguments, false) }
+    }
 }
 
 /// `logical_or` of two `BOOL`s.
@@ -34,6 +55,23 @@ impl Function for Or {
 
     unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe { emit_binary(row.ir, arguments, Ir::or) }
+    }
+
+    fn of_nullable(
+        &self,
+        signature: &Signature,
+        arguments: &[Option<Value>],
+    ) -> Result<Option<Value>, EvaluationError> {
+        of_unless_decided(self, signature, arguments, true)
+    }
+
+    unsafe fn emit_nullable(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> Emitted {
+        unsafe { emit_unless_decided(self, row, signature, arguments, true) }
     }
 }
 
@@ -52,6 +90,90 @@ impl Function for Not {
             let [value] = values_of(arguments);
             ir.xor(value, ir.const_int(ir.i8, 1))
         }
+    }
+}
+
+/// `is_null` of a value of any type.
+pub(super) struct IsNull;
+
+impl Function for IsNull {
+    fn of(&self, _: &Signature, _: &[Value]) -> Result<Value, EvaluationError> {
+        Ok(Value::Bool(false))
+    }
+
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, _: &[Argument]) -> LLVMValueRef {
+        unsafe { row.ir.const_int(row.ir.i8, 0) }
+    }
+
+    fn of_nullable(
+        &self,
+        _: &Signature,
+        arguments: &[Option<Value>],
+    ) -> Result<Option<Value>, EvaluationError> {
+        Ok(Some(Value::Bool(arguments.contains(&None))))
+    }
+
+    unsafe fn emit_nullable(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> Emitted {
+        let ir = row.ir;
+        Emitted::present(unsafe {
+            match emit_any_null(ir, arguments) {
+                Some(null) => ir.extend(null, ir.i8, false),
+                None => self.emit(row, signature, arguments),
+            }
+        })
+    }
+}
+
+/// `function`, an `AND` or an `OR`, of `arguments`: `decides` if either is, or `NULL` if either is.
+fn of_unless_decided(
+    function: &dyn Function,
+    signature: &Signature,
+    arguments: &[Option<Value>],
+    decides: bool,
+) -> Result<Option<Value>, EvaluationError> {
+    if arguments.contains(&Some(Value::Bool(decides))) {
+        return Ok(Some(Value::Bool(decides)));
+    }
+    match arguments {
+        [Some(left), Some(right)] => {
+            function.of(signature, &[left.clone(), right.clone()]).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Emits what `of_unless_decided` computes:
+///
+/// ```text
+/// value = left op right;      // `decides`, if either is, whatever a NULL one holds
+/// null = (left_null || right_null) && !(either is `decides`);
+/// ```
+unsafe fn emit_unless_decided(
+    function: &dyn Function,
+    row: &RowContext,
+    signature: &Signature,
+    arguments: &[Argument],
+    decides: bool,
+) -> Emitted {
+    let ir = row.ir;
+    unsafe {
+        let value = function.emit(row, signature, arguments);
+        let Some(mut null) = emit_any_null(ir, arguments) else {
+            return Emitted::present(value);
+        };
+        for argument in arguments {
+            let decides = ir.const_int(ir.i8, decides.into());
+            let undecided = ir.icmp(LLVMIntPredicate::LLVMIntNE, argument.value, decides);
+            // A `NULL` one decides nothing.
+            let undecided = argument.null.map_or(undecided, |null| ir.or(undecided, null));
+            null = ir.and(null, undecided);
+        }
+        Emitted { value, null: Some(null) }
     }
 }
 

@@ -2,7 +2,7 @@
 //! table's columns, each operation checked to take values of its types. The engine runs it, and
 //! computes or compiles its values.
 
-use crate::functions::{Overloads, Signature};
+use crate::functions::{Function, Functions, Overloads, Signature};
 use crate::schema::TableSchema;
 use crate::syntax::Side;
 use crate::types::DataType;
@@ -101,6 +101,8 @@ pub struct WrittenExpr {
 pub enum Expr<R> {
     /// A value that's the same for every row.
     Constant(Value),
+    /// A `NULL` of a type.
+    Null(DataType),
     /// `function(arguments)`, of the arguments of `signature`, one of the function's: a native, or
     /// one with a body, which the engine compiles once per query.
     Call { function: String, arguments: Vec<Expr<R>>, signature: Signature },
@@ -151,6 +153,7 @@ impl<R: PartialEq> PartialEq for Expr<R> {
                 Expr::Call { function, arguments, signature },
                 Expr::Call { function: f, arguments: a, signature: s },
             ) => function == f && arguments == a && signature == s,
+            (Expr::Null(a), Expr::Null(b)) => a == b,
             (Expr::Input(a), Expr::Input(b)) => a == b,
             _ => false,
         }
@@ -162,9 +165,26 @@ impl<R> Expr<R> {
     #[must_use]
     pub fn is_constant(&self) -> bool {
         match self {
-            Expr::Constant(_) => true,
+            Expr::Constant(_) | Expr::Null(_) => true,
             Expr::Call { arguments, .. } => arguments.iter().all(Expr::is_constant),
             Expr::Input(_) => false,
+        }
+    }
+
+    /// Whether it can be `NULL`, calling `functions`, where `input` says whether each value it reads
+    /// can be.
+    pub fn can_be_null(&self, functions: &Functions, input: &impl Fn(&R) -> bool) -> bool {
+        match self {
+            Expr::Constant(_) => false,
+            Expr::Null(_) => true,
+            Expr::Input(read) => input(read),
+            Expr::Call { function, arguments, signature } => {
+                let nulls: Vec<bool> = arguments
+                    .iter()
+                    .map(|argument| argument.can_be_null(functions, input))
+                    .collect();
+                call_can_be_null(function, signature, &nulls, functions)
+            }
         }
     }
 
@@ -172,6 +192,7 @@ impl<R> Expr<R> {
     pub fn map_inputs<S>(&self, map: &mut impl FnMut(&R) -> Expr<S>) -> Expr<S> {
         match self {
             Expr::Constant(value) => Expr::Constant(value.clone()),
+            Expr::Null(data_type) => Expr::Null(*data_type),
             Expr::Call { function, arguments, signature } => Expr::Call {
                 function: function.clone(),
                 arguments: arguments.iter().map(|argument| argument.map_inputs(map)).collect(),
@@ -179,6 +200,25 @@ impl<R> Expr<R> {
             },
             Expr::Input(input) => map(input),
         }
+    }
+}
+
+/// Whether a call of `function`, of `signature`, can be `NULL`, where `nulls` says whether each of
+/// its arguments can be. For one with a body, it may say so of some that can't, when only some
+/// arguments can.
+#[must_use]
+pub fn call_can_be_null(
+    function: &str,
+    signature: &Signature,
+    nulls: &[bool],
+    functions: &Functions,
+) -> bool {
+    let any = nulls.contains(&true);
+    match functions.version(function, signature) {
+        Some(Function { body: Some(_), gives_null, passes_null, .. }) => {
+            *gives_null || (any && *passes_null)
+        }
+        _ => any && function != "is_null",
     }
 }
 

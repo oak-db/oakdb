@@ -147,8 +147,9 @@ impl TableStore {
     }
 
     /// Starts a scan that merges every flushed `SSTable` (per the manifest) with `memtables`,
-    /// oldest first, in ascending key order, streaming rows as output. Only the columns `needed`
-    /// marks, and the key, are sure to be read: a columnar sstable leaves the others as zeroes.
+    /// oldest first, in ascending key order, streaming rows as output. Only the fields `needed`
+    /// marks (see `layout::fields`), and the key, are sure to be read: a columnar sstable leaves the
+    /// others as zeroes.
     ///
     /// Rows outside `ranges` may be left out, and sstables with none in it aren't read. The others
     /// are read ahead of the parts (see `MergedScan::read_ahead`).
@@ -168,7 +169,7 @@ impl TableStore {
         Ok(MergedScan::new(Arc::clone(self), sstables, memtables, needed, ranges))
     }
 
-    /// Reads one sstable, and returns what that took. Of a columnar one, only the columns `needed`
+    /// Reads one sstable, and returns what that took. Of a columnar one, only the fields `needed`
     /// marks, which the key's are among. What's in the cache isn't fetched.
     pub(super) async fn read_sstable(
         self: &Arc<Self>,
@@ -204,7 +205,7 @@ impl TableStore {
         Ok(Block::from_rows(section, len, &self.layout, &self.schema))
     }
 
-    /// Reads the sections of a columnar sstable for the columns `needed` marks, and the deleted one,
+    /// Reads the sections of a columnar sstable for the fields `needed` marks, and the deleted one,
     /// which is the last.
     async fn read_columns(
         &self,

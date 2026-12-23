@@ -3,7 +3,7 @@
 use super::aggregate;
 use super::arena::Arena;
 use super::expr::{Emit, value_types};
-use super::expr::{Errors, RowAccess, RowContext};
+use super::expr::{Emitted, Errors, RowAccess, RowContext};
 use super::groups;
 use super::ir::Ir;
 use super::layout::{self, Field, Layout};
@@ -48,9 +48,10 @@ pub(super) struct Layouts {
     pub merges: bool,
 }
 
-/// Emits `query` into `module` as the function `QUERY_SYMBOL`, over pointers to `struct row`, one
-/// field per column. Taking pointers lets a batch pick rows from wherever they sit, in any order.
-/// For rows, `out` is an array of `struct out`, one field per output value:
+/// Emits `query` into `module` as the function `QUERY_SYMBOL`, over pointers to `struct row`, whose
+/// fields are `query.fields`. Taking pointers lets a batch pick rows from wherever they sit, in any order.
+/// For rows, `out` is an array of `struct out`, one field per output value, then a flag for each that
+/// can be `NULL`:
 ///
 /// ```text
 /// u64 query(const struct row *const *rows, u64 len, struct out *restrict out) {
@@ -122,7 +123,9 @@ pub(super) unsafe fn build(
         }
         let (out, key) = match query.output {
             Output::Rows(exprs) => {
-                (layout::struct_type(&ir, value_fields(exprs, query.types)), None)
+                let flags = query.output_flags(exprs).into_iter().flatten();
+                let flags = flags.map(|_| Field::of(DataType::Bool));
+                (layout::struct_type(&ir, value_fields(exprs, query.types).chain(flags)), None)
             }
             Output::OneGroup(slots) => (aggregate::state_type(&ir, slots, query.types), None),
             Output::Groups { keys, slots } => (
@@ -182,7 +185,7 @@ unsafe fn emit_loop(
         let errors = Errors::new(ir);
         let columns = query.columnar.then(|| {
             let pointer = |n: usize| emit_pointer_at(ir, pointers, ir.const_i64(n as u64));
-            (pointer(0), (0..query.types.len()).map(|c| pointer(1 + c)).collect::<Vec<_>>())
+            (pointer(0), (0..query.fields.len()).map(|f| pointer(1 + f)).collect::<Vec<_>>())
         });
         let is_empty = ir.icmp(LLVMIntPredicate::LLVMIntEQ, len, ir.const_i64(0));
         LLVMBuildCondBr(ir.builder, is_empty, exit, body);
@@ -196,18 +199,22 @@ unsafe fn emit_loop(
             ir,
             column_types: query.types,
             fields: query.fields,
+            null_flags: query.null_flags,
             access,
             errors: &errors,
             slots: &[],
             parameters: &[],
             bodies: query.bodies,
+            functions: query.functions,
             arena,
         };
         let selected = match query.filter {
             None => ir.const_int(ir.i1, 1),
-            // A `BOOL` is an `i8` of 0 or 1.
+            // Only a row it's true of, not `NULL`.
             Some(filter) => {
-                ir.icmp(LLVMIntPredicate::LLVMIntNE, filter.emit(&row), ir.const_int(ir.i8, 0))
+                let Emitted { value, null } = filter.emit(&row);
+                let is_true = ir.is_true(value);
+                null.map_or(is_true, |null| ir.and(is_true, ir.not(null)))
             }
         };
         let keep = match is_deleted {
@@ -223,8 +230,13 @@ unsafe fn emit_loop(
         LLVMPositionBuilderAtEnd(ir.builder, pass);
         match query.output {
             Output::Rows(exprs) => {
-                for (j, expr) in exprs.iter().enumerate() {
-                    ir.store(expr.emit(&row), ir.field(out_type, out, k, j));
+                for (j, (expr, flag)) in exprs.iter().zip(query.output_flags(exprs)).enumerate() {
+                    let Emitted { value, null } = expr.emit(&row);
+                    ir.store(value, ir.field(out_type, out, k, j));
+                    if let Some(flag) = flag {
+                        let null = null.unwrap_or(ir.const_int(ir.i1, 0));
+                        ir.store(ir.extend(null, ir.i8, false), ir.field(out_type, out, k, flag));
+                    }
                 }
             }
             Output::OneGroup(slots) => aggregate::emit_update(&row, slots, &locals),
@@ -292,8 +304,7 @@ unsafe fn emit_row(
             None => (RowAccess::Struct { row_type, row: emit_pointer_at(ir, pointers, i) }, None),
             // `c[i]`, unless `deleted[i]`
             Some((deleted, bases)) => {
-                let flag = ir.load(ir.i8, ir.gep(ir.i8, deleted, i));
-                let is_deleted = ir.icmp(LLVMIntPredicate::LLVMIntNE, flag, ir.const_int(ir.i8, 0));
+                let is_deleted = ir.is_true(ir.load(ir.i8, ir.gep(ir.i8, deleted, i)));
                 (RowAccess::Columns { bases, i }, Some(is_deleted))
             }
         }

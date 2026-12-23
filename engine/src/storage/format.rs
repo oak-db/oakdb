@@ -120,7 +120,8 @@ impl Writer {
         }
     }
 
-    /// `column`'s name, type, codecs, and its own compression, if it has one.
+    /// `column`'s name, type, whether it's nullable, its codecs, and its own compression, if it has
+    /// one.
     pub fn column(&mut self, column: &ColumnSchema) {
         self.string(&column.name);
         match column.column_type {
@@ -143,6 +144,7 @@ impl Writer {
             ColumnType::Normal(DataType::Blob) => self.u8(BLOB),
             ColumnType::Normal(number_type) => self.u8(code(&NUMBER_TYPES, number_type)),
         }
+        self.u8(u8::from(column.nullable));
         self.codecs(&column.codecs);
         self.u8(u8::from(column.compression.is_some()));
         if let Some(compression) = column.compression {
@@ -273,9 +275,10 @@ impl<'a> Reader<'a> {
             }
             code => return Err(self.corrupt(&format!("no type is {code}"))),
         };
+        let nullable = self.u8()? != 0;
         let codecs = self.codecs()?;
         let compression = if self.u8()? == 0 { None } else { Some(self.compression()?) };
-        Ok(ColumnSchema { name, column_type, codecs, compression })
+        Ok(ColumnSchema { name, column_type, nullable, codecs, compression })
     }
 
     /// Checks the whole file was read.

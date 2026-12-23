@@ -107,7 +107,7 @@ pub(super) unsafe fn emit_update(
         LLVMPositionBuilderAtEnd(ir.builder, first);
         for (slot, &(field, _)) in slots.iter().zip(accumulators) {
             if let Some(kept) = &slot.kept {
-                ir.store(kept.start.emit(row), field);
+                ir.store(kept.start.emit(row).expect_present(), field);
             }
         }
         ir.store(ir.const_int(ir.i8, 1), seen);
@@ -120,7 +120,7 @@ pub(super) unsafe fn emit_update(
         let step_row = RowContext { slots: &before, access: row.access.clone(), ..*row };
         let after: Vec<Option<LLVMValueRef>> = slots
             .iter()
-            .map(|slot| slot.kept.as_ref().map(|kept| kept.step.emit(&step_row)))
+            .map(|slot| slot.kept.as_ref().map(|kept| kept.step.emit(&step_row).expect_present()))
             .collect();
         for (value, &(field, _)) in after.into_iter().zip(accumulators) {
             if let Some(value) = value {
@@ -151,7 +151,7 @@ unsafe fn emit_native(
 ) -> LLVMValueRef {
     let ir = row.ir;
     unsafe {
-        let argument = slot.aggregate.arguments[0].emit(row);
+        let argument = slot.aggregate.arguments[0].emit(row).expect_present();
         match *accumulator {
             Accumulator::Quantile { number_type, .. } => {
                 let push = push_value as unsafe extern "C" fn(*mut Vec<f64>, f64) -> *mut Vec<f64>;
@@ -200,17 +200,19 @@ pub(super) unsafe fn emit_merge(
             ir,
             column_types: query.types,
             fields: query.fields,
+            null_flags: query.null_flags,
             // A `MERGE` reads no row.
             access: RowAccess::Columns { bases: Vec::new(), i: ir.const_i64(0) },
             errors: &errors,
             slots: &before,
             parameters: &[],
             bodies: query.bodies,
+            functions: query.functions,
             arena: LLVMGetParam(function, 2),
         };
         for (k, slot) in slots.iter().enumerate() {
             if let Some(merge) = slot.kept.as_ref().and_then(|kept| kept.merge.as_ref()) {
-                ir.store(merge.emit(&context), field(left, k));
+                ir.store(merge.emit(&context).expect_present(), field(left, k));
             }
         }
         LLVMBuildRet(ir.builder, errors.result(ir, ir.const_i64(0)));

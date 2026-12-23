@@ -13,19 +13,20 @@ pub(super) async fn show_tables(state: &EngineState) -> proto::RowSet {
         .tables()
         .await
         .into_iter()
-        .map(|(name, storage)| Row(Box::new([Value::Text(name), Value::Text(storage.to_string())])))
+        .map(|(name, storage)| text_row([name, storage.to_string()]))
         .collect();
     output::row_set(&text_columns(&["name", "storage"]), &rows)
 }
 
-/// `DESCRIBE TABLE`: one row per column, with its type, whether it's in the key, and how it's
-/// stored. Then a row of the key, as `KEY (symbol, ts)` writes it, and one of the table's storage
+/// `DESCRIBE TABLE`: one row per column, with its type, whether it's nullable or in the key,
+/// and how it's stored. Then a row of the key, as `KEY (symbol, ts)` writes it, and one of the table's storage
 /// and compression. A row table's columns are compressed together, so they have none of their own.
 pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
     let schema = table_state.schema();
     let columns = [
         column("name", DataType::Text),
         column("type", DataType::Text),
+        column("nullable", DataType::Bool),
         column("key", DataType::Bool),
         column("codec", DataType::Text),
         column("compress", DataType::Text),
@@ -40,6 +41,7 @@ pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
         batch.push([
             Some(ValueRef::Text(&c.name)),
             Some(ValueRef::Text(&column_type)),
+            Some(ValueRef::Bool(c.nullable)),
             Some(ValueRef::Bool(schema.key().contains(&i))),
             (!codecs.is_empty()).then_some(ValueRef::Text(&codecs)),
             columnar.then_some(ValueRef::Text(&compression)),
@@ -47,12 +49,13 @@ pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
     }
     let key: Vec<&str> = schema.key().iter().map(|&c| schema.columns()[c].name.as_str()).collect();
     let key = format!("({})", key.join(", "));
-    batch.push([Some(ValueRef::Text("KEY")), Some(ValueRef::Text(&key)), None, None, None]);
+    batch.push([Some(ValueRef::Text("KEY")), Some(ValueRef::Text(&key)), None, None, None, None]);
     let storage = schema.storage().to_string();
     let compression = schema.compression().to_string();
     batch.push([
         Some(ValueRef::Text("TABLE")),
         Some(ValueRef::Text(&storage)),
+        None,
         None,
         None,
         Some(ValueRef::Text(&compression)),
@@ -66,12 +69,12 @@ pub(super) fn show_functions(functions: &[(String, Overloads)]) -> proto::RowSet
     let rows: Vec<Row> = functions
         .iter()
         .map(|(name, overloads)| {
-            Row(Box::new([
-                Value::Text(name.clone()),
-                Value::Text(overloads.kind().to_string()),
-                Value::Text(overloads.origin().to_string()),
-                Value::Text(overloads.descriptions()[0].doc.clone().unwrap_or_default()),
-            ]))
+            text_row([
+                name.clone(),
+                overloads.kind().to_string(),
+                overloads.origin().to_string(),
+                overloads.descriptions()[0].doc.clone().unwrap_or_default(),
+            ])
         })
         .collect();
     output::row_set(&text_columns(&["name", "kind", "source", "doc"]), &rows)
@@ -84,11 +87,11 @@ pub(super) fn describe_function(overloads: &Overloads) -> proto::RowSet {
         .descriptions()
         .into_iter()
         .map(|description| {
-            Row(Box::new([
-                Value::Text(description.text.clone()),
-                Value::Text(overloads.origin().to_string()),
-                Value::Text(description.doc.clone().unwrap_or_default()),
-            ]))
+            text_row([
+                description.text.clone(),
+                overloads.origin().to_string(),
+                description.doc.clone().unwrap_or_default(),
+            ])
         })
         .collect();
     output::row_set(&text_columns(&["declaration", "source", "doc"]), &rows)
@@ -97,4 +100,9 @@ pub(super) fn describe_function(overloads: &Overloads) -> proto::RowSet {
 /// A `TEXT` column of each of `names`.
 fn text_columns(names: &[&str]) -> Vec<output::ResultColumn> {
     names.iter().map(|name| column(name, DataType::Text)).collect()
+}
+
+/// A row of `texts`.
+fn text_row<const N: usize>(texts: [String; N]) -> Row {
+    Row(Box::new(texts.map(|text| Some(Value::Text(text)))))
 }

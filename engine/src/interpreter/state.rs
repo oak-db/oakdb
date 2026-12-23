@@ -175,11 +175,13 @@ impl TableState {
         self.schema().storage() == Storage::Columnar
     }
 
-    /// Adds `rows`, each a value per column, all to the same memtable.
-    pub(super) fn insert(&self, rows: impl IntoIterator<Item = Vec<Value>>) {
+    /// Adds `rows`, each a value per column, `None` for a `NULL`, all to the same memtable.
+    pub(super) fn insert(&self, rows: impl IntoIterator<Item = Vec<Option<Value>>>) {
         let key = self.schema().key();
         self.put(rows.into_iter().map(|cells| {
-            let values: Key = key.iter().map(|&c| cells[c].clone()).collect();
+            let values =
+                key.iter().map(|&c| cells[c].clone().expect("a key column isn't nullable"));
+            let values: Key = values.collect();
             (values, Record::Present(Row(cells.into_boxed_slice())))
         }));
     }
@@ -197,7 +199,7 @@ impl TableState {
         }
     }
 
-    /// A scan of the table's merged contents, in key order, that reads the columns `needed` marks,
+    /// A scan of the table's merged contents, in key order, that reads the fields `needed` marks,
     /// of what's in `ranges`.
     ///
     /// # Errors

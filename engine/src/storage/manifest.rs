@@ -8,7 +8,7 @@ use super::{Codec, Compression, Storage, TableSchema};
 use std::io;
 
 /// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 9;
+const CURRENT_MANIFEST_VERSION: u32 = 10;
 
 // The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
 // this one number space, and a number never changes meaning: a new version of either takes a fresh
@@ -56,15 +56,15 @@ pub(super) struct SectionEntry {
 }
 
 impl SSTableEntry {
-    /// The sections to read for the columns `needed` marks, which include the key's, each with its
-    /// decompressed size: those columns', and the deleted one, which is the last. A row sstable is
+    /// The sections to read for the fields `needed` marks, which include the key's, each with its
+    /// decompressed size: those fields', and the deleted one, which is the last. A row sstable is
     /// read whole.
     pub(super) fn sections_for(&self, needed: &[bool]) -> Vec<(usize, usize)> {
         let sections = self.sections.iter().map(|section| section.size).enumerate();
         sections.filter(|&(i, _)| needed.get(i).is_none_or(|&needed| needed)).collect()
     }
 
-    /// How many bytes reading it for the columns `needed` marks takes, decompressed.
+    /// How many bytes reading it for the fields `needed` marks takes, decompressed.
     pub(super) fn size(&self, needed: &[bool]) -> usize {
         self.sections_for(needed).iter().map(|(_, size)| size).sum()
     }

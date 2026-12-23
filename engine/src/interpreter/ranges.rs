@@ -2,7 +2,7 @@
 //! it (see `storage::Ranges`).
 //!
 //! Only comparisons of a column with a constant count, joined by `AND` and `OR`; anything else
-//! matches everything. Every such comparison narrows its column's range. The key range comes from
+//! matches everything, but a constant that keeps no row, `FALSE` or `NULL`. Every such comparison narrows its column's range. The key range comes from
 //! the key's columns in order: each one fixed by an `=` narrows it to that value, and the first one
 //! that isn't may bound it. So with a key `(symbol, ts)`, `symbol = 'A' AND ts > 10` matches from
 //! `('A', 10)` to `('A', anything)`, but `ts > 10` alone leaves the key range open.
@@ -25,7 +25,7 @@ pub(super) fn extract(filter: Option<&Expr>, key: &[usize], types: &[DataType]) 
 
 fn ranges(expr: &Expr, key: &[usize], types: &[DataType]) -> Ranges {
     match expr {
-        Expr::Constant(Value::Bool(false)) => Ranges::empty(types.len()),
+        Expr::Constant(Value::Bool(false)) | Expr::Null(_) => Ranges::empty(types.len()),
         Expr::Call { function, arguments, .. } if function == "logical_or" => {
             let [a, b] = arguments.as_slice() else { return Ranges::all(types.len()) };
             ranges(a, key, types).hull(ranges(b, key, types))
@@ -40,11 +40,13 @@ fn ranges(expr: &Expr, key: &[usize], types: &[DataType]) -> Ranges {
 
 /// What every one of `conjuncts` can match.
 fn conjunction(conjuncts: &[&Expr], key: &[usize], types: &[DataType]) -> Ranges {
-    // An `OR` or a `false` narrows the ranges by itself.
+    // An `OR`, a `false` or a `NULL` narrows the ranges by itself.
     let mut ranges = Ranges::all(types.len());
     for part in conjuncts {
         match part {
-            Expr::Constant(Value::Bool(false)) => return Ranges::empty(types.len()),
+            Expr::Constant(Value::Bool(false)) | Expr::Null(_) => {
+                return Ranges::empty(types.len());
+            }
             part if is_call(part, "logical_or") => {
                 ranges = ranges.intersect(self::ranges(part, key, types));
             }

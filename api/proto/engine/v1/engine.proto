@@ -48,11 +48,13 @@ message ExecuteStatementStreamingResponse {
 
 // Rows for DirectInsert, as columns.
 //
-// The schema must list every column of the table exactly once, in any
-// order, with the same type the table has. Columns are matched by name.
+// The schema lists the table's columns, each at most once, in any order, with
+// the same type the table has. Columns are matched by name. One left out is
+// NULL in every row; only a nullable column can be.
 //
-// NULLs are not accepted yet, so null_rows must be empty. A value too large
-// for its column (e.g. 300 for an I8) fails with ERROR_CODE_OUT_OF_RANGE.
+// A NULL for a column that isn't nullable fails with
+// ERROR_CODE_COLUMN_NOT_NULLABLE. A value too large for its column (e.g. 300
+// for an I8) fails with ERROR_CODE_OUT_OF_RANGE.
 message DirectInsertRequest {
   // The table to add the rows to.
   string table = 1;
@@ -115,10 +117,11 @@ enum ErrorCode {
   // A value of the wrong type, e.g. 'a' + 1, or a DirectInsert column whose
   // type isn't the table's.
   ERROR_CODE_TYPE_MISMATCH = 8;
-  // The columns given don't match the table's: one is left out or given
-  // twice, or a row has more or fewer values than there are columns.
+  // The columns given don't match the table's: one that isn't nullable is
+  // left out, one is given twice, or a row has more or fewer values than
+  // there are columns.
   ERROR_CODE_COLUMN_MISMATCH = 9;
-  // A NULL for a column that isn't nullable (no column is, yet).
+  // A NULL for a column that isn't nullable.
   ERROR_CODE_COLUMN_NOT_NULLABLE = 10;
   // A value or result outside its type's range, e.g. 300 for an I8, or an
   // argument outside its parameter's range (e.g. a quantile's q of 2).

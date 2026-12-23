@@ -221,7 +221,7 @@ fn insert(
         let mut cells = Vec::with_capacity(columns.len());
         for ((column, value), expr) in columns.iter().zip(values).zip(exprs) {
             let constant = eval::constant(expr, &value.written, &bodies)?;
-            column.check(&constant, None)?;
+            column.check(constant.as_ref(), None)?;
             cells.push(constant);
         }
         computed.push(cells);

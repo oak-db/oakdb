@@ -6,9 +6,9 @@ use crate::functions::Functions;
 use crate::schema::TableSchema;
 use crate::syntax::{self, Name};
 
-/// Checks an `INSERT`: `columns` (the table's order if `None`) names each table column once, each
-/// row has one value per column, and every value is constant. Returns, per table column, the index
-/// of its value in a row.
+/// Checks an `INSERT`: `columns` (the table's order if `None`) names each table column once, except
+/// nullable ones, which it may leave out; each row has one value per column named, and every value
+/// is constant. Returns, per table column, the index of its value in a row, if it's named.
 ///
 /// # Errors
 /// At the first check that fails.
@@ -18,22 +18,22 @@ pub(crate) fn check<'t>(
     columns: Option<&[Name<'t>]>,
     rows: &[Vec<syntax::Expr<'t>>],
     functions: &Functions,
-) -> Result<Vec<usize>, Error<'t>> {
-    let width = schema.columns().len();
+) -> Result<Vec<Option<usize>>, Error<'t>> {
+    let width = columns.map_or(schema.columns().len(), <[Name]>::len);
 
     let value_of = match columns {
         Some(names) => {
             let given = names.iter().map(|name| (name.name.as_str(), Some(name.text)));
-            // A missing column is reported at the table name.
+            // A column that can't be left out is reported at the table name.
             let positions = schema.positions(&table.name, given, Some(table.text))?;
             // Invert: `value_of[column]` is the index of its value in a row.
-            let mut value_of = vec![0; width];
+            let mut value_of = vec![None; schema.columns().len()];
             for (value, &column) in positions.iter().enumerate() {
-                value_of[column] = value;
+                value_of[column] = Some(value);
             }
             value_of
         }
-        None => (0..width).collect(),
+        None => (0..width).map(Some).collect(),
     };
 
     for row in rows {
@@ -45,7 +45,12 @@ pub(crate) fn check<'t>(
             return Err(Error::new(
                 ErrorKind::ColumnMismatch,
                 text,
-                format!("table '{}' has {width} columns, got {}", table.name, row.len()),
+                match columns {
+                    Some(_) => format!("the INSERT names {width} columns, got {}", row.len()),
+                    None => {
+                        format!("table '{}' has {width} columns, got {}", table.name, row.len())
+                    }
+                },
             ));
         }
         for value in row {

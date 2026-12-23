@@ -139,6 +139,7 @@ pub enum ExprKind<'t> {
     HexLiteral(String),
     StringLiteral(String),
     BoolLiteral(bool),
+    NullLiteral,
     /// A call, as `sqrt(a)`, `sum(a)`, or `a + b`, which calls `add`.
     Call {
         /// Lowercased.

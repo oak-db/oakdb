@@ -362,7 +362,7 @@ pub(super) unsafe fn emit_update(
     let ir = row.ir;
     unsafe {
         for (j, value) in keys.iter().enumerate() {
-            ir.store(value.emit(row), ir.struct_field(key_type, key, j));
+            ir.store(value.emit(row).expect_present(), ir.struct_field(key_type, key, j));
         }
         let group = group as unsafe extern "C" fn(*mut Groups, *const u8) -> *mut u8;
         let state =

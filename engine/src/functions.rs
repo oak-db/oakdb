@@ -9,6 +9,9 @@
 //! as in Postgres. The loop doesn't stop at the row that failed, which would cost a branch per
 //! operation. It flags the error in `Errors`, carries on with some value in the result's place, and
 //! reports the flags instead of its count once the batch is done.
+//!
+//! A native is `NULL` if one of its arguments is, and then it doesn't fail, unless it says otherwise,
+//! as `AND` does.
 
 mod aggregate;
 mod arithmetic;
@@ -29,7 +32,7 @@ pub(crate) use cast::emit_cast;
 
 use crate::error::EvaluationError;
 use crate::jit::Expr;
-use crate::jit::expr::{Argument, Errors, RowContext};
+use crate::jit::expr::{Argument, Emitted, Errors, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, Value};
 use language::functions::{Functions, Signature};
@@ -58,6 +61,38 @@ pub(crate) trait Function {
         signature: &Signature,
         arguments: &[Argument],
     ) -> LLVMValueRef;
+
+    /// As `of`, of `arguments` that may be `NULL`.
+    ///
+    /// # Errors
+    /// As `of`, if none is.
+    fn of_nullable(
+        &self,
+        signature: &Signature,
+        arguments: &[Option<Value>],
+    ) -> Result<Option<Value>, EvaluationError> {
+        match arguments.iter().cloned().collect::<Option<Vec<Value>>>() {
+            Some(arguments) => self.of(signature, &arguments).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// As `emit`, of `arguments` that may be `NULL`.
+    unsafe fn emit_nullable(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> Emitted {
+        unsafe {
+            let Some(null) = emit_any_null(row.ir, arguments) else {
+                return Emitted::present(self.emit(row, signature, arguments));
+            };
+            let errors = row.errors.unless(null);
+            let row = RowContext { errors: &errors, access: row.access.clone(), ..*row };
+            Emitted { value: self.emit(&row, signature, arguments), null: Some(null) }
+        }
+    }
 }
 
 /// The engine's function `name` of `signature`: one for each signature the standard library
@@ -105,6 +140,7 @@ fn native(name: &str, signature: &Signature) -> Option<&'static dyn Function> {
         ("logical_and", [_, _]) => &logic::And,
         ("logical_or", [_, _]) => &logic::Or,
         ("logical_not", [_]) => &logic::Not,
+        ("is_null", [_]) => &logic::IsNull,
         ("strlen", [_]) => &text::Strlen,
         ("length", [_]) => &blob::Length,
         ("hex", [DataType::Blob]) => &hex::Hex,
@@ -198,6 +234,12 @@ pub(crate) fn load(libraries: &[(String, String)]) -> Result<Functions, String> 
         }
     }
     Ok(functions)
+}
+
+/// Emits whether any of `arguments` is `NULL`, an `i1`; `None` if none can be.
+unsafe fn emit_any_null(ir: &Ir, arguments: &[Argument]) -> Option<LLVMValueRef> {
+    let nulls = arguments.iter().filter_map(|argument| argument.null);
+    nulls.reduce(|any, null| unsafe { ir.or(any, null) })
 }
 
 /// The values of `arguments`.

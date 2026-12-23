@@ -4,7 +4,7 @@
 //! schema first, then the rows in batches.
 
 use crate::error::ExecuteError;
-use crate::row::{DataType, Row, ValueRef};
+use crate::row::{DataType, Row, Value, ValueRef};
 use api::engine::v1 as proto;
 use prost::Message;
 use prost::encoding::encoded_len_varint;
@@ -405,7 +405,7 @@ impl Batches {
 pub(super) fn row_set(columns: &[ResultColumn], rows: &[Row]) -> proto::RowSet {
     let mut batch = Batch::new(columns);
     for row in rows {
-        batch.push(row.0.iter().map(|value| Some(value.as_ref())));
+        batch.push(row.0.iter().map(|value| value.as_ref().map(Value::as_ref)));
     }
     proto::RowSet { schema: Some(schema(columns)), batch: Some(batch.into_proto()) }
 }

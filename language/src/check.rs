@@ -1,7 +1,8 @@
 //! The language's rules, which `analyze` checks before typing a statement:
 //! - every table it names exists, except the one a `CREATE TABLE` makes, which mustn't;
 //! - every name is a column of the table;
-//! - an `INSERT` names each of the table's columns once, and gives each row one value per column;
+//! - an `INSERT` names each of the table's columns once, except nullable ones, which it may leave
+//!   out, and gives each row one value per column it names;
 //! - an `INSERT`'s, a `DELETE`'s and a `LIMIT`'s values are constant;
 //! - a `CREATE TABLE`'s columns make a table (see `TableSchema::new`);
 //! - in a `SELECT`, no aggregate is in the `WHERE` or `GROUP BY` or inside another, and a grouped

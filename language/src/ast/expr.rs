@@ -38,9 +38,17 @@ fn build_negation<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'
 }
 
 /// `Comparison ::= Bitwise | Bitwise CompareOp Bitwise`
+/// `             | Bitwise IS NULL | Bitwise IS NOT NULL`
 fn build_comparison<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>> {
     match children(node, NonTerminal::Comparison) {
         [value] => build_bitwise(value),
+        [value, SyntaxTree::Leaf(is), .., SyntaxTree::Leaf(null)] if is.token == Token::Is => {
+            let value = build_bitwise(value)?;
+            let text = value.text.to(null.text);
+            let is_null = call("is_null", Vec::new(), vec![value], text);
+            let negated = children(node, NonTerminal::Comparison).len() == 4;
+            Ok(if negated { call("logical_not", Vec::new(), vec![is_null], text) } else { is_null })
+        }
         [left, op, right] => {
             // `CompareOp ::= < | <= | > | >= | = | !=`
             let function = match token(op, NonTerminal::CompareOp).token {
@@ -103,7 +111,7 @@ fn build_power<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>>
 }
 
 /// `Factor ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral | HexLiteral`
-/// `         | StringLiteral | TRUE | FALSE`
+/// `         | StringLiteral | TRUE | FALSE | NULL`
 /// `         | Identifier                    -- a column`
 /// `         | FunctionName ( Arguments )    -- a function`
 /// `         | FunctionName :: < TypeList > ( Arguments )`
@@ -127,6 +135,7 @@ fn build_factor<'t>(node: &SyntaxTree<'t>) -> Result<syntax::Expr<'t>, Error<'t>
                 }
                 Token::True => ExprKind::BoolLiteral(true),
                 Token::False => ExprKind::BoolLiteral(false),
+                Token::Null => ExprKind::NullLiteral,
                 _ => malformed(NonTerminal::Factor),
             };
             Ok(syntax::Expr { kind, text: literal.text })

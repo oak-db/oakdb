@@ -22,8 +22,9 @@ impl TableSchema {
     /// The schema of `columns`, keyed by the columns named `key`, in that order.
     ///
     /// # Errors
-    /// If there are no columns, a column name repeats, the key is empty, names a column twice or
-    /// one that isn't a column, or a column can't be stored as it says (see `check_storage`).
+    /// If there are no columns, a column name repeats, the key is empty, names a column twice, a
+    /// nullable one, or one that isn't a column, or a column can't be stored as it says (see
+    /// `check_storage`).
     pub fn new(
         columns: Vec<ColumnSchema>,
         key: &[&str],
@@ -39,6 +40,10 @@ impl TableSchema {
         }
         if key.is_empty() {
             return Err("a key must have at least one column".to_string());
+        }
+        if let Some(column) = columns.iter().find(|c| c.nullable && key.contains(&c.name.as_str()))
+        {
+            return Err(format!("column '{}' is in the key, so it can't be nullable", column.name));
         }
         let mut seen = HashSet::new();
         if let Some(repeated) = key.iter().find(|&&name| !seen.insert(name)) {
@@ -85,12 +90,12 @@ impl TableSchema {
         self.compression
     }
 
-    /// The index of the column each of `names` names. `names` must cover every column of `table`
-    /// exactly once.
+    /// The index of the column each of `names` names, each of `table`'s at most once. Only nullable
+    /// ones may be left out.
     ///
     /// # Errors
     /// `ColumnNotFound` for a name of no column, or `ColumnMismatch` for a column named twice, at
-    /// the name; or for one not named at all, at `missing`.
+    /// the name; or for one left out that isn't nullable, at `missing`.
     pub fn positions<'n, 't>(
         &self,
         table: &str,
@@ -117,7 +122,8 @@ impl TableSchema {
             given[c] = true;
             positions.push(c);
         }
-        if let Some(c) = given.iter().position(|&given| !given) {
+        let mut columns = given.iter().zip(&self.columns);
+        if let Some(c) = columns.position(|(&given, column)| !given && !column.nullable) {
             return Err(Error::new(
                 ErrorKind::ColumnMismatch,
                 missing,
@@ -132,6 +138,8 @@ impl TableSchema {
 pub struct ColumnSchema {
     pub name: String,
     pub column_type: ColumnType,
+    /// Whether it can hold a `NULL`.
+    pub nullable: bool,
     /// How its values are encoded on disk, each codec applied to what the one before it made.
     pub codecs: Vec<Codec>,
     /// How it's compressed after that, if not as the table is.
@@ -194,11 +202,22 @@ impl ColumnSchema {
         Ok(())
     }
 
-    /// Checks that `value`, written at `at`, fits the column's limit.
+    /// Checks that the column can hold `value`, or a `NULL` if it's `None`, written at `at`.
     ///
     /// # Errors
-    /// `OutOfRange` if `value` is a string or bytes longer than the limit.
-    pub fn check<'t>(&self, value: &Value, at: Option<Text<'t>>) -> Result<(), Error<'t>> {
+    /// `ColumnNotNullable` if it's a `NULL` and the column isn't nullable, or `OutOfRange` if it's
+    /// a string or bytes longer than the limit.
+    pub fn check<'t>(&self, value: Option<&Value>, at: Option<Text<'t>>) -> Result<(), Error<'t>> {
+        let Some(value) = value else {
+            if self.nullable {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorKind::ColumnNotNullable,
+                at,
+                format!("column '{}' has a NULL, but isn't nullable", self.name),
+            ));
+        };
         let ColumnType::Limited { limit, .. } = self.column_type else { return Ok(()) };
         let (len, written) = match value {
             Value::Text(text) => (text.len(), format!("'{text}'")),
