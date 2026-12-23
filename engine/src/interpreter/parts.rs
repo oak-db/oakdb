@@ -5,7 +5,7 @@ use super::order::Sorter;
 use super::output::{Batch, Batches, ResultColumn};
 use super::profile::{Profile, Ran};
 use super::select::SCAN_BATCH_ROWS;
-use super::window::{Link, Tail, Window, Windowed};
+use super::window::{Earlier, Link, Window, Windowed};
 use crate::error::{EvaluationError, ExecuteError};
 use crate::jit::{self, AggregateQuery, Aggregates, RowQuery, Rows};
 use crate::row::Value;
@@ -50,8 +50,8 @@ pub(super) struct Parts {
     query: Query,
     /// What it reads of each part, if that isn't its rows as they're stored.
     window: Option<Arc<Window>>,
-    /// Where the tail of the last part started comes from.
-    tail: Option<oneshot::Receiver<Tail>>,
+    /// Where the rows the next part needs of earlier ones come from.
+    earlier: Option<oneshot::Receiver<Earlier>>,
     /// The parts started and not yet combined, in key order.
     started: VecDeque<PartTask>,
     /// The most parts to have started at once: for each core, one to run and one to follow it. Only
@@ -115,7 +115,7 @@ impl Parts {
         Parts {
             query,
             window: window.map(Arc::new),
-            tail: None,
+            earlier: None,
             started: VecDeque::new(),
             most,
             at_once,
@@ -192,8 +192,8 @@ impl Parts {
         let output = before.unwrap_or_else(|| self.query.start());
         let (sender, batches) = mpsc::channel(1);
         let window = self.window.as_ref().map(|window| {
-            let (after, tail) = oneshot::channel();
-            (Arc::clone(window), Link { before: self.tail.replace(tail), after })
+            let (after, earlier) = oneshot::channel();
+            (Arc::clone(window), Link { before: self.earlier.replace(earlier), after })
         });
         let done = tokio::spawn(run(part, window, output, sender));
         self.started.push_back(PartTask { batches, done });
