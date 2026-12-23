@@ -43,6 +43,7 @@ const BLOB: u8 = 15;
 const INLINE_BLOB: u8 = 16;
 const LIMITED_BLOB: u8 = 17;
 const UUID: u8 = 18;
+const DURATION: u8 = 19;
 
 /// Each codec, by its code: its place here.
 const CODECS: [Codec; 7] = [
@@ -140,6 +141,7 @@ impl Writer {
                 self.u8(code(&TIME_UNITS, unit));
             }
             ColumnType::Normal(DataType::Uuid) => self.u8(UUID),
+            ColumnType::Normal(DataType::Duration) => self.u8(DURATION),
             ColumnType::Normal(DataType::Text) => self.u8(TEXT),
             ColumnType::Normal(DataType::Blob) => self.u8(BLOB),
             ColumnType::Normal(number_type) => self.u8(code(&NUMBER_TYPES, number_type)),
@@ -260,6 +262,7 @@ impl<'a> Reader<'a> {
                 ColumnType::Normal(DataType::Time(unit))
             }
             UUID => ColumnType::Normal(DataType::Uuid),
+            DURATION => ColumnType::Normal(DataType::Duration),
             TEXT => ColumnType::Normal(DataType::Text),
             BLOB => ColumnType::Normal(DataType::Blob),
             code @ (INLINE_TEXT | LIMITED_TEXT | INLINE_BLOB | LIMITED_BLOB) => {

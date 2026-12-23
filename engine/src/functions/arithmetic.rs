@@ -1,5 +1,5 @@
-//! `add`, `subtract`, `multiply`, `divide`, `remainder` and `negate` of numbers, and `add` and
-//! `subtract` of `TIME`s.
+//! `add`, `subtract`, `multiply`, `divide`, `remainder` and `negate` of numbers, and those of
+//! `TIME`s and `DURATION`s.
 //!
 //! An integer result the type doesn't hold, or a division of an integer by 0, fails. Of floats,
 //! it's IEEE arithmetic, which never fails: where there's no finite result, it's an infinity or a
@@ -127,62 +127,153 @@ impl<N: Number> Function for Negate<N> {
     }
 }
 
-/// `add` of a `TIME` and an `I64`: the `TIME` that many of its units later.
+/// A function of `I64`s, `F`, of `DURATION`s in place of some of them: their nanoseconds.
+pub(super) struct OfDurations<F>(pub(super) F);
+
+impl<F: Function> Function for OfDurations<F> {
+    fn of(&self, signature: &Signature, arguments: &[Value]) -> Result<Value, EvaluationError> {
+        let numbers: Vec<Value> = arguments
+            .iter()
+            .map(|value| match value {
+                Value::Duration(nanoseconds) => Value::I64(*nanoseconds),
+                value => value.clone(),
+            })
+            .collect();
+        Ok(match self.0.of(signature, &numbers)? {
+            Value::I64(n) if signature.result == DataType::Duration => Value::Duration(n),
+            value => value,
+        })
+    }
+
+    unsafe fn emit(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> LLVMValueRef {
+        unsafe { self.0.emit(row, signature, arguments) }
+    }
+}
+
+/// `add` of a `TIME` and a `DURATION`: the `TIME` that much later.
 pub(super) struct Later;
 
 impl Function for Later {
     fn of(&self, _: &Signature, arguments: &[Value]) -> Result<Value, EvaluationError> {
-        let [Value::Time { time, unit }, Value::I64(offset)] = arguments else {
+        let [Value::Time { time, unit }, Value::Duration(offset)] = arguments else {
             panic!("add of {arguments:?}")
         };
-        offset_time(*time, *unit, *offset, true)
+        offset_time(*time, *unit, in_units(*offset, *unit)?, true)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+    unsafe fn emit(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> LLVMValueRef {
         unsafe {
             let [time, offset] = values_of(arguments);
+            let offset = emit_in_units(row.ir, row.errors, offset, time_unit(signature));
             emit_time_offset(row.ir, row.errors, true, time, offset)
         }
     }
 }
 
-/// `subtract` of an `I64` from a `TIME`: the `TIME` that many of its units earlier.
+/// `subtract` of a `DURATION` from a `TIME`: the `TIME` that much earlier.
 pub(super) struct Earlier;
 
 impl Function for Earlier {
     fn of(&self, _: &Signature, arguments: &[Value]) -> Result<Value, EvaluationError> {
-        let [Value::Time { time, unit }, Value::I64(offset)] = arguments else {
+        let [Value::Time { time, unit }, Value::Duration(offset)] = arguments else {
             panic!("subtract of {arguments:?}")
         };
-        offset_time(*time, *unit, *offset, false)
+        offset_time(*time, *unit, in_units(*offset, *unit)?, false)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+    unsafe fn emit(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> LLVMValueRef {
         unsafe {
             let [time, offset] = values_of(arguments);
+            let offset = emit_in_units(row.ir, row.errors, offset, time_unit(signature));
             emit_time_offset(row.ir, row.errors, false, time, offset)
         }
     }
 }
 
-/// `subtract` of two `TIME`s: how many of their units the first is after the second, an `I64`.
+/// `subtract` of two `TIME`s: the `DURATION` the first is after the second.
 pub(super) struct Difference;
 
 impl Function for Difference {
     fn of(&self, _: &Signature, arguments: &[Value]) -> Result<Value, EvaluationError> {
-        let [Value::Time { time: left, .. }, Value::Time { time: right, .. }] = arguments else {
+        let [Value::Time { time: left, unit }, Value::Time { time: right, .. }] = arguments else {
             panic!("subtract of {arguments:?}")
         };
-        let difference = i128::from(*left) - i128::from(*right);
+        let units = i128::from(*left) - i128::from(*right);
+        let difference = units * i128::from(unit.nanoseconds());
         let difference = i64::try_from(difference).map_err(|_| EvaluationError::OutOfRange)?;
-        Ok(Value::I64(difference))
+        Ok(Value::Duration(difference))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+    unsafe fn emit(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> LLVMValueRef {
+        let (ir, errors) = (row.ir, row.errors);
         unsafe {
             let [left, right] = values_of(arguments);
-            emit_time_difference(row.ir, row.errors, left, right)
+            let units = emit_time_difference(ir, errors, left, right);
+            match time_unit(signature).nanoseconds() {
+                1 => units,
+                per => {
+                    let [multiply, _] = MULTIPLY_WITH_OVERFLOW;
+                    emit_checked(ir, errors, multiply, DataType::I64, units, ir.const_i64(per))
+                }
+            }
         }
+    }
+}
+
+/// The unit of `signature`'s `TIME`, its first parameter.
+pub(super) fn time_unit(signature: &Signature) -> TimeUnit {
+    let DataType::Time(unit) = signature.parameters[0].data_type else { panic!("not a TIME") };
+    unit
+}
+
+/// How many `unit`s are in `nanoseconds`.
+///
+/// # Errors
+/// `NotWhole` if they aren't a whole number of them.
+pub(super) fn in_units(nanoseconds: i64, unit: TimeUnit) -> Result<i64, EvaluationError> {
+    let per = unit.nanoseconds().cast_signed();
+    if nanoseconds % per != 0 {
+        return Err(EvaluationError::NotWhole);
+    }
+    Ok(nanoseconds / per)
+}
+
+/// Emits `in_units`.
+pub(super) unsafe fn emit_in_units(
+    ir: &Ir,
+    errors: &Errors,
+    nanoseconds: LLVMValueRef,
+    unit: TimeUnit,
+) -> LLVMValueRef {
+    if unit == TimeUnit::Nanoseconds {
+        return nanoseconds;
+    }
+    unsafe {
+        let per = ir.const_i64(unit.nanoseconds());
+        let left = ir.srem(nanoseconds, per);
+        let is_part = ir.icmp(LLVMIntPredicate::LLVMIntNE, left, ir.const_i64(0));
+        errors.raise(ir, EvaluationError::NotWhole, is_part);
+        ir.sdiv(nanoseconds, per)
     }
 }
 
@@ -279,7 +370,7 @@ unsafe fn emit_divisor(
     unsafe { ir.select(traps, ir.const_integer(number_type, 1), right) }
 }
 
-/// Emits `time + offset` if `later`, or `time - offset`, for a `TIME` and an `I64`. A
+/// Emits `time + offset` if `later`, or `time - offset`, for a `TIME` and an `i64` of its units. A
 /// `TIME` is unsigned, so the result wraps around if it's out of range, which shows as it moving
 /// the wrong way:
 ///
@@ -312,7 +403,7 @@ unsafe fn emit_time_offset(
     }
 }
 
-/// Emits `left - right` for two `TIME`s, as an `I64`. The difference of two unsigned values fits
+/// Emits `left - right` for two `TIME`s, in their units. The difference of two unsigned values fits
 /// unless its sign comes out wrong:
 ///
 /// ```text

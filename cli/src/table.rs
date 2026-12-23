@@ -8,8 +8,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// A result's column, as its header shows it.
 pub struct Header {
     pub name: String,
-    /// The type to show its values as, if their encoding doesn't say: a `TIME`, as dates, or a
-    /// `UUID`.
+    /// The type to show its values as, if their encoding doesn't say: a `TIME`, as dates, a
+    /// `DURATION`, with its units, or a `UUID`.
     pub shown_as: Option<DataType>,
 }
 
@@ -99,6 +99,9 @@ impl Cell {
             Some(Values::F32s(c)) => (format!("{:?}", c.values[row]), true),
             Some(Values::I32s(c)) => (c.values[row].to_string(), true),
             Some(Values::U32s(c)) => (c.values[row].to_string(), true),
+            Some(Values::I64s(c)) if shown_as == Some(DataType::Duration) => {
+                (language::duration::format(c.values[row]), true)
+            }
             Some(Values::I64s(c)) => (c.values[row].to_string(), true),
             Some(Values::U64s(c)) if let Some(DataType::Time(unit)) = shown_as => {
                 (language::time::format(c.values[row], unit), false)

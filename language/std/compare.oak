@@ -4,10 +4,10 @@
 // a NaN equal to itself.
 
 /// The least of one value or more.
-FUNCTION least<T: number | time | uuid>(x T...) -> T;
+FUNCTION least<T: number | time | duration | uuid>(x T...) -> T;
 
 /// The greatest of one value or more.
-FUNCTION greatest<T: number | time | uuid>(x T...) -> T;
+FUNCTION greatest<T: number | time | duration | uuid>(x T...) -> T;
 
 /// a = b: whether two values are equal.
 FUNCTION equal<T: ordered>(a T, b T) -> bool;

@@ -59,6 +59,17 @@ fn build<'t>(
     // its arguments may be `NULL` in a row where the parameters aren't.
     let read_aggregate = |expr: &syntax::Expr<'t>| -> Result<Option<_>, Error<'t>> {
         let aggregate = typing::aggregate(expr, functions, &row)?;
+        if let Some((Aggregate { function, signature, .. }, _)) = &aggregate {
+            // Only those have a value before the row.
+            let version = functions.version(function, signature).expect("typing chose it");
+            if !matches!(version.body, Some(Body::Accumulator { .. })) {
+                let message = format!(
+                    "{expr}: a STEP or MERGE reads only aggregates declared with START and STEP, \
+                     which {function} isn't"
+                );
+                return Err(Error::new(ErrorKind::Invalid, expr.text, message));
+            }
+        }
         if let Some((Aggregate { arguments, .. }, _)) = &aggregate
             && arguments.iter().any(|value| value.can_be_null(functions, &|_| false))
         {

@@ -401,7 +401,7 @@ fn build_compressor<'t>(node: &SyntaxTree<'t>) -> Result<Compression, Error<'t>>
 }
 
 /// `DataType ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT`
-/// `           | BLOB | UUID | TIME ( TimeUnitName )`
+/// `           | BLOB | UUID | DURATION | TIME ( TimeUnitName )`
 fn build_data_type(node: &SyntaxTree) -> DataType {
     match children(node, NonTerminal::DataType) {
         [SyntaxTree::Leaf(keyword)] => match keyword.token {
@@ -419,6 +419,7 @@ fn build_data_type(node: &SyntaxTree) -> DataType {
             Token::TypeText => DataType::Text,
             Token::TypeBlob => DataType::Blob,
             Token::TypeUuid => DataType::Uuid,
+            Token::TypeDuration => DataType::Duration,
             _ => malformed(NonTerminal::DataType),
         },
         [_time, _lparen, unit, _rparen] => DataType::Time(time_unit_name(unit)),

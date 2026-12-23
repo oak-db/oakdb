@@ -299,10 +299,11 @@ impl Shape {
 /// - a typed argument fits only its own type;
 /// - an open one fits each type it could be, but one it doesn't prefer counts against it;
 /// - a bare number fits its default type best, then an `F64`, then any other number type, or a
-///   `TIME` next to one, or, if it's whole, where the version returns that same `TIME`: so
-///   `1 + 1` can be one, but `year(1000)` doesn't guess a unit; and in hex or binary, a `BLOB`.
+///   `TIME` next to one, or, if it's whole, where the version returns that same `TIME`: so `1 + 1`
+///   can be one, but `year(1000)` doesn't guess a unit. It's no `TIME` next to a `DURATION`, which
+///   `ts - 60` likely means. In hex or binary, it also fits a `BLOB`.
 ///
-/// So `sqrt(2)` takes an `F64`, `ts - 60` moves `ts` back, and `price < cast(qty) + 1` adds as
+/// So `sqrt(2)` takes an `F64`, `ts > 60` compares `TIME`s, and `price < cast(qty) + 1` adds as
 /// `price`'s type.
 fn cost(signature: &Signature, shapes: &[Shape]) -> Option<Cost> {
     let with_time = shapes.iter().any(|shape| match shape {
@@ -310,6 +311,8 @@ fn cost(signature: &Signature, shapes: &[Shape]) -> Option<Cost> {
         Shape::Open { preferred, others } => preferred.iter().chain(others).any(|t| t.is_time()),
         Shape::Literal { .. } | Shape::Null => false,
     });
+    let with_duration = signature.result == DataType::Duration
+        || signature.parameters.iter().any(|p| p.data_type == DataType::Duration);
     let (mut overrides, mut distance) = (0, 0);
     for (i, shape) in shapes.iter().enumerate() {
         let to = signature.parameter(i)?.data_type;
@@ -322,7 +325,9 @@ fn cost(signature: &Signature, shapes: &[Shape]) -> Option<Cost> {
             Shape::Literal { .. } if to == DataType::F64 => distance += 1,
             Shape::Literal { whole, .. }
                 if to.is_number()
-                    || (to.is_time() && (with_time || (*whole && to == signature.result))) =>
+                    || (to.is_time()
+                        && !with_duration
+                        && (with_time || (*whole && to == signature.result))) =>
             {
                 distance += 2;
             }
@@ -335,7 +340,7 @@ fn cost(signature: &Signature, shapes: &[Shape]) -> Option<Cost> {
 
 /// The error for a call of `function` whose argument `shapes` fit no version. If casting some
 /// typed numbers or TIMEs to one type would fit (see `fits`), it says so: to one of the arguments'
-/// types, or an `I64`, or an `F64`.
+/// types, or an `I64`, or an `F64`. If a `DURATION` in place of its numbers would, it says that.
 fn no_signature<'t>(
     expr: &syntax::Expr<'t>,
     function: &str,
@@ -358,6 +363,15 @@ fn no_signature<'t>(
         })
         .collect();
     let mut message = format!("{expr}: {function} doesn't take ({})", written.join(", "));
+    let as_durations = shapes.iter().map(|shape| match shape {
+        Shape::Literal { .. } => Shape::Typed(DataType::Duration),
+        Shape::Typed(t) if t.is_number() => Shape::Typed(DataType::Duration),
+        shape => shape.clone(),
+    });
+    if fits(&as_durations.collect::<Vec<_>>()) {
+        message = format!("{message}: write a duration with its unit, as in 5m, or n * 1m");
+        return Error::new(ErrorKind::TypeMismatch, expr.text, message);
+    }
     // A number casts to a number, and a TIME to a TIME.
     let castable = |t: DataType| t.is_number() || t.is_time();
     let mut typed: Vec<DataType> = shapes

@@ -60,7 +60,7 @@
 //!                        | TEXT ( DecimalLiteral ) [ INLINE ]   -- a TEXT of at most n bytes
 //!                        | BLOB ( DecimalLiteral ) [ INLINE ]   -- a BLOB of at most n bytes
 //! DataType             ::= I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | BOOL | TEXT
-//!                        | BLOB | UUID | TIME ( TimeUnitName )
+//!                        | BLOB | UUID | DURATION | TIME ( TimeUnitName )
 //! TimeUnitName         ::= D | H | M | S | MS | US | NS
 //!
 //! DropTableStatement   ::= DROP TABLE Identifier ;
@@ -109,7 +109,7 @@
 //! Unary                ::= Power | - Unary   -- -2 ^ 2 is -(2 ^ 2), as in math
 //! Power                ::= Factor | Factor ^ Unary
 //! Factor               ::= DecimalLiteral | FloatLiteral | BinaryLiteral | OctalLiteral
-//!                        | HexLiteral | StringLiteral | TRUE | FALSE | NULL
+//!                        | HexLiteral | DurationLiteral | StringLiteral | TRUE | FALSE | NULL
 //!                        | Identifier                    -- a column
 //!                        | FunctionName ( Arguments )    -- a function
 //!                        | FunctionName ( Arguments ) OVER Window
@@ -128,6 +128,7 @@
 //! BinaryLiteral        ::= 0b[01]+
 //! OctalLiteral         ::= 0o[0-7]+
 //! HexLiteral           ::= 0x[0-9a-fA-F]+
+//! DurationLiteral      ::= [0-9]+(d|h|m|s|ms|us|ns)
 //! StringLiteral        ::= '[^']*'
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
@@ -360,6 +361,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(DataType, [T(TypeText)]),
         rule(DataType, [T(TypeBlob)]),
         rule(DataType, [T(TypeUuid)]),
+        rule(DataType, [T(TypeDuration)]),
         rule(TimeUnitName, [T(UnitDays)]),
         rule(TimeUnitName, [T(UnitHours)]),
         rule(TimeUnitName, [T(UnitMinutes)]),
@@ -478,6 +480,7 @@ pub(super) fn productions() -> Vec<Production> {
         rule(Factor, [T(BinaryLiteral)]),
         rule(Factor, [T(OctalLiteral)]),
         rule(Factor, [T(HexLiteral)]),
+        rule(Factor, [T(DurationLiteral)]),
         rule(Factor, [T(StringLiteral)]),
         rule(Factor, [T(True)]),
         rule(Factor, [T(False)]),

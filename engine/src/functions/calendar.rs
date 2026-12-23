@@ -2,7 +2,7 @@
 //! `minute`, `second`, `day_of_week` (0 for Sunday) and `day_of_year` (1 to 366); `bucket`; `cast`
 //! between units; `now`; and `date`. Each covers every unit, read from its signature.
 
-use super::arithmetic::emit_checked;
+use super::arithmetic::{emit_checked, emit_in_units, in_units, time_unit};
 use super::{Function, values_of};
 use crate::error::EvaluationError;
 use crate::jit::expr::{Argument, RowContext};
@@ -49,7 +49,7 @@ macro_rules! parts {
             ) -> LLVMValueRef {
                 unsafe {
                     let [t] = values_of(arguments);
-                    emit_part(row.ir, Part::$function, t, unit(signature))
+                    emit_part(row.ir, Part::$function, t, time_unit(signature))
                 }
             }
         }
@@ -109,31 +109,41 @@ fn day_of_year(time: u64, unit: TimeUnit) -> u64 {
     days - days_from_civil(civil_from_days(days).0, 1, 1) + 1
 }
 
-/// `bucket` of a `TIME` and a width of its units, a `U64`.
+/// `bucket` of a `TIME` and a width, a `DURATION`.
 pub(super) struct Bucket;
 
 impl Function for Bucket {
     /// # Errors
-    /// `DivisionByZero` for a width of 0.
+    /// `NoWidth` for a width that isn't more than 0, and `NotWhole` for one that isn't whole in the
+    /// `TIME`'s unit.
     fn of(&self, _: &Signature, arguments: &[Value]) -> Result<Value, EvaluationError> {
-        let [Value::Time { time, unit }, Value::U64(width)] = arguments else {
+        let [Value::Time { time, unit }, Value::Duration(width)] = arguments else {
             panic!("bucket of {arguments:?}")
         };
-        if *width == 0 {
-            return Err(EvaluationError::DivisionByZero);
+        if *width <= 0 {
+            return Err(EvaluationError::NoWidth);
         }
+        let width = in_units(*width, *unit)?.cast_unsigned();
         // Down to a multiple of `width`.
         Ok(Value::Time { time: time - time % width, unit: *unit })
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+    unsafe fn emit(
+        &self,
+        row: &RowContext,
+        signature: &Signature,
+        arguments: &[Argument],
+    ) -> LLVMValueRef {
         let ir = row.ir;
         unsafe {
             let [time, width] = values_of(arguments);
-            // A width of 0 raises `DivisionByZero`; the row divides by 1 instead.
-            let by_zero = ir.icmp(LLVMIntPredicate::LLVMIntEQ, width, ir.const_i64(0));
-            row.errors.raise(ir, EvaluationError::DivisionByZero, by_zero);
-            ir.sub(time, ir.urem(time, ir.select(by_zero, ir.const_i64(1), width)))
+            let no_width = ir.icmp(LLVMIntPredicate::LLVMIntSLE, width, ir.const_i64(0));
+            row.errors.raise(ir, EvaluationError::NoWidth, no_width);
+            let width = emit_in_units(ir, row.errors, width, time_unit(signature));
+            // Less than a unit is 0 of them, which would trap the CPU: a row that failed divides by
+            // 1 instead.
+            let is_zero = ir.icmp(LLVMIntPredicate::LLVMIntEQ, width, ir.const_i64(0));
+            ir.sub(time, ir.urem(time, ir.select(is_zero, ir.const_i64(1), width)))
         }
     }
 }
@@ -159,7 +169,7 @@ impl Function for Cast {
         signature: &Signature,
         arguments: &[Argument],
     ) -> LLVMValueRef {
-        let (from, to) = (unit(signature), result_unit(signature));
+        let (from, to) = (time_unit(signature), result_unit(signature));
         unsafe {
             let [t] = values_of(arguments);
             if to >= from {
@@ -220,12 +230,6 @@ impl Function for Date {
     unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Argument]) -> LLVMValueRef {
         unreachable!("date takes a constant, so it's computed before the loop (see `eval::fold`)")
     }
-}
-
-/// The unit of `signature`'s `TIME`, its first parameter.
-fn unit(signature: &Signature) -> TimeUnit {
-    let DataType::Time(unit) = signature.parameters[0].data_type else { panic!("not a TIME") };
-    unit
 }
 
 /// The unit of `signature`'s result, a `TIME`.

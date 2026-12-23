@@ -371,6 +371,8 @@ pub(super) fn mark_fields(expr: &Expr, null_flags: &[Option<usize>], read: &mut 
 const OUT_OF_RANGE: u64 = 1;
 const DIVISION_BY_ZERO: u64 = 2;
 const TOO_LARGE: u64 = 4;
+const NOT_WHOLE: u64 = 8;
+const NO_WIDTH: u64 = 16;
 
 /// Marks what the loop returns as error flags, not a row count; no batch has this many rows.
 const FAILED: u64 = 1 << 63;
@@ -381,6 +383,8 @@ fn flag(error: EvaluationError) -> u64 {
         EvaluationError::OutOfRange => OUT_OF_RANGE,
         EvaluationError::DivisionByZero => DIVISION_BY_ZERO,
         EvaluationError::TooLarge => TOO_LARGE,
+        EvaluationError::NotWhole => NOT_WHOLE,
+        EvaluationError::NoWidth => NO_WIDTH,
         EvaluationError::NotADate | EvaluationError::NotAUuid => {
             unreachable!("a date or a UUID is computed before the loop (see `fold`)")
         }
@@ -450,8 +454,7 @@ impl Errors {
 /// Reads what the loop returned, as `Errors::result` emitted it: how many rows passed.
 ///
 /// # Errors
-/// If computing the batch's values failed: a division by zero, a computed string too large, or a
-/// result out of range.
+/// The first of these that computing the batch's values raised.
 pub(super) fn passed(result: u64) -> Result<usize, EvaluationError> {
     if result & FAILED == 0 {
         Ok(usize::try_from(result).expect("at most a batch's rows pass"))
@@ -459,6 +462,10 @@ pub(super) fn passed(result: u64) -> Result<usize, EvaluationError> {
         Err(EvaluationError::DivisionByZero)
     } else if result & TOO_LARGE != 0 {
         Err(EvaluationError::TooLarge)
+    } else if result & NO_WIDTH != 0 {
+        Err(EvaluationError::NoWidth)
+    } else if result & NOT_WHOLE != 0 {
+        Err(EvaluationError::NotWhole)
     } else {
         Err(EvaluationError::OutOfRange)
     }

@@ -48,7 +48,7 @@ fn no_values(column_type: DataType) -> Values {
     match column_type {
         DataType::I8 | DataType::I16 | DataType::I32 => Values::I32s(proto::I32Column::default()),
         DataType::U8 | DataType::U16 | DataType::U32 => Values::U32s(proto::U32Column::default()),
-        DataType::I64 => Values::I64s(proto::I64Column::default()),
+        DataType::I64 | DataType::Duration => Values::I64s(proto::I64Column::default()),
         DataType::U64 | DataType::Time(_) => Values::U64s(proto::U64Column::default()),
         DataType::F32 => Values::F32s(proto::F32Column::default()),
         DataType::F64 => Values::F64s(proto::F64Column::default()),
@@ -187,7 +187,10 @@ impl Batch {
                 DataType::U16 => ValueRef::U16(c.values[row] as u16),
                 _ => ValueRef::U32(c.values[row]),
             },
-            Values::I64s(c) => ValueRef::I64(c.values[row]),
+            Values::I64s(c) => match column_type {
+                DataType::Duration => ValueRef::Duration(c.values[row]),
+                _ => ValueRef::I64(c.values[row]),
+            },
             Values::U64s(c) => match column_type {
                 DataType::Time(unit) => ValueRef::Time { time: c.values[row], unit },
                 _ => ValueRef::U64(c.values[row]),
@@ -264,7 +267,7 @@ fn push_value(values: &mut Values, value: ValueRef) -> usize {
         (Values::U32s(c), ValueRef::U8(v)) => push_u32(c, v.into()),
         (Values::U32s(c), ValueRef::U16(v)) => push_u32(c, v.into()),
         (Values::U32s(c), ValueRef::U32(v)) => push_u32(c, v),
-        (Values::I64s(c), ValueRef::I64(v)) => {
+        (Values::I64s(c), ValueRef::I64(v) | ValueRef::Duration(v)) => {
             c.values.push(v);
             encoded_len_varint(v.cast_unsigned())
         }

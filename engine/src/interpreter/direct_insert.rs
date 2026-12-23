@@ -147,6 +147,9 @@ fn column_cells(
             cells(v.values, null_rows, |v| narrowed(v.into(), t))
         }
         (Values::I64s(v), DataType::I64) => cells(v.values, null_rows, |v| Ok(Value::I64(v))),
+        (Values::I64s(v), DataType::Duration) => {
+            cells(v.values, null_rows, |v| Ok(Value::Duration(v)))
+        }
         (Values::U64s(v), DataType::U64) => cells(v.values, null_rows, |v| Ok(Value::U64(v))),
         (Values::Bools(v), DataType::Bool) => cells(v.values, null_rows, |v| Ok(Value::Bool(v))),
         (Values::U64s(v), DataType::Time(unit)) => cells(v.values, null_rows, |v| time(v, unit)),

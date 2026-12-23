@@ -2,7 +2,7 @@
 //! `parse_declarations` return.
 
 use crate::schema::{ColumnSchema, Compression, Storage};
-use crate::types::DataType;
+use crate::types::{DataType, TimeUnit};
 use std::fmt;
 use std::ops::Range;
 
@@ -196,6 +196,10 @@ pub enum ExprKind<'t> {
     BinaryLiteral(String),
     OctalLiteral(String),
     HexLiteral(String),
+    DurationLiteral {
+        count: String,
+        unit: TimeUnit,
+    },
     StringLiteral(String),
     BoolLiteral(bool),
     NullLiteral,

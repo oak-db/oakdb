@@ -35,6 +35,7 @@ use crate::jit::Expr;
 use crate::jit::expr::{Argument, Emitted, Errors, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, Value};
+use arithmetic::OfDurations;
 use language::functions::{Functions, Signature};
 use language::syntax::Kind;
 use llvm_sys::prelude::LLVMValueRef;
@@ -98,12 +99,20 @@ pub(crate) trait Function {
 /// The engine's function `name` of `signature`: one for each signature the standard library
 /// declares without a body, as `add<N: number>` is one for each number type.
 fn native(name: &str, signature: &Signature) -> Option<&'static dyn Function> {
-    use DataType::{I64, Time};
+    use DataType::{Duration, I64, Time};
     let function: &'static dyn Function = match (name, types(signature).as_slice()) {
-        // Before the numbers', which `add` of an `I64` and a `TIME` would match too.
-        ("add", [Time(_), I64]) => &arithmetic::Later,
-        ("subtract", [Time(_), I64]) => &arithmetic::Earlier,
+        ("add", [Time(_), Duration]) => &arithmetic::Later,
+        ("subtract", [Time(_), Duration]) => &arithmetic::Earlier,
         ("subtract", [Time(_), Time(_)]) => &arithmetic::Difference,
+        ("add", [Duration, Duration]) => &OfDurations(arithmetic::Add::<i64>(PhantomData)),
+        ("subtract", [Duration, Duration]) => {
+            &OfDurations(arithmetic::Subtract::<i64>(PhantomData))
+        }
+        ("multiply", [Duration, I64]) => &OfDurations(arithmetic::Multiply::<i64>(PhantomData)),
+        ("divide", [Duration, I64 | Duration]) => {
+            &OfDurations(arithmetic::Divide::<i64>(PhantomData))
+        }
+        ("negate", [Duration]) => &OfDurations(arithmetic::Negate::<i64>(PhantomData)),
         ("add", [t, _]) => by_number!(*t, arithmetic::Add)?,
         ("subtract", [t, _]) => by_number!(*t, arithmetic::Subtract)?,
         ("multiply", [t, _]) => by_number!(*t, arithmetic::Multiply)?,
