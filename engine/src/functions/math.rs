@@ -8,8 +8,7 @@ use super::arithmetic::emit_negate;
 use super::number::{Float, Number};
 use super::{Function, values, values_of};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::row::Value;
 use language::functions::Signature;
 use llvm_sys::LLVMIntPredicate;
@@ -26,10 +25,10 @@ impl<N: Number> Function for Abs<N> {
         N::of(&arguments[0]).abs().map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let ir = row.ir;
         unsafe {
-            let [value] = values_of(row, arguments);
+            let [value] = values_of(arguments);
             if N::TYPE.is_float() {
                 return ir.intrinsic(c"llvm.fabs", ir.type_of(N::TYPE), &[value]);
             }
@@ -52,7 +51,7 @@ impl<F: Float> Function for Pow<F> {
         Ok(F::of(&arguments[0]).powf(F::of(&arguments[1])).value())
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe { emit_intrinsic::<F>(row, c"llvm.pow", arguments) }
     }
 }
@@ -68,7 +67,7 @@ macro_rules! of_float {
                 Ok(F::of(&arguments[0]).$method().value())
             }
 
-            unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+            unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
                 unsafe { emit_intrinsic::<F>(row, $intrinsic, arguments) }
             }
         }
@@ -94,8 +93,8 @@ of_float! {
 unsafe fn emit_intrinsic<F: Float>(
     row: &RowContext,
     name: &CStr,
-    arguments: &[Expr],
+    arguments: &[Argument],
 ) -> LLVMValueRef {
     let ir = row.ir;
-    unsafe { ir.intrinsic(name, ir.type_of(F::TYPE), &values(row, arguments)) }
+    unsafe { ir.intrinsic(name, ir.type_of(F::TYPE), &values(arguments)) }
 }

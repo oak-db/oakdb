@@ -67,6 +67,19 @@ impl RowContext<'_> {
     }
 }
 
+/// An argument of a call, emitted for the row the loop is on.
+pub(crate) struct Argument<'a> {
+    pub expr: &'a Expr,
+    pub value: LLVMValueRef,
+}
+
+impl Argument<'_> {
+    /// Where a `TEXT` or `BLOB` one's bytes start, and how many they are.
+    pub unsafe fn string(&self, ir: &Ir) -> (LLVMValueRef, LLVMValueRef) {
+        unsafe { (ir.extract_value(self.value, 0), ir.extract_value(self.value, 1)) }
+    }
+}
+
 /// A value, compiled: emitted for the row the loop is on.
 pub(crate) trait Emit {
     /// Emits the value for `row`, as the `layout::field_type` of its type's `Field::Value`.
@@ -96,10 +109,14 @@ impl Emit for Expr {
                 }
                 Expr::Constant(value) => ir.constant(value.as_ref()),
                 Expr::Call { function, arguments, signature } => {
+                    let arguments: Vec<Argument> = arguments
+                        .iter()
+                        .map(|expr| Argument { expr, value: expr.emit(row) })
+                        .collect();
                     match row.bodies.get(function, signature) {
-                        Some(body) => emit_call(row, function, signature, body, arguments),
+                        Some(body) => emit_call(row, function, signature, body, &arguments),
                         None => functions::native_of(function, signature)
-                            .emit(row, signature, arguments),
+                            .emit(row, signature, &arguments),
                     }
                 }
             }
@@ -181,7 +198,7 @@ unsafe fn emit_call(
     function: &str,
     signature: &Signature,
     body: &Expr,
-    arguments: &[Expr],
+    arguments: &[Argument],
 ) -> LLVMValueRef {
     let ir = row.ir;
     unsafe {
@@ -219,7 +236,7 @@ unsafe fn emit_call(
             LLVMPositionBuilderAtEnd(ir.builder, calling);
         }
         let mut values: Vec<LLVMValueRef> =
-            arguments.iter().map(|argument| argument.emit(row)).collect();
+            arguments.iter().map(|argument| argument.value).collect();
         values.extend([row.errors.flags, row.arena]);
         ir.call(function_type, callee, &values)
     }

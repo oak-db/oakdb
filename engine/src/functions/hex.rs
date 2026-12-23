@@ -2,9 +2,8 @@
 
 use super::Function;
 use crate::error::EvaluationError;
-use crate::jit::Expr;
 use crate::jit::arena::MAX_VALUE;
-use crate::jit::expr::{Emit, RowContext, emit_computed};
+use crate::jit::expr::{Argument, RowContext, emit_computed};
 use crate::jit::ir::Ir;
 use crate::row::Value;
 use language::functions::Signature;
@@ -39,11 +38,11 @@ impl Function for Hex {
         Ok(Value::Text(text))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let [value] = arguments else { unreachable!("hex of one value") };
         let ir = row.ir;
         unsafe {
-            let (bytes, len) = value.emit_string(row);
+            let (bytes, len) = value.string(ir);
             let max = ir.add(ir.const_i64(2), ir.shl(len, ir.const_i64(1)));
             emit_computed(row, max, |text| {
                 emit_prefix(ir, text, ir.const_i64(0));
@@ -86,14 +85,14 @@ impl Function for HexInteger {
         &self,
         row: &RowContext,
         signature: &Signature,
-        arguments: &[Expr],
+        arguments: &[Argument],
     ) -> LLVMValueRef {
         let [value] = arguments else { unreachable!("hex of one value") };
         let ir = row.ir;
         let number_type = signature.parameters[0].data_type;
         let signed = number_type.is_signed();
         unsafe {
-            let n = value.emit(row);
+            let n = value.value;
             let n = if number_type.bits() == Some(64) { n } else { ir.extend(n, ir.i64, signed) };
             let negative = if signed {
                 ir.icmp(LLVMIntSLT, n, ir.const_i64(0))

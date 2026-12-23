@@ -6,8 +6,7 @@
 use super::number::{Integer, numbers};
 use super::{Function, emit_binary, values_of};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, Value};
 use language::functions::Signature;
@@ -27,8 +26,8 @@ macro_rules! bitwise {
                 Ok((x $operator y).value())
             }
 
-            unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
-                unsafe { emit_binary(row, arguments, $emit) }
+            unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+                unsafe { emit_binary(row.ir, arguments, $emit) }
             }
         }
     )*};
@@ -50,9 +49,9 @@ impl<I: Integer> Function for ShiftLeft<I> {
         shifted.map(I::value).ok_or(EvaluationError::OutOfRange)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe {
-            let [value, by] = values_of(row, arguments);
+            let [value, by] = values_of(arguments);
             row.ir.shl(value, emit_shift(row, I::TYPE, by))
         }
     }
@@ -68,10 +67,10 @@ impl<I: Integer> Function for ShiftRight<I> {
         shifted.map(I::value).ok_or(EvaluationError::OutOfRange)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let ir = row.ir;
         unsafe {
-            let [value, by] = values_of(row, arguments);
+            let [value, by] = values_of(arguments);
             let by = emit_shift(row, I::TYPE, by);
             if I::TYPE.is_signed() { ir.ashr(value, by) } else { ir.lshr(value, by) }
         }

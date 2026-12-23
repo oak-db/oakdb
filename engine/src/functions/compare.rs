@@ -7,8 +7,7 @@
 
 use super::{Function, values};
 use crate::error::EvaluationError;
-use crate::jit::expr::Emit;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
 use crate::jit::layout::Place;
 use crate::jit::{Expr, Input};
@@ -40,7 +39,7 @@ macro_rules! comparisons {
                 Ok(Value::Bool(arguments[0] $operator arguments[1]))
             }
 
-            unsafe fn emit(&self, row: &RowContext, signature: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+            unsafe fn emit(&self, row: &RowContext, signature: &Signature, arguments: &[Argument]) -> LLVMValueRef {
                 let [left, right] = arguments else { unreachable!("two values") };
                 let ir = row.ir;
                 unsafe {
@@ -75,7 +74,7 @@ impl Function for Least {
         &self,
         row: &RowContext,
         signature: &Signature,
-        arguments: &[Expr],
+        arguments: &[Argument],
     ) -> LLVMValueRef {
         unsafe { emit_best(row, Comparison::LessThan, signature, arguments) }
     }
@@ -93,7 +92,7 @@ impl Function for Greatest {
         &self,
         row: &RowContext,
         signature: &Signature,
-        arguments: &[Expr],
+        arguments: &[Argument],
     ) -> LLVMValueRef {
         unsafe { emit_best(row, Comparison::GreaterThan, signature, arguments) }
     }
@@ -105,11 +104,11 @@ unsafe fn emit_best(
     row: &RowContext,
     beats: Comparison,
     signature: &Signature,
-    arguments: &[Expr],
+    arguments: &[Argument],
 ) -> LLVMValueRef {
     let (ir, value_type) = (row.ir, signature.parameters[0].data_type);
     unsafe {
-        let values = values(row, arguments);
+        let values = values(arguments);
         let [first, rest @ ..] = values.as_slice() else { unreachable!("of one value or more") };
         rest.iter().fold(*first, |best, &value| {
             ir.select(emit_compare(ir, beats, value_type, value, best), value, best)
@@ -122,17 +121,17 @@ unsafe fn emit_comparison(
     row: &RowContext,
     comparison: Comparison,
     value_type: DataType,
-    left: &Expr,
-    right: &Expr,
+    left: &Argument,
+    right: &Argument,
 ) -> LLVMValueRef {
     let ir = row.ir;
     unsafe {
         if !matches!(value_type, DataType::Text | DataType::Blob) {
-            return emit_compare(ir, comparison, value_type, left.emit(row), right.emit(row));
+            return emit_compare(ir, comparison, value_type, left.value, right.value);
         }
         let order = match emit_inline_order(row, left, right) {
             Some(order) => order,
-            None => emit_string_order(ir, left.emit_string(row), right.emit_string(row)),
+            None => emit_string_order(ir, left.string(ir), right.string(ir)),
         };
         ir.icmp(int_predicate(comparison, true), order, ir.const_int(ir.i32, 0))
     }
@@ -198,8 +197,12 @@ unsafe fn emit_string_order(
 /// Past its length, the field is `\0`s (see `row::INLINE_LEN`), so reading `n` bytes stays in it,
 /// and a field shorter than `n` sorts no later than the constant: before it if they differ there,
 /// and by length if they don't.
-unsafe fn emit_inline_order(row: &RowContext, left: &Expr, right: &Expr) -> Option<LLVMValueRef> {
-    let (Expr::Input(Input::Column(c)), Expr::Constant(constant)) = (left, right) else {
+unsafe fn emit_inline_order(
+    row: &RowContext,
+    left: &Argument,
+    right: &Argument,
+) -> Option<LLVMValueRef> {
+    let (Expr::Input(Input::Column(c)), Expr::Constant(constant)) = (left.expr, right.expr) else {
         return None;
     };
     let constant = match constant {
@@ -214,10 +217,10 @@ unsafe fn emit_inline_order(row: &RowContext, left: &Expr, right: &Expr) -> Opti
     }
     let ir = row.ir;
     unsafe {
-        let (bytes, len) = left.emit_string(row);
+        let (bytes, len) = left.string(ir);
         let n = ir.const_i64(constant.len() as u64);
         let (memcmp, memcmp_type) = memcmp(ir);
-        let order = ir.call(memcmp_type, memcmp, &[bytes, ir.constant_bytes(constant), n]);
+        let order = ir.call(memcmp_type, memcmp, &[bytes, right.string(ir).0, n]);
         let int = |n: i32| ir.const_int(ir.i32, u64::from(n.cast_unsigned()));
         let is_shorter = ir.icmp(LLVMIntPredicate::LLVMIntULT, len, n);
         let is_longer = ir.icmp(LLVMIntPredicate::LLVMIntUGT, len, n);

@@ -29,8 +29,7 @@ pub(crate) use cast::emit_cast;
 
 use crate::error::EvaluationError;
 use crate::jit::Expr;
-use crate::jit::expr::Emit;
-use crate::jit::expr::{Errors, RowContext};
+use crate::jit::expr::{Argument, Errors, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, Value};
 use language::functions::{Functions, Signature};
@@ -57,7 +56,7 @@ pub(crate) trait Function {
         &self,
         row: &RowContext,
         signature: &Signature,
-        arguments: &[Expr],
+        arguments: &[Argument],
     ) -> LLVMValueRef;
 }
 
@@ -201,9 +200,9 @@ pub(crate) fn load(libraries: &[(String, String)]) -> Result<Functions, String> 
     Ok(functions)
 }
 
-/// The values of `arguments` for `row`.
-unsafe fn values(row: &RowContext, arguments: &[Expr]) -> Vec<LLVMValueRef> {
-    unsafe { arguments.iter().map(|argument| argument.emit(row)).collect() }
+/// The values of `arguments`.
+fn values(arguments: &[Argument]) -> Vec<LLVMValueRef> {
+    arguments.iter().map(|argument| argument.value).collect()
 }
 
 /// The types of `signature`'s parameters, written once each, a repeated one too.
@@ -211,20 +210,19 @@ fn types(signature: &Signature) -> Vec<DataType> {
     signature.parameters.iter().map(|parameter| parameter.data_type).collect()
 }
 
-/// Emits `op` of the two `arguments`, for `row`.
+/// Emits `op` of the two `arguments`.
 unsafe fn emit_binary(
-    row: &RowContext,
-    arguments: &[Expr],
+    ir: &Ir,
+    arguments: &[Argument],
     op: unsafe fn(&Ir, LLVMValueRef, LLVMValueRef) -> LLVMValueRef,
 ) -> LLVMValueRef {
-    unsafe {
-        let [left, right] = values_of(row, arguments);
-        op(row.ir, left, right)
-    }
+    let [left, right] = values_of(arguments);
+    unsafe { op(ir, left, right) }
 }
 
-/// The values of `arguments` for `row`, as many as `N`.
-unsafe fn values_of<const N: usize>(row: &RowContext, arguments: &[Expr]) -> [LLVMValueRef; N] {
-    let values = unsafe { values(row, arguments) };
-    values.try_into().unwrap_or_else(|values: Vec<_>| panic!("{N} values, not {}", values.len()))
+/// The values of `arguments`, as many as `N`.
+fn values_of<const N: usize>(arguments: &[Argument]) -> [LLVMValueRef; N] {
+    values(arguments)
+        .try_into()
+        .unwrap_or_else(|values: Vec<_>| panic!("{N} values, not {}", values.len()))
 }
