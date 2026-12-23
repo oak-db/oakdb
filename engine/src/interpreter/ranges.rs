@@ -65,7 +65,7 @@ fn conjunction(conjuncts: &[&Expr], key: &[usize], types: &[DataType]) -> Ranges
 }
 
 /// The keys, of key columns `key`, whose columns' values may be in `columns`.
-fn key_range(columns: &[ColumnRange], key: &[usize]) -> KeyRange {
+pub(super) fn key_range(columns: &[ColumnRange], key: &[usize]) -> KeyRange {
     let mut prefix = Vec::with_capacity(key.len());
     for &c in key {
         match &columns[c] {

@@ -5,7 +5,7 @@ use crate::check;
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::schema::{ColumnSchema, TableSchema};
-use crate::syntax::{self, Query, Text};
+use crate::syntax::{self, ExprKind, Query, Text};
 use crate::typed::{self, Expr, Item, ValueInput, WrittenExpr};
 use crate::types::DataType;
 use crate::typing::{self, LeafLookup};
@@ -115,14 +115,23 @@ pub fn statement<'t, C: Context>(
 /// At the first rule it breaks, or the first value of a type its use doesn't take.
 fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Select, Error<'t>> {
     let functions = context.functions();
-    let columns = check::table(context, &query.table.name)?.columns();
-    let checked = check::query(query, columns, functions)?;
+    let mut tables = Vec::new();
+    for reference in [&query.table].into_iter().chain(query.join.iter().map(|join| &join.table)) {
+        tables.push(check::Table { reference, schema: check::table(context, &reference.name)? });
+    }
+    let checked = check::query(query, &tables, functions)?;
 
-    // A row's value reads its columns.
-    let names: Vec<(&str, DataType)> =
-        columns.iter().map(|column| (column.name.as_str(), column.data_type())).collect();
+    // A row's value reads its columns, which `check` left with their table's name: the first
+    // table's, then the joined one's.
     let row = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, ValueInput> {
-        Ok(typing::named(expr, &names, ValueInput::Column))
+        let ExprKind::Qualified { qualifier, value } = &expr.kind else { return Ok(None) };
+        let ExprKind::Column(name) = &value.kind else { return Ok(None) };
+        let columns = tables.iter().flat_map(|table| {
+            table.schema.columns().iter().map(|column| (table.reference.called(), column))
+        });
+        let mut columns = columns.enumerate();
+        let found = columns.find(|(_, (table, c))| table == qualifier && c.name == *name);
+        Ok(found.map(|(i, (_, c))| (Expr::Input(ValueInput::Column(i)), c.data_type())))
     };
     let keys = if checked.grouped {
         let keys = checked.group_by.iter().map(|key| typing::value(key, functions, &row));
@@ -170,7 +179,7 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
 
     let table = query.table.name.name.clone();
     let group_by = checked.grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
-    Ok(typed::Select { table, filter, group_by, items, order_by, limit })
+    Ok(typed::Select { table, join: checked.join, filter, group_by, items, order_by, limit })
 }
 
 /// The `SELECT` of a `DELETE`'s rows: of their key columns, in the key's order, where `filter`
@@ -197,6 +206,7 @@ fn delete_query<'t, C: Context>(
         .collect();
     Ok(Query {
         table: syntax::TableReference { name: table.clone(), alias: None },
+        join: None,
         projection: syntax::Projection::Named(items),
         filter: Some(filter.clone()),
         group_by: Vec::new(),

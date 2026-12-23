@@ -1,5 +1,6 @@
 //! Reading a table's rows for a `SELECT`.
 
+use super::StatementContext;
 use super::eval::{self, Inputs};
 use super::group;
 use super::order::Sorter;
@@ -7,13 +8,13 @@ use super::output::{self, Batches, MAX_RESULT_BYTES, ResultStream};
 use super::parts::{Output, Parts, Query};
 use super::profile::{self, Profile};
 use super::ranges;
-use super::state::TableState;
+use super::tables::Tables;
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
-use crate::jit::layout::{self, Field, Layout};
+use crate::jit::layout::{Field, Layout};
 use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{ColumnRange, Key, MergedScan, Ranges};
+use crate::storage::{ColumnRange, Key, Ranges, Scan};
 use api::engine::v1::{self as proto, ErrorCode};
 use language::functions::Functions;
 use language::typed;
@@ -29,11 +30,10 @@ pub(super) const SCAN_BATCH_ROWS: usize = 10_000;
 /// # Errors
 /// `ResultTooLarge` as soon as the result passes `MAX_RESULT_BYTES`, so the scan stops there.
 pub(super) async fn select(
-    table_state: &TableState,
+    context: &StatementContext,
     select: &typed::Select,
-    functions: &Functions,
 ) -> Result<proto::RowSet, ExecuteError> {
-    let mut scan = RowScan::start(table_state, select, functions).await?;
+    let mut scan = RowScan::start(context, select).await?;
     let mut batches = Batches::unbounded(&scan.columns);
     while scan.next_batch(&mut batches).await? {
         if batches.size() > MAX_RESULT_BYTES {
@@ -48,12 +48,11 @@ pub(super) async fn select(
 /// Runs `select` and streams each batch to `tx` as it's ready, so only one is held at a time.
 /// Group and sorted rows go at the end. Returns the stream, for its statistics to end it.
 pub(super) async fn stream_select<'a>(
-    table_state: &TableState,
+    context: &StatementContext,
     select: &typed::Select,
-    functions: &Functions,
     tx: &'a mpsc::Sender<Result<StatementResult, ExecuteError>>,
 ) -> Result<ResultStream<'a>, ExecuteError> {
-    let mut scan = RowScan::start(table_state, select, functions).await?;
+    let mut scan = RowScan::start(context, select).await?;
     let mut stream = ResultStream::new(tx, &scan.columns);
     let mut batches = Batches::streamed(&scan.columns);
     loop {
@@ -75,12 +74,12 @@ pub(super) async fn stream_select<'a>(
 
 /// The assembly `select` compiles to, without running it.
 pub(super) fn explain(
-    table_state: &TableState,
+    context: &StatementContext,
     select: &typed::Select,
-    functions: &Functions,
 ) -> Result<String, ExecuteError> {
-    let plan = Plan::new(table_state, select, functions)?;
-    let query = plan.query(functions, table_state.layout(), table_state.is_columnar());
+    let tables = Tables::of(select, context);
+    let plan = Plan::new(&tables, select, &context.functions)?;
+    let query = plan.query(&context.functions, tables.layout());
     // As in `RowScan::start`, off the async worker.
     tokio::task::block_in_place(|| jit::assembly(&query))
         .map_err(|cause| ExecuteError::internal("compile", cause))
@@ -89,12 +88,11 @@ pub(super) fn explain(
 /// Runs `select` as `stream_select` does, output included, but returns where its time went instead
 /// of its rows.
 pub(super) async fn explain_analyze(
-    table_state: &TableState,
+    context: &StatementContext,
     select: &typed::Select,
-    functions: &Functions,
 ) -> Result<String, ExecuteError> {
     let total = Instant::now();
-    let mut scan = RowScan::start(table_state, select, functions).await?;
+    let mut scan = RowScan::start(context, select).await?;
     // Each batch's rows are dropped once written, as a client would take them.
     let mut batches = Batches::streamed(&scan.columns);
     while scan.next_batch(&mut batches).await? {
@@ -107,11 +105,10 @@ pub(super) async fn explain_analyze(
 /// The keys of the rows `select`, a `SELECT` of a table's key columns in the key's order, returns,
 /// as a `DELETE` takes them.
 pub(super) async fn keys(
-    table_state: &TableState,
+    context: &StatementContext,
     select: &typed::Select,
-    functions: &Functions,
 ) -> Result<Vec<Key>, ExecuteError> {
-    let mut scan = RowScan::start(table_state, select, functions).await?;
+    let mut scan = RowScan::start(context, select).await?;
     let mut batches = Batches::streamed(&scan.columns);
     let mut keys = Vec::new();
     while scan.next_batch(&mut batches).await? {
@@ -124,9 +121,9 @@ pub(super) async fn keys(
     Ok(keys)
 }
 
-/// Runs a `SELECT`'s compiled query over a table scan.
+/// Runs a `SELECT`'s compiled query over a scan of its tables.
 struct RowScan {
-    scan: MergedScan,
+    scan: Scan,
     parts: Parts,
     /// For aggregates, the row to compute from them.
     summary: Option<Summary>,
@@ -140,17 +137,17 @@ struct RowScan {
 
 impl RowScan {
     async fn start(
-        table_state: &TableState,
+        context: &StatementContext,
         select: &typed::Select,
-        functions: &Functions,
     ) -> Result<Self, ExecuteError> {
         let mut profile = Profile::default();
-        let plan = Plan::new(table_state, select, functions)?;
-        let query = plan.query(functions, table_state.layout(), table_state.is_columnar());
+        let tables = Tables::of(select, context);
+        let plan = Plan::new(&tables, select, &context.functions)?;
+        let query = plan.query(&context.functions, tables.layout());
 
         // Started first, so its first sstables are read while the query compiles.
         let starting = Instant::now();
-        let scan = table_state
+        let scan = tables
             .scan(&query.reads(), &plan.ranges)
             .await
             .map_err(|e| ExecuteError::internal("select", e))?;
@@ -244,11 +241,11 @@ fn push_group(
     Ok(())
 }
 
-/// A `SELECT` resolved against its table, ready to compile.
+/// A `SELECT` resolved against its tables, ready to compile.
 struct Plan {
-    /// The table's column types.
+    /// The types of its tables' columns.
     types: Vec<DataType>,
-    /// The table's row fields.
+    /// The fields of a row of theirs.
     fields: Vec<Field>,
     /// Which of them is each column's flag.
     null_flags: Vec<Option<usize>>,
@@ -270,9 +267,9 @@ struct Plan {
 }
 
 impl Plan {
-    /// The plan of `select` over `table_state`, calling `functions`.
+    /// The plan of `select` over `tables`, calling `functions`.
     fn new(
-        table_state: &TableState,
+        tables: &Tables,
         select: &typed::Select,
         functions: &Functions,
     ) -> Result<Self, ExecuteError> {
@@ -280,7 +277,8 @@ impl Plan {
         let written = select.items.iter().map(|item| (&item.value, item.name.as_str()));
         let written = written.chain(select.order_by.iter().map(|order| (&order.value, "ORDER BY")));
         let grouped = select.group_by.is_some();
-        let nullable = table_state.schema().columns().iter().map(|column| column.nullable);
+        let null_flags = tables.null_flags();
+        let nullable = null_flags.iter().map(Option::is_some);
         let mut slots = group::Slots::new(functions, nullable.collect());
         let mut planned = Vec::with_capacity(select.items.len() + select.order_by.len());
         for (value, name) in written {
@@ -319,12 +317,11 @@ impl Plan {
 
         let filter =
             filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
-        let schema = table_state.schema();
-        let types = schema.column_types();
-        let ranges = ranges::extract(filter.as_ref(), schema.key(), &types);
+        let types = tables.types();
+        let ranges = ranges::extract(filter.as_ref(), tables.key(), &types);
         let mut descending: Vec<bool> =
             select.order_by.iter().map(|order| order.descending).collect();
-        if !grouped && in_key_order(&values[columns.len()..], &descending, schema.key(), &ranges) {
+        if !grouped && in_key_order(&values[columns.len()..], &descending, tables.key(), &ranges) {
             values.truncate(columns.len());
             descending.clear();
         }
@@ -357,8 +354,8 @@ impl Plan {
         // Clients ask for no rows to learn a table's columns, which shouldn't read any sstable.
         let ranges = if limit == 0 { Ranges::empty(types.len()) } else { ranges };
         Ok(Plan {
-            fields: layout::fields(schema),
-            null_flags: layout::null_flags(schema),
+            fields: tables.fields(),
+            null_flags,
             types,
             filter,
             ranges,
@@ -371,20 +368,14 @@ impl Plan {
         })
     }
 
-    /// The query, calling `functions`, over rows laid out as `input`, or over runs of columns if
-    /// `columnar`.
-    fn query<'a>(
-        &'a self,
-        functions: &'a Functions,
-        input: &'a Layout,
-        columnar: bool,
-    ) -> jit::Query<'a> {
+    /// The query, calling `functions`, over rows laid out as `input`, or over runs of columns if it's
+    /// `None`.
+    fn query<'a>(&'a self, functions: &'a Functions, input: Option<&'a Layout>) -> jit::Query<'a> {
         jit::Query {
             types: &self.types,
             fields: &self.fields,
             null_flags: &self.null_flags,
             input,
-            columnar,
             filter: self.filter.as_ref(),
             output: &self.output,
             bodies: &self.bodies,

@@ -68,7 +68,8 @@ impl Statement<'_> {
             StatementKind::Select(query)
             | StatementKind::Explain(query)
             | StatementKind::ExplainAnalyze(query) => {
-                vec![&query.table.name.name]
+                let joined = query.join.iter().map(|join| &join.table);
+                [&query.table].into_iter().chain(joined).map(|t| t.name.name.as_str()).collect()
             }
             StatementKind::Insert { table, .. }
             | StatementKind::Delete { table, .. }
@@ -87,6 +88,7 @@ impl Statement<'_> {
 #[derive(Debug)]
 pub struct Query<'t> {
     pub table: TableReference<'t>,
+    pub join: Option<Box<Join<'t>>>,
     pub projection: Projection<'t>,
     pub filter: Option<Expr<'t>>,
     pub group_by: Vec<Expr<'t>>,
@@ -106,6 +108,15 @@ impl TableReference<'_> {
     pub(crate) fn called(&self) -> &str {
         &self.alias.as_ref().unwrap_or(&self.name).name
     }
+}
+
+/// An `ASOF JOIN`: with each row of the `SELECT`'s table, the latest row of this one before it.
+#[derive(Debug)]
+pub struct Join<'t> {
+    pub table: TableReference<'t>,
+    /// `LEFT`: a row with none before it stays, with `NULL`s.
+    pub left: bool,
+    pub on: Expr<'t>,
 }
 
 /// What a `SELECT` returns.

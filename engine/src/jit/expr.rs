@@ -420,6 +420,21 @@ impl Errors {
         }
     }
 
+    /// Emits `errors = 0`.
+    pub unsafe fn clear(&self, ir: &Ir) {
+        unsafe { ir.store_local(ir.const_i64(0), self.flags) };
+    }
+
+    /// Emits `if (!ignored) errors |= other`, for the `i1` `ignored`.
+    pub unsafe fn add(&self, ir: &Ir, other: &Errors, ignored: LLVMValueRef) {
+        unsafe {
+            let added = ir.load_local(ir.i64, other.flags);
+            let added = ir.select(ignored, ir.const_i64(0), added);
+            let flags = ir.load_local(ir.i64, self.flags);
+            ir.store_local(ir.or(flags, added), self.flags);
+        }
+    }
+
     /// Emits what the loop returns: `passed`, or the errors if there are any.
     pub unsafe fn result(&self, ir: &Ir, passed: LLVMValueRef) -> LLVMValueRef {
         unsafe {

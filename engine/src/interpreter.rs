@@ -9,6 +9,7 @@ mod ranges;
 mod select;
 mod show;
 mod state;
+mod tables;
 
 pub use direct_insert::direct_insert;
 pub use output::{MAX_RESULT_BYTES, ResultStream};
@@ -144,10 +145,9 @@ pub async fn execute(
             Outcome::Ran { rows_affected: insert(table, &rows, &context.functions)? }
         }
         Statement::Delete(query) => {
-            let table = context.table_state(&query.table);
-            let keys = select::keys(table, &query, &context.functions).await?;
+            let keys = select::keys(context, &query).await?;
             let rows_affected = keys.len() as u64;
-            table.delete(keys);
+            context.table_state(&query.table).delete(keys);
             Outcome::Ran { rows_affected }
         }
         Statement::Flush { table } => {
@@ -163,17 +163,10 @@ pub async fn execute(
             state.drop_table(&table).await?;
             Outcome::Ran { rows_affected: 0 }
         }
-        Statement::Select(query) => {
-            let table = context.table_state(&query.table);
-            Outcome::Rows(select::select(table, &query, &context.functions).await?)
-        }
-        Statement::Explain(query) => {
-            let table = context.table_state(&query.table);
-            Outcome::Text(select::explain(table, &query, &context.functions)?)
-        }
+        Statement::Select(query) => Outcome::Rows(select::select(context, &query).await?),
+        Statement::Explain(query) => Outcome::Text(select::explain(context, &query)?),
         Statement::ExplainAnalyze(query) => {
-            let table = context.table_state(&query.table);
-            Outcome::Text(select::explain_analyze(table, &query, &context.functions).await?)
+            Outcome::Text(select::explain_analyze(context, &query).await?)
         }
         Statement::ShowTables => Outcome::Rows(show::show_tables(state).await),
         Statement::DescribeTable { table } => {
@@ -200,7 +193,7 @@ pub async fn stream_select<'a>(
     context: &StatementContext,
     tx: &'a mpsc::Sender<Result<StatementResult, ExecuteError>>,
 ) -> Result<ResultStream<'a>, ExecuteError> {
-    select::stream_select(context.table_state(&query.table), query, &context.functions, tx).await
+    select::stream_select(context, query, tx).await
 }
 
 /// Adds `rows`, each in the table's column order. Computes every row first, so a bad value inserts

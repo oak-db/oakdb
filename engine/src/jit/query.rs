@@ -87,8 +87,8 @@ pub(super) struct Layouts {
 ///     ... update each field of *acc ...
 /// ```
 ///
-/// If `query.columnar`, it's instead the same loop over a run of rows held as columns, where field
-/// `f` of row `i` is `f[i]`:
+/// If `query.input` is `None`, it's instead the same loop over a run of rows held as columns, where
+/// field `f` of row `i` is `f[i]`:
 ///
 /// ```text
 /// u64 query(const void *const *columns, u64 len, struct out *restrict out) {
@@ -118,7 +118,7 @@ pub(super) unsafe fn build(
         let ir = Ir::new(context, module);
         let row = layout::struct_type(&ir, query.fields.iter().copied());
         // The loop reads rows where `query.input` says they are.
-        if Layout::of(module, row) != *query.input {
+        if query.input.is_some_and(|input| Layout::of(module, row) != *input) {
             return Err("the rows are laid out unlike the compiled query reads them".to_string());
         }
         let (out, key) = match query.output {
@@ -178,8 +178,9 @@ unsafe fn emit_loop(
             Output::Rows(_) | Output::Groups { .. } => Vec::new(),
         };
         let key = key_type.map(|key_type| ir.alloca(key_type, c"key"));
-        let errors = Errors::new(ir);
-        let columns = query.columnar.then(|| {
+        // The filter also runs on deleted rows, whose errors don't count, so it has its own.
+        let (errors, filter_errors) = (Errors::new(ir), Errors::new(ir));
+        let columns = query.input.is_none().then(|| {
             let pointer = |n: usize| emit_pointer_at(ir, pointers, ir.const_i64(n as u64));
             (pointer(0), (0..query.fields.len()).map(|f| pointer(1 + f)).collect::<Vec<_>>())
         });
@@ -208,7 +209,12 @@ unsafe fn emit_loop(
             None => ir.const_int(ir.i1, 1),
             // Only a row it's true of, not `NULL`.
             Some(filter) => {
-                let Emitted { value, null } = filter.emit(&row);
+                filter_errors.clear(ir);
+                let tested =
+                    RowContext { errors: &filter_errors, access: row.access.clone(), ..row };
+                let Emitted { value, null } = filter.emit(&tested);
+                let ignored = is_deleted.unwrap_or(ir.const_int(ir.i1, 0));
+                errors.add(ir, &filter_errors, ignored);
                 let is_true = ir.is_true(value);
                 null.map_or(is_true, |null| ir.and(is_true, ir.not(null)))
             }

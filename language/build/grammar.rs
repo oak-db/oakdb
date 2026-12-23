@@ -14,13 +14,14 @@
 //!                        | ShowFunctionsStatement | DescribeFunctionStatement
 //!                        | CreateFunctionStatement
 //!
-//! SelectStatement      ::= SELECT Projection FROM TableReference WhereClause GroupByClause OrderByClause LimitClause ;
+//! SelectStatement      ::= SELECT Projection FROM TableReference JoinClause WhereClause GroupByClause OrderByClause LimitClause ;
 //! ExplainStatement     ::= EXPLAIN [ ANALYZE ] SelectStatement
 //! Projection           ::= * | SelectList
 //! SelectList           ::= SelectItem | SelectList , SelectItem
 //! SelectItem           ::= Expr [ AS Identifier ]
 //!
 //! TableReference       ::= Identifier [ AS Identifier ]
+//! JoinClause           ::= [ ASOF [ LEFT ] JOIN TableReference ON Expr ]
 //! WhereClause          ::= [ WHERE Expr ]
 //! GroupByClause        ::= [ GROUP BY ExprList ]
 //! OrderByClause        ::= [ ORDER BY OrderList ]
@@ -124,7 +125,7 @@
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
-//!                        | KEY | INLINE | NULLABLE | ASC | DESC | IS
+//!                        | ASOF | JOIN | ON | KEY | INLINE | NULLABLE | ASC | DESC | IS
 //!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | RLE | BITPACK | DICTIONARY
 //!                        | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
@@ -186,6 +187,7 @@ pub(super) fn productions() -> Vec<Production> {
                 NT(Projection),
                 T(From),
                 NT(TableReference),
+                NT(JoinClause),
                 NT(WhereClause),
                 NT(GroupByClause),
                 NT(OrderByClause),
@@ -203,6 +205,9 @@ pub(super) fn productions() -> Vec<Production> {
         rule(SelectItem, [NT(Expr), T(As), NT(Identifier)]),
         rule(TableReference, [NT(Identifier)]),
         rule(TableReference, [NT(Identifier), T(As), NT(Identifier)]),
+        rule(JoinClause, []),
+        rule(JoinClause, [T(Asof), T(Join), NT(TableReference), T(On), NT(Expr)]),
+        rule(JoinClause, [T(Asof), T(Left), T(Join), NT(TableReference), T(On), NT(Expr)]),
         rule(WhereClause, []),
         rule(WhereClause, [T(Where), NT(Expr)]),
         rule(GroupByClause, []),

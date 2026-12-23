@@ -8,7 +8,7 @@ use super::select::SCAN_BATCH_ROWS;
 use crate::error::{EvaluationError, ExecuteError};
 use crate::jit::{AggregateQuery, Aggregates, RowQuery, Rows};
 use crate::row::Value;
-use crate::storage::{MergedScan, Next, Part};
+use crate::storage::{Next, Part, Scan};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -117,7 +117,7 @@ impl Parts {
     /// If an sstable can't be read, or computing a value fails.
     pub(super) async fn next(
         &mut self,
-        scan: &mut MergedScan,
+        scan: &mut Scan,
         profile: &mut Profile,
     ) -> Result<Option<Batch>, ExecuteError> {
         // Whether there may be another part to start, as far as is known.

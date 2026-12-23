@@ -119,6 +119,9 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::Into
         | Token::Values
         | Token::From
+        | Token::Asof
+        | Token::Join
+        | Token::On
         | Token::Where
         | Token::Group
         | Token::Order

@@ -1,6 +1,11 @@
 //! Merging a table's sstables and memtables into rows in ascending key order. `MergedScan` reads
 //! them, and cuts them into parts by key. Each `Part` then merges its own rows, a batch at a time:
-//! as pointers into their blocks, or as a run of a columnar block's rows.
+//! as pointers into their blocks, or as a run of a columnar block's rows. `asof` scans two tables
+//! joined.
+
+mod asof;
+
+pub use asof::{AsofJoin, JoinedScan};
 
 use super::block::{Block, KeyRef};
 use super::cache::Reservation;
@@ -11,6 +16,7 @@ use super::table::TableStore;
 use super::{KeyRange, Memtable, Ranges, Storage};
 use crate::jit::Batch;
 use crate::row::Value;
+use asof::Matches;
 use std::cmp::Ordering;
 use std::io;
 use std::ops::{AddAssign, Range};
@@ -146,6 +152,34 @@ pub struct MergedScan {
     reads: Reads,
 }
 
+/// What a query reads: a table's rows, or two's, joined.
+pub enum Scan {
+    Table(Box<MergedScan>),
+    Joined(Box<JoinedScan>),
+}
+
+impl Scan {
+    /// As `MergedScan::next_part`.
+    ///
+    /// # Errors
+    /// As it.
+    pub async fn next_part(&mut self, holding: bool) -> io::Result<Next> {
+        match self {
+            Scan::Table(scan) => scan.next_part(holding).await,
+            Scan::Joined(scan) => scan.next_part(holding).await,
+        }
+    }
+
+    /// What it has spent reading sstables so far.
+    #[must_use]
+    pub fn reads(&self) -> Reads {
+        match self {
+            Scan::Table(scan) => scan.reads(),
+            Scan::Joined(scan) => scan.reads(),
+        }
+    }
+}
+
 /// What comes next in a scan.
 pub enum Next {
     Part(Part),
@@ -250,6 +284,21 @@ impl MergedScan {
         }
     }
 
+    /// Opens the next source, once it's read.
+    async fn open_next(&mut self) -> io::Result<()> {
+        let i = self.next_to_open;
+        let block = self.finish_reading(i).await?;
+        self.next_to_open += 1;
+        let rows = rows_in(&block, &self.range);
+        // It may have no row in the range (e.g. keys 5 and 20 for [10, 12]).
+        if !rows.is_empty() {
+            let recency = self.sources[i].recency;
+            let block = Arc::new(block);
+            self.open.push(Run { recency, block, next_row: rows.start, end: rows.end });
+        }
+        Ok(())
+    }
+
     /// What the scan has spent reading sstables so far.
     #[must_use]
     pub fn reads(&self) -> Reads {
@@ -270,19 +319,11 @@ impl MergedScan {
     pub async fn next_part(&mut self, holding: bool) -> io::Result<Next> {
         self.read_ahead();
         while self.reaches_next() {
-            let i = self.next_to_open;
-            if holding && matches!(self.sources[i].reading, Reading::NotStarted(_)) {
+            let next = &self.sources[self.next_to_open].reading;
+            if holding && matches!(next, Reading::NotStarted(_)) {
                 return Ok(Next::NoRoom);
             }
-            let block = self.finish_reading(i).await?;
-            self.next_to_open += 1;
-            let rows = rows_in(&block, &self.range);
-            // It may have no row in the range (e.g. keys 5 and 20 for [10, 12]).
-            if !rows.is_empty() {
-                let recency = self.sources[i].recency;
-                let block = Arc::new(block);
-                self.open.push(Run { recency, block, next_row: rows.start, end: rows.end });
-            }
+            self.open_next().await?;
         }
         if self.open.is_empty() {
             return Ok(Next::End);
@@ -350,6 +391,8 @@ pub struct Part {
     /// flags, all unset.
     gathered: Vec<Vec<u8>>,
     gathered_deleted: Vec<u8>,
+    /// In a joined scan, what its rows are matched with.
+    matches: Option<Box<Matches>>,
 }
 
 impl Part {
@@ -362,13 +405,44 @@ impl Part {
             live: 0,
             gathered: vec![Vec::new(); needed.len()],
             gathered_deleted: Vec::new(),
+            matches: None,
             needed,
         }
     }
 
-    /// Merges the next batch, of at most `max` rows, for `batch` to return. Returns `false` once the
-    /// part has run out. A batch stays valid until the next call, and any string in it until the
-    /// part is dropped.
+    /// Takes out the rows whose keys come before `prefix`, a key's first columns, as a part of
+    /// their own. `None` if there are none.
+    fn split_before(&mut self, prefix: &[Value]) -> Option<Part> {
+        let mut before = Vec::new();
+        for run in &mut self.runs {
+            let end = first_not(&run.block, run.next_row, run.end, |key| {
+                key.cmp_prefix(prefix) == Ordering::Less
+            });
+            if end > run.next_row {
+                before.push(Run { end, ..run.clone() });
+                run.next_row = end;
+            }
+        }
+        self.runs.retain(|run| run.len() > 0);
+        let split = !before.is_empty();
+        split.then(|| Part::new(before, Arc::clone(&self.needed), self.columnar))
+    }
+
+    /// Merges the next batch, of at most `max` rows, and joins it in a joined scan, for `batch` to
+    /// return. Returns `false` once the part has run out. A batch stays valid until the next call,
+    /// and any string in it until the part is dropped.
+    pub fn next_batch(&mut self, max: usize) -> bool {
+        let more = self.merge_batch(max);
+        if let Some(matches) = &mut self.matches
+            && more
+        {
+            let len = if self.columnar { self.run_len } else { self.pointers.0.len() };
+            matches.join(&self.pointers.0, len);
+        }
+        more
+    }
+
+    /// Merges the next batch, of at most `max` rows. Returns `false` once the part has run out.
     ///
     /// Rows are taken a run at a time: once a source holds the smallest key, every row of its that
     /// comes before any other source's next key is taken without looking at the other sources
@@ -377,7 +451,7 @@ impl Part {
     ///
     /// For a columnar table, a long run of a block held as columns is a batch by itself, read where
     /// it is; shorter runs are copied out into a batch together.
-    pub fn next_batch(&mut self, max: usize) -> bool {
+    fn merge_batch(&mut self, max: usize) -> bool {
         self.pointers.0.clear();
         self.gathered.iter_mut().for_each(Vec::clear);
         self.live = 0;
@@ -417,7 +491,9 @@ impl Part {
     /// The batch the last `next_batch` merged, and how many rows it has that aren't tombstones.
     #[must_use]
     pub fn batch(&self) -> (Batch<'_>, usize) {
-        let batch = if self.columnar {
+        let batch = if let Some(matches) = &self.matches {
+            matches.batch()
+        } else if self.columnar {
             Batch::Columns { pointers: &self.pointers.0, len: self.run_len }
         } else {
             Batch::Rows(&self.pointers.0)
