@@ -98,7 +98,7 @@ pub(super) fn flags_after(nullable: impl ExactSizeIterator<Item = bool>) -> Vec<
 }
 
 /// Where each field of a row's struct starts, and the struct's size, in bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layout {
     pub offsets: Vec<usize>,
     pub size: usize,

@@ -94,12 +94,12 @@ impl Emitted {
         Emitted { value, null: None }
     }
 
-    /// Its value, where one that can be `NULL` was refused before compiling.
+    /// Its value, which can't be `NULL`.
     ///
     /// # Panics
-    /// If it can be `NULL`.
+    /// If it can.
     pub fn expect_present(self) -> LLVMValueRef {
-        assert!(self.null.is_none(), "a value that can be NULL is refused before compiling");
+        assert!(self.null.is_none(), "this value can't be NULL");
         self.value
     }
 }
@@ -169,6 +169,27 @@ impl Emit for Expr {
                     };
                 }
             })
+        }
+    }
+}
+
+/// Emits the store of `exprs` for `row` into the struct they're written in: the `j`th value as the
+/// field at `field(j)`, and whether it's `NULL` as the field `null_flags` says, if it can be.
+pub(super) unsafe fn emit_store(
+    row: &RowContext,
+    exprs: &[Expr],
+    null_flags: &[Option<usize>],
+    field: impl Fn(usize) -> LLVMValueRef,
+) {
+    let ir = row.ir;
+    for (j, (expr, flag)) in exprs.iter().zip(null_flags).enumerate() {
+        unsafe {
+            let Emitted { value, null } = expr.emit(row);
+            ir.store(value, field(j));
+            if let Some(flag) = *flag {
+                let null = null.unwrap_or(ir.const_int(ir.i1, 0));
+                ir.store(ir.extend(null, ir.i8, false), field(flag));
+            }
         }
     }
 }

@@ -36,10 +36,12 @@ impl AggregateFunction {
     }
 }
 
-/// The `q` of a quantile of `arguments`, computed (see `jit::Aggregate`).
+/// The `q` of a quantile of `arguments`, computed (see `jit::Aggregate`). NaN for a `NULL`: either way
+/// the quantile is `NULL`.
 pub(crate) fn quantile_q(arguments: &[Expr]) -> f64 {
     match &arguments[1] {
         Expr::Constant(Value::F64(q)) => *q,
+        Expr::Null(_) => f64::NAN,
         _ => unreachable!("a quantile's q is computed before it's compiled"),
     }
 }

@@ -13,7 +13,7 @@ use crate::functions::Bodies;
 use crate::jit::layout::{self, Field, Layout};
 use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
-use crate::storage::{ColumnRange, Key, MergedScan, Ranges, TableSchema};
+use crate::storage::{ColumnRange, Key, MergedScan, Ranges};
 use api::engine::v1::{self as proto, ErrorCode};
 use language::functions::Functions;
 use language::typed;
@@ -280,29 +280,28 @@ impl Plan {
         let written = select.items.iter().map(|item| (&item.value, item.name.as_str()));
         let written = written.chain(select.order_by.iter().map(|order| (&order.value, "ORDER BY")));
         let grouped = select.group_by.is_some();
-        let mut slots = group::Slots::default();
+        let nullable = table_state.schema().columns().iter().map(|column| column.nullable);
+        let mut slots = group::Slots::new(functions, nullable.collect());
         let mut planned = Vec::with_capacity(select.items.len() + select.order_by.len());
         for (value, name) in written {
-            let (value, conditions) = if grouped {
-                slots.place(functions, value)
-            } else {
-                (group::row(value), Vec::new())
-            };
+            let (value, conditions) =
+                if grouped { slots.place(value) } else { (group::row(value), Vec::new()) };
             planned.push((value, conditions, name));
         }
         let keys: Vec<jit::Expr> = select.group_by.iter().flatten().map(group::row).collect();
         let filter = select.filter.as_ref().map(group::row);
         let limit = select.limit.as_ref().map(|limit| (group::row(&limit.expr), &limit.written));
 
-        let slots = slots.slots;
-        check_grouped(&keys, &slots, table_state.schema(), functions)?;
+        let slots = slots.all;
         let kept = slots.iter().filter_map(|slot| slot.kept.as_ref());
         let read =
             planned.iter().flat_map(|(value, conditions, _)| [value].into_iter().chain(conditions));
         let read = read
             .chain(&keys)
             .chain(&filter)
-            .chain(slots.iter().flat_map(|slot| &slot.aggregate.arguments))
+            .chain(
+                slots.iter().flat_map(|slot| slot.aggregate.arguments.iter().chain(&slot.present)),
+            )
             .chain(kept.flat_map(|kept| {
                 [&kept.start, &kept.step].into_iter().chain(&kept.merge).chain(&kept.empty)
             }))
@@ -425,37 +424,7 @@ fn fold_all(
     exprs.iter().map(|expr| eval::fold(expr, written, bodies)).collect()
 }
 
-/// Checks that no group key of `keys`, nor argument of an aggregate of `slots`, can be `NULL`, in a
-/// table of `schema`: groups can't keep one yet.
-///
-/// # Errors
-/// If one can.
-fn check_grouped(
-    keys: &[jit::Expr],
-    slots: &[Slot],
-    schema: &TableSchema,
-    functions: &Functions,
-) -> Result<(), ExecuteError> {
-    let nullable = |input: &jit::Input| match input {
-        jit::Input::Column(c) => schema.columns()[*c].nullable,
-        _ => false,
-    };
-    let unsupported = |what: &str| {
-        let message = format!("{what} a value that can be NULL isn't supported yet");
-        Err(ExecuteError::new(ErrorCode::Invalid, message))
-    };
-    if keys.iter().any(|key| key.can_be_null(functions, &nullable)) {
-        return unsupported("GROUP BY of");
-    }
-    for Slot { aggregate, .. } in slots {
-        if aggregate.arguments.iter().any(|value| value.can_be_null(functions, &nullable)) {
-            return unsupported(&format!("{} of", aggregate.function));
-        }
-    }
-    Ok(())
-}
-
-/// `slot` with its constant parts computed: its arguments, and a kept one's `START`, `STEP`,
+/// `slot` with its constant parts computed: its arguments, what must be present, and a kept one's `START`, `STEP`,
 /// `MERGE` and `EMPTY`.
 ///
 /// # Errors
@@ -466,8 +435,9 @@ fn compiled_slot(slot: &Slot, bodies: &Bodies) -> Result<Slot, ExecuteError> {
     for argument in &mut aggregate.arguments {
         *argument = eval::fold(argument, name, bodies)?;
     }
+    let present = fold_all(&slot.present, name, bodies)?;
     let Some(kept) = &slot.kept else {
-        return Ok(Slot { aggregate, kept: None });
+        return Ok(Slot { aggregate, present, kept: None });
     };
     let empty = match &kept.empty {
         Some(empty) => Some(eval::fold(empty, name, bodies)?),
@@ -480,7 +450,7 @@ fn compiled_slot(slot: &Slot, bodies: &Bodies) -> Result<Slot, ExecuteError> {
         merge,
         empty,
     };
-    Ok(Slot { aggregate, kept: Some(kept) })
+    Ok(Slot { aggregate, present, kept: Some(kept) })
 }
 
 /// How to compute a result row from a group's keys and aggregates. Computed by `eval`, not
