@@ -85,8 +85,13 @@ impl Compiled {
                         return Err(e);
                     }
                 };
-            let compiled =
-                Compiled { jit, function, merge, columnar: query.columnar, output: layouts.output };
+            let compiled = Compiled {
+                jit,
+                function,
+                merge,
+                columnar: query.input.is_none(),
+                output: layouts.output,
+            };
             Ok((compiled, layouts.key))
         }
     }

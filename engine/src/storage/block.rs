@@ -170,7 +170,7 @@ impl Block {
     }
 
     /// Field `f` of row `i`; `None` for one that wasn't read.
-    fn field(&self, i: usize, f: usize) -> Option<&[u8]> {
+    pub(super) fn field(&self, i: usize, f: usize) -> Option<&[u8]> {
         let size = layout::field_size(self.fields[f]);
         match &self.data {
             Data::Rows { bytes, layout, .. } => {
@@ -242,6 +242,11 @@ impl Block {
                 None => run.push(std::ptr::null()),
             }
         }
+    }
+
+    /// Whether row `i` is a tombstone.
+    pub(super) fn is_deleted(&self, i: usize) -> bool {
+        self.deleted()[i] != 0
     }
 
     /// How many of the rows in `range` are tombstones.

@@ -51,6 +51,12 @@ impl Bound {
         Bound { values, cut: false }
     }
 
+    /// Its values for the key's first `n` columns, or fewer if one before was cut. No key it stands
+    /// for comes before them.
+    pub(super) fn prefix(&self, n: usize) -> &[Value] {
+        &self.values[..n.min(self.values.len())]
+    }
+
     /// Writes the bound for the manifest: its values in the key's order, up to a cut one. A number,
     /// `BOOL`, `TIME` or `UUID` is its bytes, as `row::append` writes them. A `TEXT` or `BLOB` is a byte of
     /// its length, at most `MAX_CUT`, with `CUT` set if it was cut, then its bytes.

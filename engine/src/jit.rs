@@ -94,10 +94,8 @@ pub struct Query<'a> {
     pub fields: &'a [layout::Field],
     /// Which field is each column's flag (see `layout::null_flags`).
     pub null_flags: &'a [Option<usize>],
-    /// How each row a batch points to is laid out.
-    pub input: &'a Layout,
-    /// Whether batches are columns (a columnar scan) rather than rows.
-    pub columnar: bool,
+    /// How each row a batch points to is laid out; `None` if batches are columns rather than rows.
+    pub input: Option<&'a Layout>,
     /// The rows to keep, a `BOOL` value; every row when `None`.
     pub filter: Option<&'a Expr>,
     /// What to output for the rows that pass.

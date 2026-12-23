@@ -4,12 +4,13 @@ use crate::error::ExecuteError;
 use crate::jit::layout::Layout;
 use crate::row::{Row, Value};
 use crate::storage::{
-    CatalogStore, Key, Memtable, MergedScan, Ranges, Record, SkipList, Storage, TableSchema,
-    TableStore,
+    AsofJoin, CatalogStore, Key, Memtable, MergedScan, Ranges, Record, SkipList, Storage,
+    TableSchema, TableStore,
 };
 use api::engine::v1::ErrorCode;
 use futures_util::future::join_all;
 use language::functions::{Functions, Overloads};
+use language::typed;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
@@ -170,9 +171,9 @@ impl TableState {
         self.store.layout()
     }
 
-    /// Whether a scan of the table hands its query runs of columns, not rows.
-    pub(super) fn is_columnar(&self) -> bool {
-        self.schema().storage() == Storage::Columnar
+    /// How its rows match those of `right` in `join`.
+    pub(super) fn asof_join(&self, right: &TableState, join: &typed::Join) -> AsofJoin {
+        AsofJoin::new(&self.store, &right.store, join.equal, join.strict, join.left)
     }
 
     /// Adds `rows`, each a value per column, `None` for a `NULL`, all to the same memtable.

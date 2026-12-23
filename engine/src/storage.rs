@@ -24,7 +24,7 @@ pub use catalog::CatalogStore;
 pub use language::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage, TableSchema};
 pub use object_store::ObjectStore;
 pub use ranges::{ColumnRange, KeyRange, Ranges};
-pub use scan::{MergedScan, Next, Part, Reads};
+pub use scan::{AsofJoin, JoinedScan, MergedScan, Next, Part, Reads, Scan};
 pub use skiplist::{Record, SkipList};
 pub use table::TableStore;
 

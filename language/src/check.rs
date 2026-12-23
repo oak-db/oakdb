@@ -7,7 +7,8 @@
 //! - a `CREATE TABLE`'s columns make a table (see `TableSchema::new`);
 //! - in a `SELECT`, no aggregate is in the `WHERE` or `GROUP BY` or inside another, and a grouped
 //!   one reads columns only through its `GROUP BY` values and aggregates;
-//! - a `GROUP BY` or `ORDER BY` value reads a column.
+//! - a `GROUP BY` or `ORDER BY` value reads a column;
+//! - an `ASOF JOIN` compares the first columns of both tables' keys (see `join`).
 //!
 //! And a function's declaration (see `declaration` and `body`):
 //! - its type variables and parameters have distinct names, and each type variable is declared
@@ -19,9 +20,11 @@
 mod declaration;
 mod expr;
 mod insert;
+mod join;
 mod query;
 
 pub(crate) use declaration::{body, declaration};
+pub(crate) use expr::Table;
 pub(crate) use insert::check as insert;
 pub(crate) use query::check as query;
 

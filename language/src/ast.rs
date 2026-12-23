@@ -8,7 +8,7 @@ use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
 use crate::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage};
 use crate::symbols::{NonTerminal, Token};
-use crate::syntax::{self, Declaration, Name, Projection, Query, SelectItem, TableReference};
+use crate::syntax::{self, Declaration, Join, Name, Projection, Query, SelectItem, TableReference};
 use crate::tokenizer::LocatedToken;
 use crate::types::{DataType, TimeUnit};
 use expr::{build_expr, build_expr_list};
@@ -78,15 +78,16 @@ fn build_statement<'t>(tree: &SyntaxTree<'t>) -> Result<syntax::Statement<'t>, E
 }
 
 /// `SelectStatement ::= SELECT Projection FROM TableReference`
-/// `                    WhereClause GroupByClause OrderByClause LimitClause ;`
+/// `                    JoinClause WhereClause GroupByClause OrderByClause LimitClause ;`
 fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
-    let [_select, projection, _from, table, filter, group_by, order_by, limit, _semicolon] =
+    let [_select, projection, _from, table, join, filter, group_by, order_by, limit, _semicolon] =
         children(node, NonTerminal::SelectStatement)
     else {
         malformed(NonTerminal::SelectStatement);
     };
     Ok(Query {
         table: build_table_reference(table),
+        join: build_join(join)?,
         projection: build_projection(projection)?,
         filter: optional(filter, NonTerminal::WhereClause, build_expr)?,
         group_by: optional(group_by, NonTerminal::GroupByClause, build_expr_list)?
@@ -108,6 +109,16 @@ fn build_table_reference<'t>(node: &SyntaxTree<'t>) -> TableReference<'t> {
         }
         _ => malformed(NonTerminal::TableReference),
     }
+}
+
+/// `JoinClause ::= [ ASOF [ LEFT ] JOIN TableReference ON Expr ]`
+fn build_join<'t>(node: &SyntaxTree<'t>) -> Result<Option<Box<Join<'t>>>, Error<'t>> {
+    let parts = children(node, NonTerminal::JoinClause);
+    let [_asof, .., table, _on, on] = parts else {
+        return Ok(None);
+    };
+    let left = parts.len() == 6;
+    Ok(Some(Box::new(Join { table: build_table_reference(table), left, on: build_expr(on)? })))
 }
 
 /// `Projection ::= * | SelectList`

@@ -2,7 +2,7 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
-use crate::schema::ColumnSchema;
+use crate::schema::TableSchema;
 use crate::syntax::{self, ExprKind, TableReference};
 
 /// Whether `expr` is a call of an aggregate.
@@ -78,39 +78,71 @@ pub(super) fn unqualified<'t>(expr: &syntax::Expr<'t>) -> Result<(), Error<'t>> 
     Ok(())
 }
 
-/// `expr`, of a query of `table`, with each `t.price` as the column `price`, so it's equal to a
-/// `price` written alone.
+/// A table a query reads.
+#[derive(Clone, Copy)]
+pub(crate) struct Table<'q, 't> {
+    pub reference: &'q TableReference<'t>,
+    pub schema: &'q TableSchema,
+}
+
+impl Table<'_, '_> {
+    fn has(&self, column: &str) -> bool {
+        self.schema.columns().iter().any(|c| c.name == column)
+    }
+}
+
+/// `expr`, of a query of `tables`, with each column as `t.price`, by what the query calls its
+/// table, so it's equal to the same column however it's written.
 ///
 /// # Errors
-/// At the first name that isn't the table's, or one of its `columns`.
+/// At the first name that isn't a table's, or one of its columns, or that could be of either table.
 pub(super) fn resolved<'t>(
     expr: &syntax::Expr<'t>,
-    table: &TableReference<'t>,
-    columns: &[ColumnSchema],
+    tables: &[Table<'_, 't>],
 ) -> Result<syntax::Expr<'t>, Error<'t>> {
     let error = |kind, message| Err(Error::new(kind, expr.text, message));
+    let either = |names: &mut dyn Iterator<Item = &str>| {
+        names.map(|name| format!("'{name}'")).collect::<Vec<_>>().join(" or ")
+    };
     let kind = match &expr.kind {
-        ExprKind::Qualified { qualifier, .. } if qualifier != table.called() => {
-            let message = format!("no table '{qualifier}' here, only '{}'", table.called());
-            return error(ErrorKind::TableNotFound, message);
-        }
-        ExprKind::Qualified { value, .. } => {
+        ExprKind::Qualified { qualifier, value } => {
+            let Some(table) = tables.iter().find(|t| t.reference.called() == qualifier) else {
+                let called = either(&mut tables.iter().map(|t| t.reference.called()));
+                let message = format!("no table '{qualifier}' here, only {called}");
+                return error(ErrorKind::TableNotFound, message);
+            };
             if !matches!(value.kind, ExprKind::Column(_)) {
                 let message = format!("{expr}: a table has columns, not functions");
                 return error(ErrorKind::Invalid, message);
             }
-            resolved(value, table, columns)?.kind
+            resolved(value, std::slice::from_ref(table))?.kind
         }
-        ExprKind::Column(name) if !columns.iter().any(|c| c.name == *name) => {
-            let message = format!("no such column '{name}' in table '{}'", table.name.name);
-            return error(ErrorKind::ColumnNotFound, message);
+        ExprKind::Column(name) => {
+            let mut with = tables.iter().filter(|table| table.has(name));
+            match (with.next(), with.next()) {
+                (Some(table), None) => ExprKind::Qualified {
+                    qualifier: table.reference.called().to_string(),
+                    value: Box::new(expr.clone()),
+                },
+                (Some(a), Some(b)) => {
+                    let (a, b) = (a.reference.called(), b.reference.called());
+                    let message =
+                        format!("'{name}' is in both '{a}' and '{b}': say which, as in {a}.{name}");
+                    return error(ErrorKind::Invalid, message);
+                }
+                (None, _) => {
+                    let names = either(&mut tables.iter().map(|t| t.reference.name.name.as_str()));
+                    let message = format!("no such column '{name}' in table {names}");
+                    return error(ErrorKind::ColumnNotFound, message);
+                }
+            }
         }
         ExprKind::Call { function, types, arguments } => ExprKind::Call {
             function: function.clone(),
             types: types.clone(),
             arguments: arguments
                 .iter()
-                .map(|argument| resolved(argument, table, columns))
+                .map(|argument| resolved(argument, tables))
                 .collect::<Result<_, _>>()?,
         },
         kind => kind.clone(),

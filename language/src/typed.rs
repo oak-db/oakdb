@@ -57,6 +57,8 @@ pub enum Statement {
 #[derive(Debug)]
 pub struct Select {
     pub table: String,
+    /// Its columns come after `table`'s: with `n` there, its `i`-th is `Column(n + i)`.
+    pub join: Option<Join>,
     /// The `WHERE`'s test, of a row.
     pub filter: Option<Expr<ValueInput>>,
     /// The `GROUP BY`'s values, of a row, if its rows are grouped; none for a `SELECT` of
@@ -69,6 +71,19 @@ pub struct Select {
     pub order_by: Vec<OrderItem>,
     /// The most rows the result may have, a `U64`.
     pub limit: Option<WrittenExpr>,
+}
+
+/// An `ASOF JOIN`: with each row, the latest row of `table` before it.
+#[derive(Debug)]
+pub struct Join {
+    pub table: String,
+    /// How many of both keys' first columns must be equal. The next column of each, of the same
+    /// type too, says which rows are before.
+    pub equal: usize,
+    /// Whether a row where that column is equal too isn't before.
+    pub strict: bool,
+    /// Whether a row with none before it stays, with `NULL`s.
+    pub left: bool,
 }
 
 /// A column of a `SELECT`'s result.
