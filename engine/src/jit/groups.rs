@@ -15,12 +15,11 @@
 use super::aggregate::{self, Accumulator};
 use super::arena::Arena;
 use super::expr::RowContext;
-use super::expr::{Emit, value_types};
 use super::layout::{self, Field, Layout};
 use super::orc::{Batch, Compiled};
 use crate::error::EvaluationError;
-use crate::jit::{Expr, Slot};
-use crate::row::{self, DataType, Value, ValueRef};
+use crate::jit::Slot;
+use crate::row::{self, DataType, Value};
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use std::slice;
 use std::sync::Arc;
@@ -30,22 +29,28 @@ use std::sync::Arc;
 pub struct AggregateQuery {
     compiled: Compiled,
     accumulators: Vec<Accumulator>,
-    /// The types of a group's keys, and how the loop lays them out for `group`. `None` if every row
-    /// is of one group.
-    key: Option<(Vec<DataType>, Layout)>,
+    /// `None` if every row is of one group.
+    key: Option<Key>,
+}
+
+/// A group's key: some values, and how the loop lays them out for `group`.
+#[derive(Clone, Default)]
+pub(super) struct Key {
+    pub types: Vec<DataType>,
+    /// Which field is each value's flag, true if it's `NULL`; `None` if it can't be.
+    pub null_flags: Vec<Option<usize>>,
+    pub layout: Layout,
 }
 
 impl AggregateQuery {
-    /// The query `compiled` groups rows by `key`, the values it hands `group` and their layout, and
-    /// keeps `slots` for each group, over columns of `column_types`.
+    /// The query `compiled` groups rows by `key` and keeps `slots` for each group, over columns of `column_types`.
     pub(super) fn new(
         compiled: Compiled,
-        key: Option<(&[Expr], Layout)>,
+        key: Option<Key>,
         slots: &[Slot],
         column_types: &[DataType],
     ) -> Self {
-        let accumulators = slots.iter().map(|slot| Accumulator::of(slot, column_types)).collect();
-        let key = key.map(|(keys, layout)| (value_types(keys, column_types), layout));
+        let accumulators = aggregate::accumulators(slots, column_types);
         AggregateQuery { compiled, accumulators, key }
     }
 
@@ -70,7 +75,7 @@ impl Aggregates {
     pub fn new(query: Arc<AggregateQuery>) -> Self {
         let initial_state = vec![0; query.compiled.output().size];
         let groups = match &query.key {
-            Some((types, layout)) => Groups::new(types.clone(), layout.clone(), initial_state),
+            Some(key) => Groups::new(key.clone(), initial_state),
             None => Groups::one(initial_state),
         };
         Aggregates { query, groups: Box::new(groups), arena: Arena::default() }
@@ -108,15 +113,14 @@ impl Aggregates {
     pub fn merge(&mut self, mut later: Aggregates) -> Result<(), EvaluationError> {
         let AggregateQuery { compiled, accumulators, .. } = &*self.query;
         let layout = compiled.output();
-        let seen = layout.offsets[0];
         for g in 0..later.groups.len() {
             let into = self.groups.find_or_start(later.groups.key(g), later.groups.hashes[g]);
             let (left, right) = (self.groups.state_mut(into), later.groups.state_mut(g));
-            if left[seen] == 0 {
+            if !aggregate::has_seen(accumulators, layout, left) {
                 // Nothing to merge with: it's the later one's, which has nothing to release then.
                 left.swap_with_slice(right);
-            } else if right[seen] != 0 {
-                // SAFETY: both are states of this query, as the loop left them, with rows.
+            } else if aggregate::has_seen(accumulators, layout, right) {
+                // SAFETY: both are states of this query, as the loop left them, which have seen rows.
                 unsafe {
                     compiled.merge(left.as_mut_ptr(), right.as_ptr(), &mut self.arena)?;
                     aggregate::append_values(accumulators, layout, left, right);
@@ -132,7 +136,7 @@ impl Aggregates {
     pub fn finish(&self) -> impl Iterator<Item = Vec<Option<Value>>> {
         let AggregateQuery { compiled, accumulators, .. } = &*self.query;
         (0..self.groups.len()).map(move |g| {
-            let mut values = decode(&self.groups.key_types, self.groups.key(g));
+            let mut values = self.groups.key_values.decode(self.groups.key(g));
             values.extend(aggregate::finish(accumulators, compiled.output(), self.groups.state(g)));
             values
         })
@@ -142,7 +146,7 @@ impl Aggregates {
 impl Drop for Aggregates {
     fn drop(&mut self) {
         let AggregateQuery { compiled, accumulators, .. } = &*self.query;
-        if !accumulators.iter().any(|a| matches!(a, Accumulator::Quantile { .. })) {
+        if !accumulators.iter().any(Accumulator::is_quantile) {
             return;
         }
         for g in 0..self.groups.len() {
@@ -163,9 +167,8 @@ const INITIAL_SLOTS: usize = 16;
 /// The groups found so far, in the order their first rows came, and a hash table to find one by its
 /// key. Nothing is allocated per group: a query may find one for nearly every row.
 struct Groups {
-    key_types: Vec<DataType>,
-    /// How the loop lays out the key it hands `group`.
-    key_layout: Layout,
+    /// The key it hands `group`, for each.
+    key_values: Key,
     /// A new group's state, laid out as the query's output: zeros, as it has seen no row.
     initial_state: Vec<u8>,
     /// The hash table: a group's index or `EMPTY`, in the first free slot from its hash on. Always
@@ -186,12 +189,11 @@ struct Groups {
 }
 
 impl Groups {
-    /// No groups yet, of keys of `key_types` laid out as `key_layout`, each starting with the
-    /// accumulators `initial_state`.
-    fn new(key_types: Vec<DataType>, key_layout: Layout, initial_state: Vec<u8>) -> Self {
+    /// No groups yet, of keys as `key_values`, each starting with the accumulators
+    /// `initial_state`.
+    fn new(key_values: Key, initial_state: Vec<u8>) -> Self {
         Groups {
-            key_types,
-            key_layout,
+            key_values,
             initial_state,
             slots: vec![EMPTY; INITIAL_SLOTS],
             last: None,
@@ -205,8 +207,7 @@ impl Groups {
 
     /// The one group of a query without keys, with the accumulators `initial_state`.
     fn one(initial_state: Vec<u8>) -> Self {
-        let no_key = Layout { offsets: Vec::new(), size: 0 };
-        let mut groups = Groups::new(Vec::new(), no_key, initial_state);
+        let mut groups = Groups::new(Key::default(), initial_state);
         groups.find_or_start(&[], hash(&[]));
         groups
     }
@@ -214,18 +215,6 @@ impl Groups {
     /// How many groups there are.
     fn len(&self) -> usize {
         self.hashes.len()
-    }
-
-    /// The key values in `key`, laid out as `key_layout`.
-    ///
-    /// # Safety
-    /// `key` must be a key the compiled loop wrote for a row that's still alive.
-    unsafe fn values<'a>(&'a self, key: &'a [u8]) -> impl Iterator<Item = ValueRef<'a>> {
-        let fields = self.key_types.iter().zip(&self.key_layout.offsets);
-        // SAFETY: a string in the key points into its row, or the query's constants.
-        fields.map(move |(&key_type, &offset)| unsafe {
-            layout::read_ref(Field::of(key_type), &key[offset..])
-        })
     }
 
     /// Group `g`'s key, encoded.
@@ -306,39 +295,63 @@ fn hash(bytes: &[u8]) -> u64 {
     hash ^ (hash >> 32)
 }
 
-/// The values of a key that `encode` wrote as `encoded`, of `key_types`.
-fn decode(key_types: &[DataType], mut encoded: &[u8]) -> Vec<Option<Value>> {
-    let mut values = Vec::with_capacity(key_types.len());
-    for &key_type in key_types {
-        let value = row::read(key_type, &mut encoded).expect("a key `encode` wrote");
-        values.push(Some(value.into()));
+impl Key {
+    /// Appends to `encoded` the values of `key`, laid out as `layout`, so that two keys encode alike
+    /// exactly if their values are equal, which their structs' bytes don't tell: those have padding,
+    /// and point to strings. A string goes with its length, so no two lists of strings run together
+    /// alike. One that can be `NULL` goes after a byte, 1 if it is, and then without a value.
+    ///
+    /// # Safety
+    /// `key` must be a key the compiled loop wrote for a row that's still alive.
+    unsafe fn encode(&self, key: &[u8], encoded: &mut Vec<u8>) {
+        let offsets = &self.layout.offsets;
+        for ((&key_type, &offset), flag) in self.types.iter().zip(offsets).zip(&self.null_flags) {
+            if let Some(flag) = *flag {
+                let null = key[offsets[flag]];
+                encoded.push(null);
+                if null != 0 {
+                    continue;
+                }
+            }
+            // SAFETY: a string in the key points into its row, or the query's constants.
+            row::append(unsafe { layout::read_ref(Field::of(key_type), &key[offset..]) }, encoded);
+        }
     }
-    values
+
+    /// The values `encode` wrote as `encoded`; `None` for a `NULL`.
+    fn decode(&self, mut encoded: &[u8]) -> Vec<Option<Value>> {
+        let mut values = Vec::with_capacity(self.types.len());
+        for (&key_type, flag) in self.types.iter().zip(&self.null_flags) {
+            if flag.is_some() {
+                let null = encoded[0] != 0;
+                encoded = &encoded[1..];
+                if null {
+                    values.push(None);
+                    continue;
+                }
+            }
+            let value = row::read(key_type, &mut encoded).expect("a key `encode` wrote");
+            values.push(Some(value.into()));
+        }
+        values
+    }
 }
 
-/// Appends `values` to `encoded` so that two keys encode alike exactly if their values are equal,
-/// which their structs' bytes don't tell: those have padding, and point to strings. A string
-/// goes with its length, so no two lists of strings run together alike.
-fn encode<'a>(values: impl Iterator<Item = ValueRef<'a>>, encoded: &mut Vec<u8>) {
-    for value in values {
-        row::append(value, encoded);
-    }
-}
-
-/// The state of the group of `key`, started if it's new: its `seen` byte and accumulators. They stay there only until the next call, which may move them.
+/// The state of the group of `key`, started if it's new: its `seen` bytes and
+/// accumulators. They stay there only until the next call, which may move them.
 ///
 /// # Safety
 /// `groups` must be an `Aggregates`', used by nothing else meanwhile, and `key` a key laid out as
-/// its `key_layout`, for a row that's still alive.
+/// its `key_values`, for a row that's still alive.
 unsafe extern "C" fn group(groups: *mut Groups, key: *const u8) -> *mut u8 {
     // SAFETY: the caller vouches for both.
     let (groups, key) =
-        unsafe { (&mut *groups, slice::from_raw_parts(key, (*groups).key_layout.size)) };
-    // Borrowed out of `groups` while `values` reads it.
+        unsafe { (&mut *groups, slice::from_raw_parts(key, (*groups).key_values.layout.size)) };
+    // Taken out of `groups`, which finding the key's group changes.
     let mut encoded = std::mem::take(&mut groups.scratch);
     encoded.clear();
     // SAFETY: the caller vouches for the key.
-    encode(unsafe { groups.values(key) }, &mut encoded);
+    unsafe { groups.key_values.encode(key, &mut encoded) };
     let g = match groups.last {
         Some(last) if groups.key(last) == encoded.as_slice() => last,
         _ => groups.find_or_start(&encoded, hash(&encoded)),
@@ -348,22 +361,17 @@ unsafe extern "C" fn group(groups: *mut Groups, key: *const u8) -> *mut u8 {
     groups.state_mut(g).as_mut_ptr()
 }
 
-/// Emits: store `keys` into the key struct of `key_type` at `key`, call `group` for the row's
-/// state (a struct of `state_type`) in the `Groups` at `groups`, and update each slot in place.
+/// Emits: call `group` with the row's key, stored at `key`, for its state (a struct of `state_type`)
+/// in the `Groups` at `groups`, and update each slot in place.
 pub(super) unsafe fn emit_update(
     row: &RowContext,
     groups: LLVMValueRef,
-    key_type: LLVMTypeRef,
     key: LLVMValueRef,
     state_type: LLVMTypeRef,
-    keys: &[Expr],
     slots: &[Slot],
 ) {
     let ir = row.ir;
     unsafe {
-        for (j, value) in keys.iter().enumerate() {
-            ir.store(value.emit(row).expect_present(), ir.struct_field(key_type, key, j));
-        }
         let group = group as unsafe extern "C" fn(*mut Groups, *const u8) -> *mut u8;
         let state =
             ir.call_native(group as usize, ir.pointer, &[ir.pointer, ir.pointer], &[groups, key]);

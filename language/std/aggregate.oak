@@ -1,5 +1,6 @@
 // Aggregates: one value per group of rows, or of the whole table without a GROUP BY. Over no rows,
-// every aggregate but count, any and all is NULL.
+// every aggregate but count, any and all is NULL. Rows where an argument is NULL don't count, for
+// the aggregates its body reads either.
 //
 // One declared with START and STEP keeps its own value: START is its value after the group's first
 // row, and STEP after each later one, where every aggregate it names has its value before the row.
@@ -15,7 +16,7 @@ AGGREGATE count() -> i64 {
     EMPTY 0
 };
 
-/// How many rows the group has, as in count().
+/// How many of the group's rows have an x that isn't NULL.
 AGGREGATE count<T: any>(x T) -> i64 { count() };
 
 /// The sum of x over the group's rows, as an i64. Fails the query on overflow.

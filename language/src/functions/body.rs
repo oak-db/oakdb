@@ -55,6 +55,22 @@ fn build<'t>(
     let is_own =
         |expr: &syntax::Expr| matches!(&expr.kind, ExprKind::Column(name) if *name == own.function);
 
+    // An aggregate a `STEP` or a `MERGE` reads counts the same rows as the one declared, so none of
+    // its arguments may be `NULL` in a row where the parameters aren't.
+    let read_aggregate = |expr: &syntax::Expr<'t>| -> Result<Option<_>, Error<'t>> {
+        let aggregate = typing::aggregate(expr, functions, &row)?;
+        if let Some((Aggregate { arguments, .. }, _)) = &aggregate
+            && arguments.iter().any(|value| value.can_be_null(functions, &|_| false))
+        {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                expr.text,
+                format!("{expr} is of a value that can be NULL, which an aggregate can't read"),
+            ));
+        }
+        Ok(aggregate)
+    };
+
     Ok(Some(match &declaration.definition {
         Definition::Native => return Ok(None),
         Definition::Computed { value, .. } if declaration.kind == Kind::Scalar => {
@@ -81,7 +97,7 @@ fn build<'t>(
                 if is_own(expr) {
                     return Ok(Some((Expr::Input(StepInput::Aggregate(own.clone())), result)));
                 }
-                if let Some((aggregate, t)) = typing::aggregate(expr, functions, &row)? {
+                if let Some((aggregate, t)) = read_aggregate(expr)? {
                     return Ok(Some((Expr::Input(StepInput::Aggregate(aggregate)), t)));
                 }
                 Ok(typing::named(expr, &names, StepInput::Parameter))
@@ -92,8 +108,7 @@ fn build<'t>(
                 let (aggregate, t) = if is_own(value) {
                     (own.clone(), result)
                 } else {
-                    let aggregate = typing::aggregate(value, functions, &row)?;
-                    aggregate.expect("check passed a side only of an aggregate")
+                    read_aggregate(value)?.expect("check passed a side only of an aggregate")
                 };
                 Ok(Some((Expr::Input(MergeInput { side: *side, aggregate }), t)))
             };

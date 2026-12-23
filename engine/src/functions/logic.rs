@@ -1,5 +1,6 @@
 //! `logical_and`, `logical_or` and `logical_not` of `BOOL`s, which `AND`, `OR` and `NOT` call, and
-//! `is_null`, which `IS NULL` does. Both arguments are always computed: there's no short-circuit.
+//! `is_null`, which `IS NULL` does; and `coalesce`. Every argument is always computed: there's no
+//! short-circuit.
 //!
 //! `AND` is `FALSE` if either side is, even if the other is `NULL`, and `OR` likewise `TRUE`: the
 //! value that decides it.
@@ -126,6 +127,48 @@ impl Function for IsNull {
                 None => self.emit(row, signature, arguments),
             }
         })
+    }
+}
+
+/// `coalesce` of one or more values of a type.
+pub(super) struct Coalesce;
+
+impl Function for Coalesce {
+    fn of(&self, _: &Signature, arguments: &[Value]) -> Result<Value, EvaluationError> {
+        Ok(arguments[0].clone())
+    }
+
+    unsafe fn emit(&self, _: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+        arguments[0].value
+    }
+
+    fn of_nullable(
+        &self,
+        _: &Signature,
+        arguments: &[Option<Value>],
+    ) -> Result<Option<Value>, EvaluationError> {
+        Ok(arguments.iter().flatten().next().cloned())
+    }
+
+    unsafe fn emit_nullable(
+        &self,
+        row: &RowContext,
+        _: &Signature,
+        arguments: &[Argument],
+    ) -> Emitted {
+        let ir = row.ir;
+        let emitted = arguments.iter().map(|&Argument { value, null, .. }| Emitted { value, null });
+        // From the last back: each is itself, or where it's `NULL`, what those after it come to.
+        let coalesced = emitted.rev().reduce(|rest, first| {
+            let Some(null) = first.null else { return first };
+            unsafe {
+                Emitted {
+                    value: ir.select(null, rest.value, first.value),
+                    null: rest.null.map(|rest| ir.and(null, rest)),
+                }
+            }
+        });
+        coalesced.expect("coalesce takes one value or more")
     }
 }
 

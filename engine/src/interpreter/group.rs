@@ -6,6 +6,10 @@
 //!   too, as do those its `MERGE` reads;
 //! - an aggregate is kept once however often it's read: `stddev(x)` and `variance(x)` share
 //!   `variance(x)`'s slots.
+//!
+//! A row where an argument of a call is `NULL` doesn't count for its aggregate, nor for those its
+//! body reads: `avg(x)`'s `count()` counts only the rows with an `x`. So a slot also has the values
+//! that must be present in a row for it to count, and `count()` has a slot for each choice of them.
 
 use crate::jit::{self, Input, Kept, Slot};
 use language::functions::{Body, Function, Functions};
@@ -27,46 +31,69 @@ fn input(input: &ValueInput) -> Input {
     }
 }
 
+/// A row's value, as typed.
+type Value = typed::Expr<ValueInput>;
+
 /// The aggregates a group keeps, each once.
-#[derive(Default)]
-pub(super) struct Slots {
-    /// Each slot's aggregate, as typed, to find it again.
-    aggregates: Vec<Aggregate>,
-    pub slots: Vec<Slot>,
+pub(super) struct Slots<'a> {
+    functions: &'a Functions,
+    /// Whether each of the table's columns can be `NULL`.
+    nullable: Vec<bool>,
+    /// Each slot's aggregate and what must be present for it, as typed, to find it again.
+    aggregates: Vec<(Aggregate, Vec<Value>)>,
+    pub all: Vec<Slot>,
 }
 
-impl Slots {
+impl<'a> Slots<'a> {
+    /// None yet, of calls of `functions` over a table whose columns can be `NULL` as `nullable`
+    /// says.
+    pub(super) fn new(functions: &'a Functions, nullable: Vec<bool>) -> Self {
+        Slots { functions, nullable, aggregates: Vec::new(), all: Vec::new() }
+    }
+
     /// `value`, of a group, reading its aggregates' slots, and the conditions it's `NULL` unless
     /// each holds.
-    pub(super) fn place(
-        &mut self,
-        functions: &Functions,
-        value: &typed::Expr<ValueInput>,
-    ) -> (jit::Expr, Vec<jit::Expr>) {
+    pub(super) fn place(&mut self, value: &Value) -> (jit::Expr, Vec<jit::Expr>) {
         let mut conditions = Vec::new();
         let value = value.map_inputs(&mut |read| match read {
             ValueInput::Aggregate(aggregate) => {
-                self.aggregate(functions, aggregate, &mut conditions)
+                let nullable = |input: &ValueInput| match input {
+                    ValueInput::Column(c) => self.nullable[*c],
+                    _ => false,
+                };
+                let present = nullable_of(self.functions, &aggregate.arguments, &nullable);
+                self.aggregate(aggregate, &present.cloned().collect::<Vec<_>>(), &mut conditions)
             }
             _ => jit::Expr::Input(input(read)),
         });
         (value, conditions)
     }
 
-    /// `aggregate`'s value: a computed one's body, of its arguments, expanded in turn, with its
-    /// condition added to `conditions`; any other's slot.
+    /// `aggregate`'s value, over the rows where none of `present` is `NULL`: a computed one's body,
+    /// of its arguments, expanded in turn, with its condition added to `conditions`; any other's
+    /// slot.
     fn aggregate(
         &mut self,
-        functions: &Functions,
         aggregate: &Aggregate,
+        present: &[Value],
         conditions: &mut Vec<jit::Expr>,
     ) -> jit::Expr {
+        let functions = self.functions;
         let Some(Body::Aggregate { value, condition }) = &version(functions, aggregate).body else {
-            return jit::Expr::Input(Input::Slot(self.slot(functions, aggregate)));
+            return jit::Expr::Input(Input::Slot(self.slot(aggregate, present)));
         };
         let mut expanded = |body: &typed::Expr<Aggregate>, conditions: &mut Vec<jit::Expr>| {
             body.map_inputs(&mut |inner| {
-                self.aggregate(functions, &inner.with_arguments(&aggregate.arguments), conditions)
+                // Its arguments that can be `NULL` even in a row where `aggregate`'s aren't.
+                let own = nullable_of(functions, &inner.arguments, &|_| false);
+                let mut present = present.to_vec();
+                for value in own.map(|value| value.with_arguments(&aggregate.arguments)) {
+                    if !present.contains(&value) {
+                        present.push(value);
+                    }
+                }
+                let inner = inner.with_arguments(&aggregate.arguments);
+                self.aggregate(&inner, &present, conditions)
             })
         };
         let value = expanded(value, conditions);
@@ -79,38 +106,40 @@ impl Slots {
         value
     }
 
-    /// The index of `aggregate`'s slot, added if there's none yet, with the slots its `STEP` and
-    /// `MERGE` read.
-    fn slot(&mut self, functions: &Functions, aggregate: &Aggregate) -> usize {
-        if let Some(k) = self.aggregates.iter().position(|kept| kept == aggregate) {
+    /// The index of `aggregate`'s slot over the rows where none of `present` is `NULL`, added if
+    /// there's none yet, with the slots its `STEP` and `MERGE` read, over the same rows.
+    fn slot(&mut self, aggregate: &Aggregate, present: &[Value]) -> usize {
+        let mut kept = self.aggregates.iter();
+        if let Some(k) = kept.position(|(kept, of)| kept == aggregate && of == present) {
             return k;
         }
         // Added before the slots it reads, so that it finds its own value there.
-        let k = self.slots.len();
-        self.aggregates.push(aggregate.clone());
+        let k = self.all.len();
+        self.aggregates.push((aggregate.clone(), present.to_vec()));
         let arguments: Vec<jit::Expr> = aggregate.arguments.iter().map(row).collect();
-        self.slots.push(Slot {
+        self.all.push(Slot {
             aggregate: jit::Aggregate {
                 function: aggregate.function.clone(),
                 arguments: arguments.clone(),
                 signature: aggregate.signature.clone(),
             },
+            present: present.iter().map(row).collect(),
             kept: None,
         });
         if let Some(Body::Accumulator { start, step, merge, empty }) =
-            &version(functions, aggregate).body
+            &version(self.functions, aggregate).body
         {
             let step = step.map_inputs(&mut |input| match input {
                 StepInput::Parameter(i) => arguments[*i].clone(),
                 StepInput::Aggregate(inner) => {
                     let inner = inner.with_arguments(&aggregate.arguments);
-                    jit::Expr::Input(Input::Slot(self.slot(functions, &inner)))
+                    jit::Expr::Input(Input::Slot(self.slot(&inner, present)))
                 }
             });
             let merge = merge.as_deref().map(|merge| {
                 merge.map_inputs(&mut |input| {
                     let inner = input.aggregate.with_arguments(&aggregate.arguments);
-                    let k = self.slot(functions, &inner);
+                    let k = self.slot(&inner, present);
                     jit::Expr::Input(Input::Slot(match input.side {
                         Side::Left => 2 * k,
                         Side::Right => 2 * k + 1,
@@ -120,10 +149,20 @@ impl Slots {
             let start = row(&start.with_arguments(&aggregate.arguments));
             let empty =
                 empty.as_deref().map(|empty| empty.map_inputs(&mut |never| match *never {}));
-            self.slots[k].kept = Some(Kept { start, step, merge, empty });
+            self.all[k].kept = Some(Kept { start, step, merge, empty });
         }
         k
     }
+}
+
+/// Those of `arguments` that can be `NULL`, where `nullable` says whether each value they read can
+/// be.
+fn nullable_of<'e>(
+    functions: &Functions,
+    arguments: &'e [Value],
+    nullable: &impl Fn(&ValueInput) -> bool,
+) -> impl Iterator<Item = &'e Value> {
+    arguments.iter().filter(move |value| value.can_be_null(functions, nullable))
 }
 
 /// The version `aggregate` calls.

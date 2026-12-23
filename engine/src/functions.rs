@@ -141,6 +141,7 @@ fn native(name: &str, signature: &Signature) -> Option<&'static dyn Function> {
         ("logical_or", [_, _]) => &logic::Or,
         ("logical_not", [_]) => &logic::Not,
         ("is_null", [_]) => &logic::IsNull,
+        ("coalesce", [_]) => &logic::Coalesce,
         ("strlen", [_]) => &text::Strlen,
         ("length", [_]) => &blob::Length,
         ("hex", [DataType::Blob]) => &hex::Hex,

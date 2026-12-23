@@ -52,6 +52,9 @@ pub struct Aggregate {
 #[derive(Debug, Clone)]
 pub struct Slot {
     pub aggregate: Aggregate,
+    /// Only rows where none of these is `NULL` count for it: the arguments that can be, of the call
+    /// it's kept for.
+    pub present: Vec<Expr>,
     /// How it keeps its value; `None` for a native, which the engine computes, as `quantile`.
     pub kept: Option<Kept>,
 }
@@ -72,6 +75,8 @@ pub use rows::{RowQuery, Rows};
 
 use crate::functions::Bodies;
 use crate::row::DataType;
+use expr::value_types;
+use groups::Key;
 use ir::Module;
 use language::functions::{Functions, Signature};
 use layout::Layout;
@@ -122,14 +127,15 @@ impl Query<'_> {
         }
         // A kept slot's START and STEP read only what its arguments do.
         for slot in slots {
-            for argument in &slot.aggregate.arguments {
-                mark(argument);
+            for value in slot.aggregate.arguments.iter().chain(&slot.present) {
+                mark(value);
             }
         }
         read
     }
 
-    /// Which field of an output row is the flag of each of `values`, for those that can be `NULL`.
+    /// Which field is the flag of each of `values` that can be `NULL`, in the struct the loop writes
+    /// them in: an output row, or a group's key.
     fn output_flags(&self, values: &[Expr]) -> Vec<Option<usize>> {
         let nullable = |input: &Input| match input {
             Input::Column(c) => self.null_flags[*c].is_some(),
@@ -192,10 +198,14 @@ pub fn compile(query: &Query) -> Result<CompiledQuery, String> {
             query.types,
         ))),
         Output::Groups { keys, slots } => {
-            let key = Some((keys.as_slice(), key_layout.expect("a query of groups has a key")));
+            let key = Key {
+                types: value_types(keys, query.types),
+                null_flags: query.output_flags(keys),
+                layout: key_layout.expect("a query of groups has a key"),
+            };
             CompiledQuery::Aggregates(Arc::new(AggregateQuery::new(
                 compiled,
-                key,
+                Some(key),
                 slots,
                 query.types,
             )))

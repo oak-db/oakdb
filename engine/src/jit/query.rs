@@ -2,7 +2,7 @@
 
 use super::aggregate;
 use super::arena::Arena;
-use super::expr::{Emit, value_types};
+use super::expr::{Emit, emit_store, value_types};
 use super::expr::{Emitted, Errors, RowAccess, RowContext};
 use super::groups;
 use super::ir::Ir;
@@ -10,7 +10,7 @@ use super::layout::{self, Field, Layout};
 use super::machine::TargetMachine;
 use super::machine::take_message;
 use super::{Output, Query};
-use crate::jit::Slot;
+use crate::jit::{Expr, Slot};
 use crate::row::DataType;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
@@ -82,7 +82,7 @@ pub(super) struct Layouts {
 /// where they are:
 ///
 /// ```text
-///     struct key key = { v(rows[i]) for each key value v };
+///     struct key key = { v(rows[i]) for each key value v, then a flag for each that can be NULL };
 ///     struct state *acc = group(out, &key);
 ///     ... update each field of *acc ...
 /// ```
@@ -122,15 +122,11 @@ pub(super) unsafe fn build(
             return Err("the rows are laid out unlike the compiled query reads them".to_string());
         }
         let (out, key) = match query.output {
-            Output::Rows(exprs) => {
-                let flags = query.output_flags(exprs).into_iter().flatten();
-                let flags = flags.map(|_| Field::of(DataType::Bool));
-                (layout::struct_type(&ir, value_fields(exprs, query.types).chain(flags)), None)
-            }
+            Output::Rows(exprs) => (values_type(&ir, query, exprs), None),
             Output::OneGroup(slots) => (aggregate::state_type(&ir, slots, query.types), None),
             Output::Groups { keys, slots } => (
                 aggregate::state_type(&ir, slots, query.types),
-                Some(layout::struct_type(&ir, value_fields(keys, query.types))),
+                Some(values_type(&ir, query, keys)),
             ),
         };
         emit_loop(&ir, query, row, out, key);
@@ -230,19 +226,15 @@ unsafe fn emit_loop(
         LLVMPositionBuilderAtEnd(ir.builder, pass);
         match query.output {
             Output::Rows(exprs) => {
-                for (j, (expr, flag)) in exprs.iter().zip(query.output_flags(exprs)).enumerate() {
-                    let Emitted { value, null } = expr.emit(&row);
-                    ir.store(value, ir.field(out_type, out, k, j));
-                    if let Some(flag) = flag {
-                        let null = null.unwrap_or(ir.const_int(ir.i1, 0));
-                        ir.store(ir.extend(null, ir.i8, false), ir.field(out_type, out, k, flag));
-                    }
-                }
+                let flags = query.output_flags(exprs);
+                emit_store(&row, exprs, &flags, |f| ir.field(out_type, out, k, f));
             }
             Output::OneGroup(slots) => aggregate::emit_update(&row, slots, &locals),
             Output::Groups { keys, slots } => {
                 let (key_type, key) = (key_type.expect("a key type"), key.expect("a key"));
-                groups::emit_update(&row, out, key_type, key, out_type, keys, slots);
+                let flags = query.output_flags(keys);
+                emit_store(&row, keys, &flags, |f| ir.struct_field(key_type, key, f));
+                groups::emit_update(&row, out, key, out_type, slots);
             }
         }
         // Updating aggregates branches, so the row may pass from a later block than `pass`.
@@ -337,10 +329,10 @@ unsafe fn add_incoming(phi: LLVMValueRef, incoming: [(LLVMValueRef, LLVMBasicBlo
     unsafe { LLVMAddIncoming(phi, values.as_mut_ptr(), blocks.as_mut_ptr(), 2) };
 }
 
-/// A field for the value of each of `exprs`.
-fn value_fields(
-    exprs: &[crate::jit::Expr],
-    column_types: &[DataType],
-) -> impl Iterator<Item = Field> {
-    value_types(exprs, column_types).into_iter().map(Field::of)
+/// The struct `query` writes `exprs` in: a field for each value, then a flag for each that can be
+/// `NULL`.
+unsafe fn values_type(ir: &Ir, query: &Query, exprs: &[Expr]) -> LLVMTypeRef {
+    let flags = query.output_flags(exprs).into_iter().flatten().map(|_| DataType::Bool);
+    let types = value_types(exprs, query.types).into_iter().chain(flags);
+    unsafe { layout::struct_type(ir, types.map(Field::of)) }
 }

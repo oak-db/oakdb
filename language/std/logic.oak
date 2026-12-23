@@ -1,6 +1,6 @@
-// Logic: AND, OR, NOT and IS NULL.
+// Logic: AND, OR, NOT, IS NULL and coalesce.
 //
-// AND and OR always compute both sides: there's no short-circuit.
+// Every argument is always computed: there's no short-circuit.
 
 /// a AND b: whether both are true. FALSE if either is, even if the other is NULL.
 FUNCTION logical_and(a bool, b bool) -> bool;
@@ -10,6 +10,9 @@ FUNCTION logical_or(a bool, b bool) -> bool;
 
 /// x IS NULL: whether x is NULL.
 FUNCTION is_null<T: any>(x T) -> bool;
+
+/// The first argument that isn't NULL; NULL if they all are.
+FUNCTION coalesce<T: any>(x T...) -> T;
 
 /// NOT a: whether a is false.
 FUNCTION logical_not(a bool) -> bool;

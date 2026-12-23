@@ -1,17 +1,22 @@
 //! The aggregates the loop keeps: each slot's accumulator, how a row updates it, and its result.
-//! The accumulators sit in one struct, after a `seen` byte that's 0 until the first row, kept
-//! across batches. A quantile's accumulator owns a `Vec<f64>`, which `release` frees.
+//! The accumulators sit in one struct, kept across batches. A quantile's owns a `Vec<f64>`, which
+//! `release` frees.
+//!
+//! Only rows where none of a slot's `present` is `NULL` count for it. The slots with the same
+//! `present` form a set, so they've all counted the same rows, and a set has a `seen` byte, before
+//! the accumulators, that's 0 until its first row. A slot only reads slots of its own set.
 //!
 //! A kept slot (see `jit::Kept`) is its own value, updated in two branches:
 //!
 //! ```text
-//! if (!seen) {
-//!     each kept slot = its START, of the row;
-//!     seen = 1;
-//! } else {
-//!     each kept slot = its STEP, of the row and every slot's value before it;
-//! }
-//! each native slot: its own update;
+//! for each set, if none of its `present` is NULL:
+//!     if (!seen) {
+//!         each kept slot = its START, of the row;
+//!         seen = 1;
+//!     } else {
+//!         each kept slot = its STEP, of the row and every slot's value before it;
+//!     }
+//!     each native slot: its own update;
 //! ```
 //!
 //! A branch, not a select: a `STEP` may fail on the first row, as dividing by `count() - 1`.
@@ -33,9 +38,54 @@ use llvm_sys::core::{
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 
+/// A slot's accumulator, and which of the state's fields it and its set's `seen` byte are.
+pub(super) struct Accumulator {
+    kind: Kind,
+    field: usize,
+    seen: usize,
+}
+
+impl Accumulator {
+    pub(super) fn is_quantile(&self) -> bool {
+        matches!(self.kind, Kind::Quantile { .. })
+    }
+}
+
+/// The accumulators of `slots`, over columns of `column_types`.
+pub(super) fn accumulators(slots: &[Slot], column_types: &[DataType]) -> Vec<Accumulator> {
+    let sets = sets(slots);
+    let of = slots.iter().enumerate().map(|(k, slot)| Accumulator {
+        kind: Kind::of(slot, column_types),
+        field: sets.len() + k,
+        seen: sets.iter().position(|set| set.slots.contains(&k)).expect("each slot is in a set"),
+    });
+    of.collect()
+}
+
+/// The slots that count the same rows: those where none of `present` is `NULL`.
+struct Set<'a> {
+    present: &'a [Expr],
+    slots: Vec<usize>,
+}
+
+/// The sets of `slots`, in the order of their first slot; one of every row if there are no slots.
+fn sets(slots: &[Slot]) -> Vec<Set<'_>> {
+    let mut sets: Vec<Set> = Vec::new();
+    for (k, slot) in slots.iter().enumerate() {
+        match sets.iter_mut().find(|set| set.present == slot.present) {
+            Some(set) => set.slots.push(k),
+            None => sets.push(Set { present: &slot.present, slots: vec![k] }),
+        }
+    }
+    if sets.is_empty() {
+        sets.push(Set { present: &[], slots: Vec::new() });
+    }
+    sets
+}
+
 /// How a slot accumulates, by its aggregate and its arguments' types.
 #[derive(Clone)]
-pub(super) enum Accumulator {
+enum Kind {
     /// The slot's own value, a field of its type, and its value over no rows (see `jit::Kept`).
     Kept { data_type: DataType, empty: Option<Value> },
     /// Every row's value, of numbers of the type, as a double, to find the `q` quantile of once the
@@ -43,40 +93,38 @@ pub(super) enum Accumulator {
     Quantile { number_type: DataType, q: f64 },
 }
 
-impl Accumulator {
+impl Kind {
     /// How `slot` accumulates over columns of `column_types`.
-    pub(super) fn of(slot: &Slot, column_types: &[DataType]) -> Self {
+    fn of(slot: &Slot, column_types: &[DataType]) -> Self {
         let aggregate = &slot.aggregate;
         if let Some(kept) = &slot.kept {
             let empty = kept.empty.as_ref().map(|empty| match empty {
                 Expr::Constant(value) => value.clone(),
                 _ => unreachable!("an EMPTY is computed before it's compiled"),
             });
-            return Accumulator::Kept { data_type: aggregate.signature.result, empty };
+            return Kind::Kept { data_type: aggregate.signature.result, empty };
         }
         let number_type = expr::column_type(&aggregate.arguments[0], column_types);
         match AggregateFunction::of(aggregate) {
             AggregateFunction::Quantile => {
-                Accumulator::Quantile { number_type, q: quantile_q(&aggregate.arguments) }
+                Kind::Quantile { number_type, q: quantile_q(&aggregate.arguments) }
             }
         }
     }
 }
 
-/// The LLVM type of each field of `slots`' state, over columns of `column_types`: the `seen` byte,
-/// then each slot's accumulator.
+/// The LLVM type of each field of `slots`' state, over columns of `column_types`: each set's
+/// `seen` byte, then each slot's accumulator.
 pub(super) unsafe fn field_types(
     ir: &Ir,
     slots: &[Slot],
     column_types: &[DataType],
 ) -> Vec<LLVMTypeRef> {
-    let accumulators = slots.iter().map(|slot| match Accumulator::of(slot, column_types) {
-        Accumulator::Kept { data_type, .. } => unsafe {
-            layout::field_type(ir, Field::of(data_type))
-        },
-        Accumulator::Quantile { .. } => ir.pointer,
+    let accumulators = slots.iter().map(|slot| match Kind::of(slot, column_types) {
+        Kind::Kept { data_type, .. } => unsafe { layout::field_type(ir, Field::of(data_type)) },
+        Kind::Quantile { .. } => ir.pointer,
     });
-    [ir.i8].into_iter().chain(accumulators).collect()
+    sets(slots).iter().map(|_| ir.i8).chain(accumulators).collect()
 }
 
 /// The struct of `slots`' state (see `field_types`).
@@ -85,14 +133,40 @@ pub(super) unsafe fn state_type(ir: &Ir, slots: &[Slot], column_types: &[DataTyp
 }
 
 /// Emits the update of `slots` with the current row, `row`. `fields` are where the state's fields
-/// are, with their types, as `field_types`: the `seen` byte, then each slot's accumulator.
+/// are, with their types, as `field_types`.
 pub(super) unsafe fn emit_update(
     row: &RowContext,
     slots: &[Slot],
     fields: &[(LLVMValueRef, LLVMTypeRef)],
 ) {
+    let sets = sets(slots);
+    let (seen, accumulators) = fields.split_at(sets.len());
+    for (set, &(seen, _)) in sets.iter().zip(seen) {
+        unsafe {
+            let nulls = set.present.iter().filter_map(|value| value.emit(row).null);
+            match nulls.reduce(|any, null| row.ir.or(any, null)) {
+                None => emit_set_update(row, slots, set, seen, accumulators),
+                Some(null) => emit_if(row.ir, row.ir.not(null), || {
+                    emit_set_update(row, slots, set, seen, accumulators);
+                }),
+            }
+        }
+    }
+}
+
+/// Emits the update of `set`, of `slots`, with the current row, `row`, which counts for it. `seen`
+/// is where its byte is, and `accumulators` where every slot's accumulator is, with its type.
+unsafe fn emit_set_update(
+    row: &RowContext,
+    slots: &[Slot],
+    set: &Set,
+    seen: LLVMValueRef,
+    accumulators: &[(LLVMValueRef, LLVMTypeRef)],
+) {
     let ir = row.ir;
-    let (seen, accumulators) = (fields[0].0, &fields[1..]);
+    // What a kept slot computes isn't `NULL` in a row that counts for it (see `Set`), so `null` is
+    // left out.
+    let in_set = || set.slots.iter().map(|&k| (&slots[k], accumulators[k]));
     unsafe {
         let function = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ir.builder));
         let block = |name: &std::ffi::CStr| {
@@ -105,9 +179,9 @@ pub(super) unsafe fn emit_update(
 
         // first: each kept slot starts, from the row alone.
         LLVMPositionBuilderAtEnd(ir.builder, first);
-        for (slot, &(field, _)) in slots.iter().zip(accumulators) {
+        for (slot, (field, _)) in in_set() {
             if let Some(kept) = &slot.kept {
-                ir.store(kept.start.emit(row).expect_present(), field);
+                ir.store(kept.start.emit(row).value, field);
             }
         }
         ir.store(ir.const_int(ir.i8, 1), seen);
@@ -118,11 +192,10 @@ pub(super) unsafe fn emit_update(
         let before: Vec<LLVMValueRef> =
             accumulators.iter().map(|&(field, ty)| ir.load(ty, field)).collect();
         let step_row = RowContext { slots: &before, access: row.access.clone(), ..*row };
-        let after: Vec<Option<LLVMValueRef>> = slots
-            .iter()
-            .map(|slot| slot.kept.as_ref().map(|kept| kept.step.emit(&step_row).expect_present()))
+        let after: Vec<Option<LLVMValueRef>> = in_set()
+            .map(|(slot, _)| slot.kept.as_ref().map(|kept| kept.step.emit(&step_row).value))
             .collect();
-        for (value, &(field, _)) in after.into_iter().zip(accumulators) {
+        for (value, (_, (field, _))) in after.into_iter().zip(in_set()) {
             if let Some(value) = value {
                 ir.store(value, field);
             }
@@ -131,13 +204,29 @@ pub(super) unsafe fn emit_update(
 
         // kept: each native slot updates, on every row.
         LLVMPositionBuilderAtEnd(ir.builder, kept);
-        for (slot, &(field, ty)) in slots.iter().zip(accumulators) {
-            let accumulator = Accumulator::of(slot, row.column_types);
-            if !matches!(accumulator, Accumulator::Kept { .. }) {
-                let updated = emit_native(row, slot, &accumulator, ir.load(ty, field));
+        for (slot, (field, ty)) in in_set() {
+            let kind = Kind::of(slot, row.column_types);
+            if !matches!(kind, Kind::Kept { .. }) {
+                let updated = emit_native(row, slot, &kind, ir.load(ty, field));
                 ir.store(updated, field);
             }
         }
+    }
+}
+
+/// Emits `if (condition) { then }`, for the `i1` `condition`.
+unsafe fn emit_if(ir: &Ir, condition: LLVMValueRef, then: impl FnOnce()) {
+    unsafe {
+        let function = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ir.builder));
+        let block = |name: &std::ffi::CStr| {
+            LLVMAppendBasicBlockInContext(ir.context, function, name.as_ptr())
+        };
+        let (holds, after) = (block(c"holds"), block(c"after"));
+        LLVMBuildCondBr(ir.builder, condition, holds, after);
+        LLVMPositionBuilderAtEnd(ir.builder, holds);
+        then();
+        LLVMBuildBr(ir.builder, after);
+        LLVMPositionBuilderAtEnd(ir.builder, after);
     }
 }
 
@@ -146,30 +235,35 @@ pub(super) unsafe fn emit_update(
 unsafe fn emit_native(
     row: &RowContext,
     slot: &Slot,
-    accumulator: &Accumulator,
+    kind: &Kind,
     value: LLVMValueRef,
 ) -> LLVMValueRef {
     let ir = row.ir;
     unsafe {
-        let argument = slot.aggregate.arguments[0].emit(row).expect_present();
-        match *accumulator {
-            Accumulator::Quantile { number_type, .. } => {
+        let argument = slot.aggregate.arguments[0].emit(row).value;
+        match *kind {
+            Kind::Quantile { number_type, .. } => {
                 let push = push_value as unsafe extern "C" fn(*mut Vec<f64>, f64) -> *mut Vec<f64>;
                 let x = emit_cast(ir, row.errors, number_type, DataType::F64, argument);
                 ir.call_native(push as usize, ir.pointer, &[ir.pointer, ir.double], &[value, x])
             }
-            Accumulator::Kept { .. } => unreachable!("a kept slot steps in its own branch"),
+            Kind::Kept { .. } => unreachable!("a kept slot steps in its own branch"),
         }
     }
 }
 
 /// Emits the function `MERGE_SYMBOL`, which updates the state `left`, of `slots`, to what it would
-/// be had it gone on to the rows of `right`. Both have seen rows. It leaves native slots alone.
-/// Returns whether it did: not if a kept slot has no `MERGE`.
+/// be had it gone on to the rows of `right`. Both have seen rows, so a set that every row counts
+/// for has too; any other is checked. It leaves native slots alone. Returns whether it did: not if
+/// a kept slot has no `MERGE`.
 ///
 /// ```text
 /// u64 merge(struct state *left, const struct state *right, arena) {
-///     each kept slot of *left = its MERGE, of every slot's value in both before it;
+///     for each set:
+///         if (its `present` is empty || left->seen && right->seen)
+///             each kept slot of *left = its MERGE, of every slot's value in both before it;
+///         else if (right->seen)
+///             each kept slot of *left, and its `seen` = those of *right;
 /// }
 /// ```
 pub(super) unsafe fn emit_merge(
@@ -190,8 +284,9 @@ pub(super) unsafe fn emit_merge(
         let errors = Errors::new(ir);
 
         // `Slot(2 * k)` is the left's slot `k`, and `Slot(2 * k + 1)` the right's.
-        let types = &field_types(ir, slots, query.types)[1..];
-        let field = |state, k| ir.struct_field(state_type, state, 1 + k);
+        let sets = sets(slots);
+        let types = &field_types(ir, slots, query.types)[sets.len()..];
+        let field = |state, k| ir.struct_field(state_type, state, sets.len() + k);
         let mut before = Vec::with_capacity(2 * slots.len());
         for (k, &ty) in types.iter().enumerate() {
             before.extend([ir.load(ty, field(left, k)), ir.load(ty, field(right, k))]);
@@ -210,18 +305,45 @@ pub(super) unsafe fn emit_merge(
             functions: query.functions,
             arena: LLVMGetParam(function, 2),
         };
-        for (k, slot) in slots.iter().enumerate() {
-            if let Some(merge) = slot.kept.as_ref().and_then(|kept| kept.merge.as_ref()) {
-                ir.store(merge.emit(&context).expect_present(), field(left, k));
+        for (s, set) in sets.iter().enumerate() {
+            let merges = set.slots.iter().filter_map(|&k| {
+                let kept = slots[k].kept.as_ref()?;
+                Some((k, kept.merge.as_ref().expect("checked above")))
+            });
+            let merge_all = || {
+                for (k, merge) in merges.clone() {
+                    ir.store(merge.emit(&context).expect_present(), field(left, k));
+                }
+            };
+            if set.present.is_empty() {
+                merge_all();
+                continue;
             }
+            let seen_of = |state| {
+                let seen = ir.struct_field(state_type, state, s);
+                (seen, ir.is_true(ir.load(ir.i8, seen)))
+            };
+            let ((left_seen, in_left), (_, in_right)) = (seen_of(left), seen_of(right));
+            emit_if(ir, ir.and(in_left, in_right), merge_all);
+            emit_if(ir, ir.and(ir.not(in_left), in_right), || {
+                for (k, _) in merges.clone() {
+                    ir.store(before[2 * k + 1], field(left, k));
+                }
+                ir.store(ir.const_int(ir.i8, 1), left_seen);
+            });
         }
         LLVMBuildRet(ir.builder, errors.result(ir, ir.const_i64(0)));
     }
     true
 }
 
+/// Whether `state`, of `accumulators` laid out as `layout`, has seen a row that counts for any.
+pub(super) fn has_seen(accumulators: &[Accumulator], layout: &Layout, state: &[u8]) -> bool {
+    accumulators.iter().any(|accumulator| state[layout.offsets[accumulator.seen]] != 0)
+}
+
 /// Moves each quantile's values in `right` to the end of `left`'s, which leaves `right` with
-/// none. Both are states laid out as `layout`, of a group that has rows.
+/// none. Both are states laid out as `layout`.
 ///
 /// # Safety
 /// As `release`, for both.
@@ -231,14 +353,15 @@ pub(super) unsafe fn append_values(
     left: &mut [u8],
     right: &mut [u8],
 ) {
-    for (accumulator, &offset) in accumulators.iter().zip(&layout.offsets[1..]) {
-        if let Accumulator::Quantile { .. } = accumulator {
-            // SAFETY: a group with a row has values (see `push_value`), and nothing else uses them.
-            unsafe {
-                let (left, right) =
-                    (quantile_values(&left[offset..]), quantile_values(&right[offset..]));
-                (*left).append(&mut *right);
-            }
+    for accumulator in accumulators.iter().filter(|accumulator| accumulator.is_quantile()) {
+        let offset = layout.offsets[accumulator.field];
+        let pointer = offset..offset + size_of::<usize>();
+        let (into, values) = (quantile_values(&left[offset..]), quantile_values(&right[offset..]));
+        if into.is_null() {
+            left[pointer.clone()].swap_with_slice(&mut right[pointer]);
+        } else if !values.is_null() {
+            // SAFETY: neither is null, and nothing else uses them.
+            unsafe { (*into).append(&mut *values) };
         }
     }
 }
@@ -264,14 +387,13 @@ unsafe extern "C" fn push_value(values: *mut Vec<f64>, x: f64) -> *mut Vec<f64> 
 /// # Safety
 /// `state` must hold `accumulators` as the compiled loop updated them, or all zeros.
 pub(super) unsafe fn release(accumulators: &[Accumulator], layout: &Layout, state: &mut [u8]) {
-    for (accumulator, &offset) in accumulators.iter().zip(&layout.offsets[1..]) {
-        if let Accumulator::Quantile { .. } = accumulator {
-            let values = quantile_values(&state[offset..]);
-            if !values.is_null() {
-                // SAFETY: `push_value` made it, and only this frees it, leaving it null.
-                drop(unsafe { Box::from_raw(values) });
-                state[offset..offset + size_of::<usize>()].fill(0);
-            }
+    for accumulator in accumulators.iter().filter(|accumulator| accumulator.is_quantile()) {
+        let offset = layout.offsets[accumulator.field];
+        let values = quantile_values(&state[offset..]);
+        if !values.is_null() {
+            // SAFETY: `push_value` made it, and only this frees it, leaving it null.
+            drop(unsafe { Box::from_raw(values) });
+            state[offset..offset + size_of::<usize>()].fill(0);
         }
     }
 }
@@ -281,33 +403,35 @@ fn quantile_values(field: &[u8]) -> *mut Vec<f64> {
     usize::from_le_bytes(field[..size_of::<usize>()].try_into().expect("a word")) as *mut Vec<f64>
 }
 
-/// What `accumulators` finish as, from `state`. With no rows, a kept slot is its `EMPTY`, and any
-/// other `None`: SQL's `NULL`.
+/// What `accumulators` finish as, from `state`. Over no rows that count for it, a kept slot is its
+/// `EMPTY`, and any other `None`: SQL's `NULL`.
 pub(super) fn finish(
     accumulators: &[Accumulator],
     layout: &Layout,
     state: &[u8],
 ) -> Vec<Option<Value>> {
-    let seen = state[layout.offsets[0]] != 0;
-    let fields = accumulators.iter().zip(&layout.offsets[1..]);
-    fields.map(|(accumulator, &offset)| finish_one(accumulator, &state[offset..], seen)).collect()
+    let finished = accumulators.iter().map(|accumulator| {
+        let seen = state[layout.offsets[accumulator.seen]] != 0;
+        finish_one(&accumulator.kind, &state[layout.offsets[accumulator.field]..], seen)
+    });
+    finished.collect()
 }
 
-/// What `accumulator`, at the start of `field`, finishes as, if the group has `seen` a row.
-fn finish_one(accumulator: &Accumulator, field: &[u8], seen: bool) -> Option<Value> {
-    Some(match accumulator {
-        Accumulator::Kept { empty, .. } if !seen => return empty.clone(),
+/// What an accumulator of `kind`, at the start of `field`, finishes as, if it has `seen` a row.
+fn finish_one(kind: &Kind, field: &[u8], seen: bool) -> Option<Value> {
+    Some(match kind {
+        Kind::Kept { empty, .. } if !seen => return empty.clone(),
         _ if !seen => return None,
         // SAFETY: a kept value is never a string (see `check::body`).
-        Accumulator::Kept { data_type, .. } => {
+        Kind::Kept { data_type, .. } => {
             Value::from(unsafe { layout::read_ref(Field::of(*data_type), field) })
         }
-        // SAFETY: a group with a row has values (see `push_value`), which the accumulator owns
+        // SAFETY: once it has seen a row, it has values (see `push_value`), which it owns
         // until it's released.
-        Accumulator::Quantile { q, .. } if (0.0..=1.0).contains(q) => {
+        Kind::Quantile { q, .. } if (0.0..=1.0).contains(q) => {
             Value::F64(quantile(unsafe { &*quantile_values(field) }, *q))
         }
-        Accumulator::Quantile { .. } => return None,
+        Kind::Quantile { .. } => return None,
     })
 }
 

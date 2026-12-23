@@ -218,7 +218,11 @@ pub fn call_can_be_null(
         Some(Function { body: Some(_), gives_null, passes_null, .. }) => {
             *gives_null || (any && *passes_null)
         }
-        _ => any && function != "is_null",
+        _ => match function {
+            "is_null" => false,
+            "coalesce" => nulls.iter().all(|&null| null),
+            _ => any,
+        },
     }
 }
 
