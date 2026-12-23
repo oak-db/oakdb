@@ -178,7 +178,8 @@ unsafe fn emit_loop(
             Output::Rows(_) | Output::Groups { .. } => Vec::new(),
         };
         let key = key_type.map(|key_type| ir.alloca(key_type, c"key"));
-        let errors = Errors::new(ir);
+        // The filter also runs on deleted rows, whose errors don't count, so it has its own.
+        let (errors, filter_errors) = (Errors::new(ir), Errors::new(ir));
         let columns = query.columnar.then(|| {
             let pointer = |n: usize| emit_pointer_at(ir, pointers, ir.const_i64(n as u64));
             (pointer(0), (0..query.fields.len()).map(|f| pointer(1 + f)).collect::<Vec<_>>())
@@ -208,7 +209,12 @@ unsafe fn emit_loop(
             None => ir.const_int(ir.i1, 1),
             // Only a row it's true of, not `NULL`.
             Some(filter) => {
-                let Emitted { value, null } = filter.emit(&row);
+                filter_errors.clear(ir);
+                let tested =
+                    RowContext { errors: &filter_errors, access: row.access.clone(), ..row };
+                let Emitted { value, null } = filter.emit(&tested);
+                let ignored = is_deleted.unwrap_or(ir.const_int(ir.i1, 0));
+                errors.add(ir, &filter_errors, ignored);
                 let is_true = ir.is_true(value);
                 null.map_or(is_true, |null| ir.and(is_true, ir.not(null)))
             }
