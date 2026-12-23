@@ -140,16 +140,53 @@ pub struct SelectItem<'t> {
 /// this order.
 #[derive(Debug, Clone)]
 pub struct WindowSpec<'t> {
+    /// The window it adds a `frame` to, by its name: it has no more of its own then.
+    pub base: Option<Name<'t>>,
     pub partition_by: Vec<Expr<'t>>,
     pub order_by: Vec<OrderItem<'t>>,
+    pub frame: Option<Frame<'t>>,
     pub text: Text<'t>,
 }
 
 /// Equal if they say the same: where they're written doesn't count.
 impl PartialEq for WindowSpec<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.partition_by == other.partition_by && self.order_by == other.order_by
+        self.base == other.base
+            && self.partition_by == other.partition_by
+            && self.order_by == other.order_by
+            && self.frame == other.frame
     }
+}
+
+/// Which rows of the partition an aggregate with an `OVER` is of: from `start` to the current row.
+#[derive(Debug, Clone)]
+pub struct Frame<'t> {
+    pub unit: FrameUnit,
+    pub start: FrameStart<'t>,
+    pub text: Text<'t>,
+}
+
+/// As `WindowSpec`'s.
+impl PartialEq for Frame<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.unit == other.unit && self.start == other.start
+    }
+}
+
+/// What a frame counts back in: rows, or the `ORDER BY`'s value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnit {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameStart<'t> {
+    /// `UNBOUNDED PRECEDING`: the partition's first row.
+    Unbounded,
+    CurrentRow,
+    /// `19 PRECEDING` or `5m PRECEDING`: the literal.
+    Preceding(Expr<'t>),
 }
 
 /// A call with an `OVER`, as `lag(price) OVER w`.
@@ -165,7 +202,7 @@ pub struct Over<'t> {
 pub enum Window<'t> {
     /// One that the `SELECT`'s `WINDOW` names.
     Named(Name<'t>),
-    Spec(WindowSpec<'t>),
+    Spec(Box<WindowSpec<'t>>),
 }
 
 /// A value an `ORDER BY` sorts by.

@@ -9,6 +9,7 @@ use super::ir::Ir;
 use super::layout::{self, Field, Layout};
 use super::machine::TargetMachine;
 use super::machine::take_message;
+use super::rolling;
 use super::{Output, Query};
 use crate::jit::{Expr, Slot};
 use crate::row::DataType;
@@ -99,7 +100,8 @@ pub(super) struct Layouts {
 ///             continue;
 /// ```
 ///
-/// For aggregates and groups, it also emits `MERGE_SYMBOL`, if each has a `MERGE`.
+/// For aggregates and groups, it also emits `MERGE_SYMBOL`, if each has a `MERGE`. For
+/// `Output::Rolling`, it emits that and the functions of `rolling` instead of the loop.
 ///
 /// Gives `module` `machine`'s triple and data layout first, and optimises it for `machine` after.
 /// Returns where `module`'s data layout put what the loop writes.
@@ -123,18 +125,23 @@ pub(super) unsafe fn build(
         }
         let (out, key) = match query.output {
             Output::Rows(exprs) => (values_type(&ir, query, exprs), None),
-            Output::OneGroup(slots) => (aggregate::state_type(&ir, slots, query.types), None),
+            Output::OneGroup(slots) | Output::Rolling { slots, .. } => {
+                (aggregate::state_type(&ir, slots, query.types), None)
+            }
             Output::Groups { keys, slots } => (
                 aggregate::state_type(&ir, slots, query.types),
                 Some(values_type(&ir, query, keys)),
             ),
         };
-        emit_loop(&ir, query, row, out, key);
+        match query.output {
+            Output::Rolling { slots, values } => rolling::emit(&ir, query, slots, values, out),
+            _ => emit_loop(&ir, query, row, out, key),
+        }
         let merges = match query.output {
             Output::Rows(_) => false,
-            Output::OneGroup(slots) | Output::Groups { slots, .. } => {
-                aggregate::emit_merge(&ir, query, slots, out)
-            }
+            Output::OneGroup(slots)
+            | Output::Groups { slots, .. }
+            | Output::Rolling { slots, .. } => aggregate::emit_merge(&ir, query, slots, out),
         };
         verify(module)?;
         machine.optimise(module)?;
@@ -175,7 +182,7 @@ unsafe fn emit_loop(
         LLVMPositionBuilderAtEnd(ir.builder, entry);
         let locals = match query.output {
             Output::OneGroup(slots) => emit_locals(ir, slots, query.types, out_type, out),
-            Output::Rows(_) | Output::Groups { .. } => Vec::new(),
+            _ => Vec::new(),
         };
         let key = key_type.map(|key_type| ir.alloca(key_type, c"key"));
         // The filter also runs on deleted rows, whose errors don't count, so it has its own.
@@ -192,19 +199,7 @@ unsafe fn emit_loop(
         let i = LLVMBuildPhi(ir.builder, ir.i64, c"i".as_ptr());
         let k = LLVMBuildPhi(ir.builder, ir.i64, c"k".as_ptr());
         let (access, is_deleted) = emit_row(ir, row_type, pointers, columns, i);
-        let row = RowContext {
-            ir,
-            column_types: query.types,
-            fields: query.fields,
-            null_flags: query.null_flags,
-            access,
-            errors: &errors,
-            slots: &[],
-            parameters: &[],
-            bodies: query.bodies,
-            functions: query.functions,
-            arena,
-        };
+        let row = RowContext::of(ir, query, access, &errors, arena);
         let selected = match query.filter {
             None => ir.const_int(ir.i1, 1),
             // Only a row it's true of, not `NULL`.
@@ -242,6 +237,7 @@ unsafe fn emit_loop(
                 emit_store(&row, keys, &flags, |f| ir.struct_field(key_type, key, f));
                 groups::emit_update(&row, out, key, out_type, slots);
             }
+            Output::Rolling { .. } => unreachable!("it has functions of its own"),
         }
         // Updating aggregates branches, so the row may pass from a later block than `pass`.
         let passed_from = LLVMGetInsertBlock(ir.builder);
@@ -310,7 +306,11 @@ unsafe fn emit_row(
 }
 
 /// Emits the load of `pointers[i]`.
-unsafe fn emit_pointer_at(ir: &Ir, pointers: LLVMValueRef, i: LLVMValueRef) -> LLVMValueRef {
+pub(super) unsafe fn emit_pointer_at(
+    ir: &Ir,
+    pointers: LLVMValueRef,
+    i: LLVMValueRef,
+) -> LLVMValueRef {
     unsafe { ir.load(ir.pointer, ir.gep(ir.pointer, pointers, i)) }
 }
 

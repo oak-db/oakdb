@@ -3,7 +3,7 @@
 //!
 //! - `layout`: how rows sit in memory.
 //! - `query`: emits the loop; `ir` has the IR helpers, and `expr` emits the values.
-//! - `rows`, `aggregate`, `groups`: each kind of output, and reading it back.
+//! - `rows`, `aggregate`, `groups`, `rolling`: each kind of output, and reading it back.
 //! - `arena`: memory for the strings the loop computes.
 //! - `machine`: optimises for this CPU and prints assembly; `orc`: loads and runs the code.
 //!
@@ -18,11 +18,13 @@ pub mod layout;
 mod machine;
 mod orc;
 mod query;
+mod rolling;
 mod rows;
 
 pub use expr::column_type;
 pub use groups::{AggregateQuery, Aggregates};
 pub use orc::Batch;
+pub use rolling::{RollingQuery, Split};
 
 /// A value the engine computes or compiles, of a row or of a group (see `interpreter::group`).
 pub type Expr = language::typed::Expr<Input>;
@@ -72,6 +74,15 @@ pub struct Kept {
     /// Its value over no rows, a constant; without one, it's `NULL`.
     pub empty: Option<Expr>,
 }
+
+/// A value of a group of rows, computed from its slots.
+#[derive(Debug, Clone)]
+pub struct Rolled {
+    pub value: Expr,
+    /// It's `NULL` unless each of these holds.
+    pub conditions: Vec<Expr>,
+    pub data_type: DataType,
+}
 pub use rows::{RowQuery, Rows};
 
 use crate::functions::Bodies;
@@ -118,7 +129,7 @@ impl Query<'_> {
         }
         let (values, slots): (&[Expr], &[Slot]) = match self.output {
             Output::Rows(values) => (values, &[]),
-            Output::OneGroup(slots) => (&[], slots),
+            Output::OneGroup(slots) | Output::Rolling { slots, .. } => (&[], slots),
             Output::Groups { keys, slots } => (keys, slots),
         };
         for value in values {
@@ -154,12 +165,16 @@ pub enum Output {
     /// Updates these slots' accumulators for the row's group: the rows for which `keys` all come
     /// to the same.
     Groups { keys: Vec<Expr>, slots: Vec<Slot> },
+    /// Computes `values`, of these slots, over the rows up to each row. For columns, without a
+    /// filter (see `rolling`). Each slot has a `MERGE`.
+    Rolling { slots: Vec<Slot>, values: Vec<Rolled> },
 }
 
 /// A compiled `Query`, ready to run over batches, by what it outputs.
 pub enum CompiledQuery {
     Rows(Arc<RowQuery>),
     Aggregates(Arc<AggregateQuery>),
+    Rolling(Arc<RollingQuery>),
 }
 
 /// Guards the initialisation of LLVM's code generator for this machine.
@@ -184,6 +199,9 @@ pub fn init() {
 /// # Errors
 /// If LLVM fails.
 pub fn compile(query: &Query) -> Result<CompiledQuery, String> {
+    if let Output::Rolling { .. } = query.output {
+        return Ok(CompiledQuery::Rolling(Arc::new(RollingQuery::new(query)?)));
+    }
     let (compiled, key_layout) = Compiled::new(query)?;
     Ok(match query.output {
         Output::Rows(exprs) => {
@@ -209,6 +227,7 @@ pub fn compile(query: &Query) -> Result<CompiledQuery, String> {
                 query.types,
             )))
         }
+        Output::Rolling { .. } => unreachable!("compiled above"),
     })
 }
 

@@ -30,6 +30,7 @@ pub(crate) use declaration::{body, declaration};
 pub(crate) use expr::Table;
 pub(crate) use insert::check as insert;
 pub(crate) use query::check as query;
+pub(crate) use window::WindowCall;
 
 use crate::analyze::Context;
 use crate::error::{Error, ErrorKind};

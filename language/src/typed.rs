@@ -59,9 +59,9 @@ pub struct Select {
     pub table: String,
     /// Its columns come after `table`'s: with `n` there, its `i`-th is `Column(n + i)`.
     pub join: Option<Join>,
-    /// The values its `lag` calls give, which come after every table's columns, as columns of their
+    /// Its calls with an `OVER`. Their values come after every table's columns, as columns of their
     /// own.
-    pub lags: Vec<Lag>,
+    pub windows: Vec<WindowCall>,
     /// The `WHERE`'s test, of a row.
     pub filter: Option<Expr<ValueInput>>,
     /// The `GROUP BY`'s values, of a row, if its rows are grouped; none for a `SELECT` of
@@ -89,15 +89,34 @@ pub struct Join {
     pub left: bool,
 }
 
-/// `lag(argument, offset)`: its value `offset` rows before each row, of those the `WHERE` lets through
-/// and in the order of the `SELECT`'s table. `NULL` if there's no such row in the row's partition.
+/// A call with an `OVER`: a value for each row, of those of its partition that the `WHERE` lets
+/// through, in the order of the `SELECT`'s table.
 #[derive(Debug)]
-pub struct Lag {
-    pub argument: Expr<ValueInput>,
-    /// A `U64`; one row if it's left out.
-    pub offset: Option<WrittenExpr>,
+pub struct WindowCall {
+    pub function: WindowFunction,
     /// Rows with the same first `partition` columns of the table's key are of the same partition.
     pub partition: usize,
+}
+
+#[derive(Debug)]
+pub enum WindowFunction {
+    /// `lag(argument, offset)`: its value `offset` rows before, or `NULL` if there's no such row.
+    /// `offset` is a `U64`, and one row if it's left out.
+    Lag { argument: Expr<ValueInput>, offset: Option<WrittenExpr> },
+    /// An aggregate, which has a `MERGE`, of the rows from the start of `frame` to this one.
+    Aggregate { aggregate: Aggregate, frame: Frame },
+}
+
+/// Where the rows an aggregate with an `OVER` is of start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    /// At the partition's first.
+    Partition,
+    /// As many rows before.
+    Rows(u64),
+    /// At the first whose `column`, a time, a duration or an integer of the `SELECT`'s table, is at
+    /// most `length` less, in the column's own unit.
+    Range { column: usize, length: u64 },
 }
 
 /// A column of a `SELECT`'s result.
@@ -213,6 +232,17 @@ impl<R> Expr<R> {
                     .map(|argument| argument.can_be_null(functions, input))
                     .collect();
                 call_can_be_null(function, signature, &nulls, functions)
+            }
+        }
+    }
+
+    /// Whether `test` holds for each value it reads.
+    pub(crate) fn all_inputs(&self, test: &mut impl FnMut(&R) -> bool) -> bool {
+        match self {
+            Expr::Constant(_) | Expr::Null(_) => true,
+            Expr::Input(input) => test(input),
+            Expr::Call { arguments, .. } => {
+                arguments.iter().all(|argument| argument.all_inputs(test))
             }
         }
     }

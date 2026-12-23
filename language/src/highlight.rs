@@ -127,6 +127,13 @@ fn of_token(token: Token) -> Option<Class> {
         | Token::Window
         | Token::Partition
         | Token::Over
+        | Token::Rows
+        | Token::Range
+        | Token::Between
+        | Token::Unbounded
+        | Token::Preceding
+        | Token::Current
+        | Token::Row
         | Token::Order
         | Token::By
         | Token::Asc

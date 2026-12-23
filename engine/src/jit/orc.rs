@@ -42,9 +42,11 @@ impl Batch<'_> {
     }
 }
 
-/// A compiled `Query`'s loop, ready to run over batches. It owns the JIT that holds its code.
+/// A JIT that holds the code of a `Query`.
+pub(super) struct Jit(LLVMOrcLLJITRef);
+
+/// A compiled `Query`'s loop, ready to run over batches.
 pub(super) struct Compiled {
-    jit: LLVMOrcLLJITRef,
     function: QueryFn,
     /// Merges two groups' accumulators, if the query's can be.
     merge: Option<MergeFn>,
@@ -52,48 +54,76 @@ pub(super) struct Compiled {
     columnar: bool,
     /// The layout of each output row, or of the accumulators.
     output: Layout,
+    /// Holds their code.
+    _jit: Jit,
 }
 
 // SAFETY: the JIT is only touched to dispose of it, and the compiled functions only read and write
 // the buffers each call is given.
-unsafe impl Send for Compiled {}
+unsafe impl Send for Jit {}
 // SAFETY: as above, so any number of threads may call them at once.
-unsafe impl Sync for Compiled {}
+unsafe impl Sync for Jit {}
 
-impl Drop for Compiled {
+impl Drop for Jit {
     fn drop(&mut self) {
         // SAFETY: the JIT is owned by `self`. Disposing only fails on errors in the JIT's own
         // teardown, which a query can do nothing about.
-        let _ = check(unsafe { LLVMOrcDisposeLLJIT(self.jit) });
+        let _ = check(unsafe { LLVMOrcDisposeLLJIT(self.0) });
+    }
+}
+
+impl Jit {
+    /// Compiles `query` in a JIT of its own. Also returns where it puts what it writes.
+    pub(super) fn load(query: &Query) -> Result<(Self, Layouts), String> {
+        super::init();
+        // SAFETY: the JIT is new, and `Jit` owns it from here on.
+        unsafe {
+            // A null builder: the JIT detects the host, as `TargetMachine::host` does.
+            let mut jit = ptr::null_mut();
+            check(LLVMOrcCreateLLJIT(&raw mut jit, ptr::null_mut()))?;
+            let jit = Jit(jit);
+            link_process(jit.0)?;
+            let layouts = add_query(jit.0, query)?;
+            Ok((jit, layouts))
+        }
+    }
+
+    /// The function called `symbol`.
+    ///
+    /// # Errors
+    /// If there's none.
+    ///
+    /// # Safety
+    /// It must be an `F`, a function pointer, and not be called once the JIT is dropped.
+    pub(super) unsafe fn function<F>(&self, symbol: &CStr) -> Result<F, String> {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        let mut address = 0;
+        // SAFETY: the JIT is alive.
+        check(unsafe { LLVMOrcLLJITLookup(self.0, &raw mut address, symbol.as_ptr()) })?;
+        let address = usize::try_from(address).expect("an address in this process fits a usize");
+        // SAFETY: the caller vouches for its type.
+        Ok(unsafe { std::mem::transmute_copy(&address) })
     }
 }
 
 impl Compiled {
     /// Compiles `query` in a JIT of its own. Also returns the key's layout, for groups.
     pub(super) fn new(query: &Query) -> Result<(Self, Option<Layout>), String> {
-        super::init();
-        // SAFETY: the JIT is new, and `Compiled` owns it from here on.
-        unsafe {
-            // A null builder: the JIT detects the host, as `TargetMachine::host` does.
-            let mut jit = ptr::null_mut();
-            check(LLVMOrcCreateLLJIT(&raw mut jit, ptr::null_mut()))?;
-            let (function, merge, layouts) =
-                match link_process(jit).and_then(|()| add_query(jit, query)) {
-                    Ok(loaded) => loaded,
-                    Err(e) => {
-                        let _ = check(LLVMOrcDisposeLLJIT(jit));
-                        return Err(e);
-                    }
-                };
-            let compiled = Compiled {
-                jit,
-                function,
-                merge,
-                columnar: query.input.is_none(),
-                output: layouts.output,
-            };
-            Ok((compiled, layouts.key))
-        }
+        let (jit, layouts) = Jit::load(query)?;
+        // SAFETY: `build` made each symbol a function of its type, and they live as long as the JIT.
+        let (function, merge) = unsafe {
+            let merge =
+                layouts.merges.then(|| jit.function::<MergeFn>(MERGE_SYMBOL)).transpose()?;
+            (jit.function::<QueryFn>(QUERY_SYMBOL)?, merge)
+        };
+        let compiled = Compiled {
+            function,
+            merge,
+            columnar: query.input.is_none(),
+            output: layouts.output,
+            _jit: jit,
+        };
+        Ok((compiled, layouts.key))
     }
 
     /// The layout of each output row, or of the accumulators.
@@ -182,12 +212,9 @@ unsafe fn link_process(jit: LLVMOrcLLJITRef) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds `query` into an optimised module, hands it to `jit` and looks up the compiled functions,
-/// with where they put what they write.
-unsafe fn add_query(
-    jit: LLVMOrcLLJITRef,
-    query: &Query,
-) -> Result<(QueryFn, Option<MergeFn>, Layouts), String> {
+/// Builds `query` into an optimised module and hands it to `jit`. Returns where the compiled functions
+/// put what they write.
+unsafe fn add_query(jit: LLVMOrcLLJITRef, query: &Query) -> Result<Layouts, String> {
     unsafe {
         let thread_safe_context = LLVMOrcCreateNewThreadSafeContext();
         let context = LLVMOrcThreadSafeContextGetContext(thread_safe_context);
@@ -210,20 +237,6 @@ unsafe fn add_query(
             LLVMOrcLLJITGetMainJITDylib(jit),
             thread_safe_module,
         ))?;
-
-        let address_of = |symbol: &CStr| -> Result<usize, String> {
-            let mut address = 0;
-            check(LLVMOrcLLJITLookup(jit, &raw mut address, symbol.as_ptr()))?;
-            Ok(usize::try_from(address).expect("an address in this process fits a usize"))
-        };
-        // SAFETY: `QUERY_SYMBOL` is a `QueryFn`, and lives as long as the JIT.
-        let function = std::mem::transmute::<usize, QueryFn>(address_of(QUERY_SYMBOL)?);
-        let merge = if layouts.merges {
-            // SAFETY: as above; `MERGE_SYMBOL` is a `MergeFn`.
-            Some(std::mem::transmute::<usize, MergeFn>(address_of(MERGE_SYMBOL)?))
-        } else {
-            None
-        };
-        Ok((function, merge, layouts))
+        Ok(layouts)
     }
 }

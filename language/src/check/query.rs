@@ -5,7 +5,7 @@ use super::expr::{
     resolved, resolved_window, uncovered,
 };
 use super::join;
-use super::window::{self, Lag};
+use super::window::{self, WindowCall};
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::syntax::{self, ExprKind, Name, OrderItem, Projection, Query, SelectItem, WindowSpec};
@@ -14,8 +14,8 @@ use crate::typed;
 /// A query's values, each column with its table (see `resolved`), and whether it's grouped.
 pub(crate) struct CheckedQuery<'t> {
     pub join: Option<typed::Join>,
-    /// Each `lag` call in its values, once.
-    pub lags: Vec<Lag<'t>>,
+    /// Each call with an `OVER` in its values, once.
+    pub windows: Vec<WindowCall<'t>>,
     /// With `*` as one item per column.
     pub items: Vec<SelectItem<'t>>,
     pub filter: Option<syntax::Expr<'t>>,
@@ -34,15 +34,16 @@ pub(crate) fn check<'t>(
     tables: &[Table<'_, 't>],
     functions: &Functions,
 ) -> Result<CheckedQuery<'t>, Error<'t>> {
-    let mut windows: Vec<(Name, WindowSpec)> = Vec::with_capacity(query.windows.len());
+    let mut named: Vec<(Name, WindowSpec)> = Vec::with_capacity(query.windows.len());
     for (name, spec) in &query.windows {
-        if windows.iter().any(|(other, _)| other == name) {
+        if named.iter().any(|(other, _)| other == name) {
             let message = format!("two windows are called '{}'", name.name);
             return Err(Error::new(ErrorKind::Invalid, name.text, message));
         }
-        windows.push((name.clone(), resolved_window(spec, tables)?));
+        let spec = resolved_window(spec, tables, &named)?;
+        named.push((name.clone(), spec));
     }
-    let resolved = |expr: &syntax::Expr<'t>| resolved(expr, tables, &windows);
+    let resolved = |expr: &syntax::Expr<'t>| resolved(expr, tables, &named);
     let join = match (&query.join, tables) {
         (Some(join), [left, right]) => Some(join::check(join, *left, *right)?),
         _ => None,
@@ -87,7 +88,7 @@ pub(crate) fn check<'t>(
 
     let values = items.iter().map(|item| &item.expr).chain(&group_by);
     let values = values.chain(order_by.iter().map(|order| &order.expr));
-    let lags = window::lags(values, filter.as_ref(), tables[0], functions)?;
+    let windows = window::calls(values, filter.as_ref(), tables[0], functions)?;
 
     // Grouped, it reads columns only through its `GROUP BY` values and aggregates.
     let grouped = !group_by.is_empty()
@@ -115,7 +116,7 @@ pub(crate) fn check<'t>(
     if let Some(limit) = &query.limit {
         constant(limit, functions)?;
     }
-    Ok(CheckedQuery { join, lags, items, filter, group_by, order_by, grouped })
+    Ok(CheckedQuery { join, windows, items, filter, group_by, order_by, grouped })
 }
 
 /// The items of `projection`, with `*` as one item per column of `tables`, but for those a `join`

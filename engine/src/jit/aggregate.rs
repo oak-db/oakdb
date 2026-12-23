@@ -24,7 +24,7 @@
 //! Two groups' states merge into one with each kept slot's `MERGE`, compiled too (see
 //! `emit_merge`), and each quantile's values one after the other.
 
-use super::expr::{self, Emit, Errors, RowAccess, RowContext};
+use super::expr::{self, Emit, Emitted, Errors, RowAccess, RowContext};
 use super::ir::Ir;
 use super::layout::{self, Field, Layout};
 use super::query::MERGE_SYMBOL;
@@ -189,8 +189,8 @@ unsafe fn emit_set_update(
 
         // later: each kept slot steps, every step reading the values before the row.
         LLVMPositionBuilderAtEnd(ir.builder, later);
-        let before: Vec<LLVMValueRef> =
-            accumulators.iter().map(|&(field, ty)| ir.load(ty, field)).collect();
+        let before: Vec<Emitted> =
+            accumulators.iter().map(|&(field, ty)| Emitted::present(ir.load(ty, field))).collect();
         let step_row = RowContext { slots: &before, access: row.access.clone(), ..*row };
         let after: Vec<Option<LLVMValueRef>> = in_set()
             .map(|(slot, _)| slot.kept.as_ref().map(|kept| kept.step.emit(&step_row).value))
@@ -215,7 +215,7 @@ unsafe fn emit_set_update(
 }
 
 /// Emits `if (condition) { then }`, for the `i1` `condition`.
-unsafe fn emit_if(ir: &Ir, condition: LLVMValueRef, then: impl FnOnce()) {
+pub(super) unsafe fn emit_if(ir: &Ir, condition: LLVMValueRef, then: impl FnOnce()) {
     unsafe {
         let function = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ir.builder));
         let block = |name: &std::ffi::CStr| {
@@ -283,58 +283,99 @@ pub(super) unsafe fn emit_merge(
         LLVMPositionBuilderAtEnd(ir.builder, entry);
         let errors = Errors::new(ir);
 
-        // `Slot(2 * k)` is the left's slot `k`, and `Slot(2 * k + 1)` the right's.
-        let sets = sets(slots);
-        let types = &field_types(ir, slots, query.types)[sets.len()..];
-        let field = |state, k| ir.struct_field(state_type, state, sets.len() + k);
-        let mut before = Vec::with_capacity(2 * slots.len());
-        for (k, &ty) in types.iter().enumerate() {
-            before.extend([ir.load(ty, field(left, k)), ir.load(ty, field(right, k))]);
-        }
-        let context = RowContext {
-            ir,
-            column_types: query.types,
-            fields: query.fields,
-            null_flags: query.null_flags,
-            // A `MERGE` reads no row.
-            access: RowAccess::Columns { bases: Vec::new(), i: ir.const_i64(0) },
-            errors: &errors,
-            slots: &before,
-            parameters: &[],
-            bodies: query.bodies,
-            functions: query.functions,
-            arena: LLVMGetParam(function, 2),
+        // A `MERGE` reads no row.
+        let access = RowAccess::Columns { bases: Vec::new(), i: ir.const_i64(0) };
+        let context = RowContext::of(ir, query, access, &errors, LLVMGetParam(function, 2));
+        let types = field_types(ir, slots, query.types);
+        let fields = |state| -> Vec<(LLVMValueRef, LLVMTypeRef)> {
+            let fields = types.iter().enumerate();
+            fields.map(|(f, &ty)| (ir.struct_field(state_type, state, f), ty)).collect()
         };
+        emit_merge_into(&context, slots, &fields(left), &fields(right));
+        LLVMBuildRet(ir.builder, errors.result(ir, ir.const_i64(0)));
+    }
+    true
+}
+
+/// Emits the update `emit_merge` does. `left` and `right` are where the states' fields are, with
+/// their types, as `field_types`.
+///
+/// # Panics
+/// If a kept slot has no `MERGE`.
+pub(super) unsafe fn emit_merge_into(
+    context: &RowContext,
+    slots: &[Slot],
+    left: &[(LLVMValueRef, LLVMTypeRef)],
+    right: &[(LLVMValueRef, LLVMTypeRef)],
+) {
+    let ir = context.ir;
+    let sets = sets(slots);
+    let of_slots = left.iter().zip(right).skip(sets.len());
+    unsafe {
+        // `Slot(2 * k)` is the left's slot `k`, and `Slot(2 * k + 1)` the right's.
+        let before: Vec<Emitted> = of_slots
+            .flat_map(|(left, right)| [left, right])
+            .map(|&(field, ty)| Emitted::present(ir.load(ty, field)))
+            .collect();
+        let context = RowContext { slots: &before, access: context.access.clone(), ..*context };
+        let field = |k: usize| left[sets.len() + k].0;
         for (s, set) in sets.iter().enumerate() {
             let merges = set.slots.iter().filter_map(|&k| {
                 let kept = slots[k].kept.as_ref()?;
-                Some((k, kept.merge.as_ref().expect("checked above")))
+                Some((k, kept.merge.as_ref().expect("each kept slot has a MERGE")))
             });
             let merge_all = || {
                 for (k, merge) in merges.clone() {
-                    ir.store(merge.emit(&context).expect_present(), field(left, k));
+                    ir.store(merge.emit(&context).expect_present(), field(k));
                 }
             };
             if set.present.is_empty() {
                 merge_all();
                 continue;
             }
-            let seen_of = |state| {
-                let seen = ir.struct_field(state_type, state, s);
-                (seen, ir.is_true(ir.load(ir.i8, seen)))
-            };
-            let ((left_seen, in_left), (_, in_right)) = (seen_of(left), seen_of(right));
+            let seen =
+                |state: &[(LLVMValueRef, LLVMTypeRef)]| ir.is_true(ir.load(ir.i8, state[s].0));
+            let (in_left, in_right) = (seen(left), seen(right));
             emit_if(ir, ir.and(in_left, in_right), merge_all);
             emit_if(ir, ir.and(ir.not(in_left), in_right), || {
                 for (k, _) in merges.clone() {
-                    ir.store(before[2 * k + 1], field(left, k));
+                    ir.store(before[2 * k + 1].value, field(k));
                 }
-                ir.store(ir.const_int(ir.i8, 1), left_seen);
+                ir.store(ir.const_int(ir.i8, 1), left[s].0);
             });
         }
-        LLVMBuildRet(ir.builder, errors.result(ir, ir.const_i64(0)));
     }
-    true
+}
+
+/// Emits what each of `slots` comes to, as `finish` does, over the rows of a state, which has some.
+/// `fields` are where the state's fields are, with their types, as `field_types`.
+///
+/// # Panics
+/// If one is a native.
+pub(super) unsafe fn emit_values(
+    row: &RowContext,
+    slots: &[Slot],
+    fields: &[(LLVMValueRef, LLVMTypeRef)],
+) -> Vec<Emitted> {
+    let ir = row.ir;
+    let sets = sets(slots);
+    let values = slots.iter().enumerate().map(|(k, slot)| unsafe {
+        let kept = slot.kept.as_ref().expect("a native slot has no MERGE");
+        let (field, ty) = fields[sets.len() + k];
+        let value = ir.load(ty, field);
+        let s = sets.iter().position(|set| set.slots.contains(&k)).expect("each slot is in a set");
+        if sets[s].present.is_empty() {
+            return Emitted::present(value);
+        }
+        let seen = ir.is_true(ir.load(ir.i8, fields[s].0));
+        match &kept.empty {
+            Some(empty) => {
+                Emitted::present(ir.select(seen, value, empty.emit(row).expect_present()))
+            }
+            None => Emitted { value, null: Some(ir.not(seen)) },
+        }
+    });
+    values.collect()
 }
 
 /// Whether `state`, of `accumulators` laid out as `layout`, has seen a row that counts for any.

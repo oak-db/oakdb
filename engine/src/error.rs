@@ -1,6 +1,6 @@
 //! Why a statement or an insert failed, as the engine replies with it.
 
-use crate::interpreter::MAX_RESULT_BYTES;
+use crate::interpreter::{MAX_RESULT_BYTES, MAX_ROWS};
 use crate::jit::arena::{MAX_BATCH, MAX_VALUE};
 use api::engine::v1::{self as proto, ErrorCode};
 use language::ErrorKind;
@@ -43,6 +43,7 @@ impl ExecuteError {
             | EvaluationError::NoWidth
             | EvaluationError::NotADate
             | EvaluationError::NotAUuid
+            | EvaluationError::FrameTooLong
             | EvaluationError::TooLarge => ErrorCode::Invalid,
         };
         ExecuteError::new(code, message)
@@ -107,6 +108,8 @@ pub enum EvaluationError {
     NotAUuid,
     /// A computed TEXT or BLOB passed the arena's limits.
     TooLarge,
+    /// An `OVER`'s frame has more rows than fit in memory.
+    FrameTooLong,
 }
 
 impl fmt::Display for EvaluationError {
@@ -119,6 +122,9 @@ impl fmt::Display for EvaluationError {
                 "a duration isn't whole in its TIME's unit, as 1h isn't for a TIME(d): cast the \
                  TIME to a finer one, as in (time(s)) ts"
             ),
+            EvaluationError::FrameTooLong => {
+                write!(f, "a RANGE can't go back more than {MAX_ROWS} rows")
+            }
             EvaluationError::NoWidth => write!(f, "a bucket's width must be more than 0"),
             EvaluationError::TooLarge => write!(
                 f,
