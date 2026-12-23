@@ -5,8 +5,7 @@
 use super::arithmetic::emit_checked;
 use super::{Function, values_of};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, TimeUnit, Value};
 use language::functions::Signature;
@@ -46,10 +45,10 @@ macro_rules! parts {
             unsafe fn emit(&self,
                 row: &RowContext,
                 signature: &Signature,
-                arguments: &[Expr],
+                arguments: &[Argument],
             ) -> LLVMValueRef {
                 unsafe {
-                    let [t] = values_of(row, arguments);
+                    let [t] = values_of(arguments);
                     emit_part(row.ir, Part::$function, t, unit(signature))
                 }
             }
@@ -127,10 +126,10 @@ impl Function for Bucket {
         Ok(Value::Time { time: time - time % width, unit: *unit })
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let ir = row.ir;
         unsafe {
-            let [time, width] = values_of(row, arguments);
+            let [time, width] = values_of(arguments);
             // A width of 0 raises `DivisionByZero`; the row divides by 1 instead.
             let by_zero = ir.icmp(LLVMIntPredicate::LLVMIntEQ, width, ir.const_i64(0));
             row.errors.raise(ir, EvaluationError::DivisionByZero, by_zero);
@@ -158,11 +157,11 @@ impl Function for Cast {
         &self,
         row: &RowContext,
         signature: &Signature,
-        arguments: &[Expr],
+        arguments: &[Argument],
     ) -> LLVMValueRef {
         let (from, to) = (unit(signature), result_unit(signature));
         unsafe {
-            let [t] = values_of(row, arguments);
+            let [t] = values_of(arguments);
             if to >= from {
                 let factor = row.ir.const_i64(from.in_units_of(to));
                 let multiply = c"llvm.umul.with.overflow";
@@ -189,7 +188,7 @@ impl Function for Now {
         Ok(Value::Time { time: now / unit.nanoseconds(), unit })
     }
 
-    unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Argument]) -> LLVMValueRef {
         unreachable!("now() is computed before the loop (see `eval::fold`)")
     }
 }
@@ -218,7 +217,7 @@ impl Function for Date {
         Ok(Value::Time { time, unit })
     }
 
-    unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Argument]) -> LLVMValueRef {
         unreachable!("date takes a constant, so it's computed before the loop (see `eval::fold`)")
     }
 }

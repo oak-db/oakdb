@@ -5,8 +5,7 @@
 use super::number::Number;
 use super::{Errors, Function, values_of};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, Value};
 use language::functions::Signature;
@@ -40,10 +39,10 @@ impl<T: Number> Function for Cast<T> {
         &self,
         row: &RowContext,
         signature: &Signature,
-        arguments: &[Expr],
+        arguments: &[Argument],
     ) -> LLVMValueRef {
         unsafe {
-            let [value] = values_of(row, arguments);
+            let [value] = values_of(arguments);
             let from = signature.parameters[0].data_type;
             emit_cast(row.ir, row.errors, from, T::TYPE, value)
         }

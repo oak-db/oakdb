@@ -3,8 +3,7 @@
 
 use super::{Function, emit_binary, values_of};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::Value;
 use language::functions::Signature;
@@ -19,8 +18,8 @@ impl Function for And {
         Ok(Value::Bool(left && right))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
-        unsafe { emit_binary(row, arguments, Ir::and) }
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+        unsafe { emit_binary(row.ir, arguments, Ir::and) }
     }
 }
 
@@ -33,8 +32,8 @@ impl Function for Or {
         Ok(Value::Bool(left || right))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
-        unsafe { emit_binary(row, arguments, Ir::or) }
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
+        unsafe { emit_binary(row.ir, arguments, Ir::or) }
     }
 }
 
@@ -47,10 +46,10 @@ impl Function for Not {
         Ok(Value::Bool(!value))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let ir = row.ir;
         unsafe {
-            let [value] = values_of(row, arguments);
+            let [value] = values_of(arguments);
             ir.xor(value, ir.const_int(ir.i8, 1))
         }
     }

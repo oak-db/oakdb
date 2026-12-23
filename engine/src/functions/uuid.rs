@@ -2,8 +2,7 @@
 
 use super::Function;
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::row::Value;
 use language::functions::Signature;
 use llvm_sys::prelude::LLVMValueRef;
@@ -19,7 +18,7 @@ impl Function for Uuid {
         language::uuid::parse(written).map(Value::Uuid).ok_or(EvaluationError::NotAUuid)
     }
 
-    unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, _: &RowContext, _: &Signature, _: &[Argument]) -> LLVMValueRef {
         unreachable!("uuid takes a constant, so it's computed before the loop (see `eval::fold`)")
     }
 }

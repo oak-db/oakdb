@@ -8,8 +8,7 @@
 use super::number::{Number, numbers};
 use super::{Errors, Function, values_of};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
 use crate::row::{DataType, TimeUnit, Value};
 use language::functions::Signature;
@@ -27,7 +26,7 @@ impl<N: Number> Function for Add<N> {
         x.add(y).map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe { emit_arithmetic::<N>(row, arguments, Ir::fadd, ADD_WITH_OVERFLOW) }
     }
 }
@@ -41,7 +40,7 @@ impl<N: Number> Function for Subtract<N> {
         x.subtract(y).map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe { emit_arithmetic::<N>(row, arguments, Ir::fsub, SUBTRACT_WITH_OVERFLOW) }
     }
 }
@@ -55,7 +54,7 @@ impl<N: Number> Function for Multiply<N> {
         x.multiply(y).map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe { emit_arithmetic::<N>(row, arguments, Ir::fmul, MULTIPLY_WITH_OVERFLOW) }
     }
 }
@@ -69,10 +68,10 @@ impl<N: Number> Function for Divide<N> {
         x.divide(y).map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let (ir, errors, number_type) = (row.ir, row.errors, N::TYPE);
         unsafe {
-            let [left, right] = values_of(row, arguments);
+            let [left, right] = values_of(arguments);
             if number_type.is_float() {
                 return ir.fdiv(left, right);
             }
@@ -104,9 +103,9 @@ impl<N: Number> Function for Remainder<N> {
         x.remainder(y).map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe {
-            let [left, right] = values_of(row, arguments);
+            let [left, right] = values_of(arguments);
             emit_remainder(row.ir, row.errors, N::TYPE, left, right)
         }
     }
@@ -120,9 +119,9 @@ impl<N: Number> Function for Negate<N> {
         N::of(&arguments[0]).negate().map(N::value)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe {
-            let [value] = values_of(row, arguments);
+            let [value] = values_of(arguments);
             emit_negate(row.ir, row.errors, N::TYPE, value)
         }
     }
@@ -139,9 +138,9 @@ impl Function for Later {
         offset_time(*time, *unit, *offset, true)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe {
-            let [time, offset] = values_of(row, arguments);
+            let [time, offset] = values_of(arguments);
             emit_time_offset(row.ir, row.errors, true, time, offset)
         }
     }
@@ -158,9 +157,9 @@ impl Function for Earlier {
         offset_time(*time, *unit, *offset, false)
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe {
-            let [time, offset] = values_of(row, arguments);
+            let [time, offset] = values_of(arguments);
             emit_time_offset(row.ir, row.errors, false, time, offset)
         }
     }
@@ -179,9 +178,9 @@ impl Function for Difference {
         Ok(Value::I64(difference))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         unsafe {
-            let [left, right] = values_of(row, arguments);
+            let [left, right] = values_of(arguments);
             emit_time_difference(row.ir, row.errors, left, right)
         }
     }
@@ -213,13 +212,13 @@ const MULTIPLY_WITH_OVERFLOW: [&CStr; 2] = [c"llvm.smul.with.overflow", c"llvm.u
 /// sign, raising a result the type doesn't hold.
 unsafe fn emit_arithmetic<N: Number>(
     row: &RowContext,
-    arguments: &[Expr],
+    arguments: &[Argument],
     float: unsafe fn(&Ir, LLVMValueRef, LLVMValueRef) -> LLVMValueRef,
     [signed, unsigned]: [&CStr; 2],
 ) -> LLVMValueRef {
     let (ir, number_type) = (row.ir, N::TYPE);
     unsafe {
-        let [left, right] = values_of(row, arguments);
+        let [left, right] = values_of(arguments);
         if number_type.is_float() {
             return float(ir, left, right);
         }

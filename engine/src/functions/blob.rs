@@ -2,9 +2,7 @@
 
 use super::Function;
 use crate::error::EvaluationError;
-use crate::jit::Expr;
-use crate::jit::expr::Emit;
-use crate::jit::expr::RowContext;
+use crate::jit::expr::{Argument, RowContext};
 use crate::row::Value;
 use language::functions::Signature;
 use llvm_sys::prelude::LLVMValueRef;
@@ -19,8 +17,8 @@ impl Function for Length {
         Ok(Value::I64(len))
     }
 
-    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Expr]) -> LLVMValueRef {
+    unsafe fn emit(&self, row: &RowContext, _: &Signature, arguments: &[Argument]) -> LLVMValueRef {
         let [value] = arguments else { unreachable!("length of one value") };
-        unsafe { value.emit_string(row).1 }
+        unsafe { value.string(row.ir).1 }
     }
 }
