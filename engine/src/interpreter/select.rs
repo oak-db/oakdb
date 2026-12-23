@@ -12,7 +12,7 @@ use super::tables::Tables;
 use super::window::{Gathered, Lag, MAX_OFFSET, Source, Window};
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
-use crate::jit::layout::{Field, Layout, Place};
+use crate::jit::layout::{Field, Layout};
 use crate::jit::{self, CompiledQuery, Kept, Slot};
 use crate::row::{DataType, Value, ValueRef};
 use crate::storage::{ColumnRange, Key, Ranges, Scan};
@@ -445,7 +445,7 @@ impl Plan {
             let partition = &tables.key()[..select.lags[k].partition];
             let partition = partition.iter().map(|&c| gather.add(&column(c), functions)).collect();
             let value = gather.add(value, functions);
-            gather.lags.push(Lag { value, offset, partition });
+            gather.lag(Lag { value, offset, partition });
             sources[columns + k] = Source::Lag(k);
             sources[columns + lagged.len() + flags.len() + k] = Source::LagNull(k);
         }
@@ -519,10 +519,17 @@ impl Gather {
             _ => false,
         });
         let field = field_of(value, &self.fields, &self.types);
-        let computed = matches!(value, jit::Expr::Call { .. }) && field.place == Place::Referenced;
         values.push(value.clone());
-        self.gathered.push(Gathered { field, nullable, computed });
+        self.gathered.push(Gathered { field, nullable, shared: false });
         self.gathered.len() - 1
+    }
+
+    /// Adds `lag`, which reads some of the values gathered.
+    fn lag(&mut self, lag: Lag) {
+        for &i in lag.partition.iter().chain([&lag.value]) {
+            self.gathered[i].shared = true;
+        }
+        self.lags.push(lag);
     }
 
     /// What the parts need to gather with `query`, its own, compiled.
