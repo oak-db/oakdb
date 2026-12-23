@@ -1,18 +1,21 @@
 //! Checks a `SELECT`, and so an `EXPLAIN` of one.
 
 use super::expr::{
-    Table, constant, has_aggregate, no_aggregate, no_nested_aggregate, reads_rows, resolved,
-    uncovered,
+    Table, constant, has_aggregate, no_aggregate, no_nested_aggregate, no_window, reads_rows,
+    resolved, resolved_window, uncovered,
 };
 use super::join;
+use super::window::{self, Lag};
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
-use crate::syntax::{self, ExprKind, Name, OrderItem, Projection, Query, SelectItem};
+use crate::syntax::{self, ExprKind, Name, OrderItem, Projection, Query, SelectItem, WindowSpec};
 use crate::typed;
 
 /// A query's values, each column with its table (see `resolved`), and whether it's grouped.
 pub(crate) struct CheckedQuery<'t> {
     pub join: Option<typed::Join>,
+    /// Each `lag` call in its values, once.
+    pub lags: Vec<Lag<'t>>,
     /// With `*` as one item per column.
     pub items: Vec<SelectItem<'t>>,
     pub filter: Option<syntax::Expr<'t>>,
@@ -31,7 +34,15 @@ pub(crate) fn check<'t>(
     tables: &[Table<'_, 't>],
     functions: &Functions,
 ) -> Result<CheckedQuery<'t>, Error<'t>> {
-    let resolved = |expr: &syntax::Expr<'t>| resolved(expr, tables);
+    let mut windows: Vec<(Name, WindowSpec)> = Vec::with_capacity(query.windows.len());
+    for (name, spec) in &query.windows {
+        if windows.iter().any(|(other, _)| other == name) {
+            let message = format!("two windows are called '{}'", name.name);
+            return Err(Error::new(ErrorKind::Invalid, name.text, message));
+        }
+        windows.push((name.clone(), resolved_window(spec, tables)?));
+    }
+    let resolved = |expr: &syntax::Expr<'t>| resolved(expr, tables, &windows);
     let join = match (&query.join, tables) {
         (Some(join), [left, right]) => Some(join::check(join, *left, *right)?),
         _ => None,
@@ -71,7 +82,12 @@ pub(crate) fn check<'t>(
     let filter = query.filter.as_ref().map(resolved).transpose()?;
     if let Some(filter) = &filter {
         no_aggregate(filter, functions)?;
+        no_window(filter, "as the WHERE chooses the rows it reads")?;
     }
+
+    let values = items.iter().map(|item| &item.expr).chain(&group_by);
+    let values = values.chain(order_by.iter().map(|order| &order.expr));
+    let lags = window::lags(values, filter.as_ref(), tables[0], functions)?;
 
     // Grouped, it reads columns only through its `GROUP BY` values and aggregates.
     let grouped = !group_by.is_empty()
@@ -80,12 +96,14 @@ pub(crate) fn check<'t>(
     if grouped {
         let values = items.iter().map(|item| &item.expr);
         let mut values = values.chain(order_by.iter().map(|order| &order.expr));
-        if let Some(column) = values.find_map(|value| uncovered(value, &group_by, functions))
-            && let ExprKind::Column(name) = &column.kind
-        {
+        if let Some(read) = values.find_map(|value| uncovered(value, &group_by, functions)) {
+            let name = match &read.kind {
+                ExprKind::Column(name) => name.clone(),
+                _ => read.to_string(),
+            };
             return Err(Error::new(
                 ErrorKind::Invalid,
-                column.text,
+                read.text,
                 format!(
                     "'{name}' must be in the GROUP BY or inside an aggregate, as the SELECT is \
                      grouped"
@@ -97,7 +115,7 @@ pub(crate) fn check<'t>(
     if let Some(limit) = &query.limit {
         constant(limit, functions)?;
     }
-    Ok(CheckedQuery { join, items, filter, group_by, order_by, grouped })
+    Ok(CheckedQuery { join, lags, items, filter, group_by, order_by, grouped })
 }
 
 /// The items of `projection`, with `*` as one item per column of `tables`, but for those a `join`

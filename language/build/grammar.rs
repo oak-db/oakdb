@@ -14,7 +14,7 @@
 //!                        | ShowFunctionsStatement | DescribeFunctionStatement
 //!                        | CreateFunctionStatement
 //!
-//! SelectStatement      ::= SELECT Projection FROM TableReference JoinClause WhereClause GroupByClause OrderByClause LimitClause ;
+//! SelectStatement      ::= SELECT Projection FROM TableReference JoinClause WhereClause GroupByClause WindowClause OrderByClause LimitClause ;
 //! ExplainStatement     ::= EXPLAIN [ ANALYZE ] SelectStatement
 //! Projection           ::= * | SelectList
 //! SelectList           ::= SelectItem | SelectList , SelectItem
@@ -24,6 +24,11 @@
 //! JoinClause           ::= [ ASOF [ LEFT ] JOIN TableReference ON Expr ]
 //! WhereClause          ::= [ WHERE Expr ]
 //! GroupByClause        ::= [ GROUP BY ExprList ]
+//! WindowClause         ::= [ WINDOW NamedWindowList ]
+//! NamedWindowList      ::= NamedWindow | NamedWindowList , NamedWindow
+//! NamedWindow          ::= Identifier AS ( WindowSpec )
+//! WindowSpec           ::= PartitionByClause OrderByClause
+//! PartitionByClause    ::= [ PARTITION BY ExprList ]
 //! OrderByClause        ::= [ ORDER BY OrderList ]
 //! LimitClause          ::= [ LIMIT Expr ]
 //! OrderList            ::= OrderItem | OrderList , OrderItem
@@ -107,6 +112,7 @@
 //!                        | HexLiteral | StringLiteral | TRUE | FALSE | NULL
 //!                        | Identifier                    -- a column
 //!                        | FunctionName ( Arguments )    -- a function
+//!                        | FunctionName ( Arguments ) OVER Window
 //!                        | FunctionName :: < TypeList > ( Arguments )
 //!                                                        -- a function, of these types
 //!                        | ( Expr )
@@ -115,6 +121,7 @@
 //!                        | Identifier . Identifier ( Arguments )   -- aggregate of LEFT or RIGHT
 //! TypeList             ::= DataType | TypeList , DataType
 //! Arguments            ::= [ ExprList ]
+//! Window               ::= Identifier | ( WindowSpec )
 //!
 //! DecimalLiteral       ::= [0-9]+
 //! FloatLiteral         ::= [0-9]+\.[0-9]+
@@ -125,7 +132,7 @@
 //! Word                 ::= [a-zA-Z_][a-zA-Z0-9_]*
 //! Identifier           ::= Word
 //!                        | D | H | M | S | MS | US | NS
-//!                        | ASOF | JOIN | ON | KEY | INLINE | NULLABLE | ASC | DESC | IS
+//!                        | ASOF | JOIN | ON | WINDOW | PARTITION | OVER | KEY | INLINE | NULLABLE | ASC | DESC | IS
 //!                        | CODEC | DELTA | ZIGZAG | XOR | BYTE_SPLIT | RLE | BITPACK | DICTIONARY
 //!                        | COMPRESS | NONE | LZ4 | ZSTD | DEFAULT
 //!                        | FUNCTION | AGGREGATE | FUNCTIONS | CONST
@@ -190,6 +197,7 @@ pub(super) fn productions() -> Vec<Production> {
                 NT(JoinClause),
                 NT(WhereClause),
                 NT(GroupByClause),
+                NT(WindowClause),
                 NT(OrderByClause),
                 NT(LimitClause),
                 T(Semicolon),
@@ -212,6 +220,14 @@ pub(super) fn productions() -> Vec<Production> {
         rule(WhereClause, [T(Where), NT(Expr)]),
         rule(GroupByClause, []),
         rule(GroupByClause, [T(Group), T(By), NT(ExprList)]),
+        rule(WindowClause, []),
+        rule(WindowClause, [T(Token::Window), NT(NamedWindowList)]),
+        rule(NamedWindowList, [NT(NamedWindow)]),
+        rule(NamedWindowList, [NT(NamedWindowList), T(Comma), NT(NamedWindow)]),
+        rule(NamedWindow, [NT(Identifier), T(As), T(LParen), NT(WindowSpec), T(RParen)]),
+        rule(WindowSpec, [NT(PartitionByClause), NT(OrderByClause)]),
+        rule(PartitionByClause, []),
+        rule(PartitionByClause, [T(Partition), T(By), NT(ExprList)]),
         rule(OrderByClause, []),
         rule(OrderByClause, [T(Order), T(By), NT(OrderList)]),
         rule(LimitClause, []),
@@ -472,6 +488,17 @@ pub(super) fn productions() -> Vec<Production> {
             Factor,
             [
                 NT(FunctionName),
+                T(LParen),
+                NT(Arguments),
+                T(RParen),
+                T(Over),
+                NT(NonTerminal::Window),
+            ],
+        ),
+        rule(
+            Factor,
+            [
+                NT(FunctionName),
                 T(ColonColon),
                 T(Less),
                 NT(TypeList),
@@ -489,6 +516,8 @@ pub(super) fn productions() -> Vec<Production> {
         rule(TypeList, [NT(TypeList), T(Comma), NT(DataType)]),
         rule(Arguments, []),
         rule(Arguments, [NT(ExprList)]),
+        rule(NonTerminal::Window, [NT(Identifier)]),
+        rule(NonTerminal::Window, [T(LParen), NT(WindowSpec), T(RParen)]),
         rule(Identifier, [T(Word)]),
     ];
     // And an `Identifier` of each keyword that can be a name.

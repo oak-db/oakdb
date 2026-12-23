@@ -12,7 +12,7 @@
 
 use super::{MergedScan, Next, PART_ROWS, Part, Pointers, Reading, Reads, Run, first_not};
 use crate::jit::Batch;
-use crate::jit::layout::{self, Field, Layout, Place};
+use crate::jit::layout::{self, Field, Layout};
 use crate::row::{DataType, Value, ValueRef};
 use crate::storage::block::KeyRef;
 use crate::storage::{Storage, TableStore};
@@ -331,7 +331,7 @@ impl Matches {
         for (f, &c) in join.right.iter().enumerate().filter(|&(_, &c)| needed[c]) {
             // A flag, after the columns, is true for no match.
             let is_flag = c >= join.null_flags.len();
-            let none = if is_flag { vec![1] } else { no_value(join.fields[c]) };
+            let none = if is_flag { vec![1] } else { layout::no_value(join.fields[c]) };
             for row in &*found {
                 let value = row.map(|(r, row)| latest.runs[r].block.field(row, f));
                 let value = value.map(|value| value.expect("the fields needed are read"));
@@ -356,13 +356,4 @@ impl Matches {
     pub(super) fn batch(&self) -> Batch<'_> {
         Batch::Columns { pointers: &self.pointers.0, len: self.found.len() }
     }
-}
-
-/// What `field` holds where it has no value: zeroes, or an empty string.
-fn no_value(field: Field) -> Vec<u8> {
-    let mut bytes = vec![0; layout::field_size(field)];
-    if field.place == Place::Referenced {
-        layout::write(&Value::Text(String::new()), field, &mut bytes);
-    }
-    bytes
 }

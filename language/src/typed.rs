@@ -59,6 +59,9 @@ pub struct Select {
     pub table: String,
     /// Its columns come after `table`'s: with `n` there, its `i`-th is `Column(n + i)`.
     pub join: Option<Join>,
+    /// The values its `lag` calls give, which come after every table's columns, as columns of their
+    /// own.
+    pub lags: Vec<Lag>,
     /// The `WHERE`'s test, of a row.
     pub filter: Option<Expr<ValueInput>>,
     /// The `GROUP BY`'s values, of a row, if its rows are grouped; none for a `SELECT` of
@@ -84,6 +87,17 @@ pub struct Join {
     pub strict: bool,
     /// Whether a row with none before it stays, with `NULL`s.
     pub left: bool,
+}
+
+/// `lag(argument, offset)`: its value `offset` rows before each row, of those the `WHERE` lets through
+/// and in the order of the `SELECT`'s table. `NULL` if there's no such row in the row's partition.
+#[derive(Debug)]
+pub struct Lag {
+    pub argument: Expr<ValueInput>,
+    /// A `U64`; one row if it's left out.
+    pub offset: Option<WrittenExpr>,
+    /// Rows with the same first `partition` columns of the table's key are of the same partition.
+    pub partition: usize,
 }
 
 /// A column of a `SELECT`'s result.

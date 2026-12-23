@@ -20,6 +20,7 @@ mod orc;
 mod query;
 mod rows;
 
+pub use expr::column_type;
 pub use groups::{AggregateQuery, Aggregates};
 pub use orc::Batch;
 

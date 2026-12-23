@@ -8,7 +8,9 @@ use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
 use crate::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage};
 use crate::symbols::{NonTerminal, Token};
-use crate::syntax::{self, Declaration, Join, Name, Projection, Query, SelectItem, TableReference};
+use crate::syntax::{
+    self, Declaration, Join, Name, Projection, Query, SelectItem, TableReference, WindowSpec,
+};
 use crate::tokenizer::LocatedToken;
 use crate::types::{DataType, TimeUnit};
 use expr::{build_expr, build_expr_list};
@@ -78,10 +80,21 @@ fn build_statement<'t>(tree: &SyntaxTree<'t>) -> Result<syntax::Statement<'t>, E
 }
 
 /// `SelectStatement ::= SELECT Projection FROM TableReference`
-/// `                    JoinClause WhereClause GroupByClause OrderByClause LimitClause ;`
+/// `                    JoinClause WhereClause GroupByClause WindowClause OrderByClause LimitClause ;`
 fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
-    let [_select, projection, _from, table, join, filter, group_by, order_by, limit, _semicolon] =
-        children(node, NonTerminal::SelectStatement)
+    let [
+        _select,
+        projection,
+        _from,
+        table,
+        join,
+        filter,
+        group_by,
+        windows,
+        order_by,
+        limit,
+        _semicolon,
+    ] = children(node, NonTerminal::SelectStatement)
     else {
         malformed(NonTerminal::SelectStatement);
     };
@@ -92,10 +105,11 @@ fn build_select<'t>(node: &SyntaxTree<'t>) -> Result<Query<'t>, Error<'t>> {
         filter: optional(filter, NonTerminal::WhereClause, build_expr)?,
         group_by: optional(group_by, NonTerminal::GroupByClause, build_expr_list)?
             .unwrap_or_default(),
-        order_by: optional(order_by, NonTerminal::OrderByClause, |items| {
-            list(items, NonTerminal::OrderList, build_order_item)
+        windows: optional(windows, NonTerminal::WindowClause, |windows| {
+            list(windows, NonTerminal::NamedWindowList, build_named_window)
         })?
         .unwrap_or_default(),
+        order_by: build_order_by(order_by)?,
         limit: optional(limit, NonTerminal::LimitClause, build_expr)?,
     })
 }
@@ -140,6 +154,41 @@ fn build_select_item<'t>(node: &SyntaxTree<'t>) -> Result<SelectItem<'t>, Error<
         _ => malformed(NonTerminal::SelectItem),
     };
     Ok(SelectItem { expr: build_expr(expr)?, alias })
+}
+
+/// `NamedWindow ::= Identifier AS ( WindowSpec )`
+fn build_named_window<'t>(node: &SyntaxTree<'t>) -> Result<(Name<'t>, WindowSpec<'t>), Error<'t>> {
+    let [name, _as, lparen, spec, rparen] = children(node, NonTerminal::NamedWindow) else {
+        malformed(NonTerminal::NamedWindow);
+    };
+    Ok((identifier(name), build_window_spec(lparen, spec, rparen)?))
+}
+
+/// `WindowSpec ::= PartitionByClause OrderByClause`, in its parentheses.
+fn build_window_spec<'t>(
+    lparen: &SyntaxTree<'t>,
+    spec: &SyntaxTree<'t>,
+    rparen: &SyntaxTree<'t>,
+) -> Result<WindowSpec<'t>, Error<'t>> {
+    let ([partition_by, order_by], SyntaxTree::Leaf(lparen), SyntaxTree::Leaf(rparen)) =
+        (children(spec, NonTerminal::WindowSpec), lparen, rparen)
+    else {
+        malformed(NonTerminal::WindowSpec);
+    };
+    Ok(WindowSpec {
+        partition_by: optional(partition_by, NonTerminal::PartitionByClause, build_expr_list)?
+            .unwrap_or_default(),
+        order_by: build_order_by(order_by)?,
+        text: lparen.text.to(rparen.text),
+    })
+}
+
+/// `OrderByClause ::= [ ORDER BY OrderList ]`
+fn build_order_by<'t>(node: &SyntaxTree<'t>) -> Result<Vec<syntax::OrderItem<'t>>, Error<'t>> {
+    let items = optional(node, NonTerminal::OrderByClause, |items| {
+        list(items, NonTerminal::OrderList, build_order_item)
+    })?;
+    Ok(items.unwrap_or_default())
 }
 
 /// `OrderItem ::= Expr [ ASC | DESC ]`

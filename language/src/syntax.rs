@@ -92,6 +92,8 @@ pub struct Query<'t> {
     pub projection: Projection<'t>,
     pub filter: Option<Expr<'t>>,
     pub group_by: Vec<Expr<'t>>,
+    /// Those its `WINDOW` names.
+    pub windows: Vec<(Name<'t>, WindowSpec<'t>)>,
     pub order_by: Vec<OrderItem<'t>>,
     pub limit: Option<Expr<'t>>,
 }
@@ -134,8 +136,40 @@ pub struct SelectItem<'t> {
     pub alias: Option<Name<'t>>,
 }
 
-/// A value an `ORDER BY` sorts by.
+/// The rows a function with an `OVER` reads, around each row: those with the same `partition_by`, in
+/// this order.
 #[derive(Debug, Clone)]
+pub struct WindowSpec<'t> {
+    pub partition_by: Vec<Expr<'t>>,
+    pub order_by: Vec<OrderItem<'t>>,
+    pub text: Text<'t>,
+}
+
+/// Equal if they say the same: where they're written doesn't count.
+impl PartialEq for WindowSpec<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.partition_by == other.partition_by && self.order_by == other.order_by
+    }
+}
+
+/// A call with an `OVER`, as `lag(price) OVER w`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Over<'t> {
+    /// Lowercased.
+    pub function: String,
+    pub arguments: Vec<Expr<'t>>,
+    pub window: Window<'t>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Window<'t> {
+    /// One that the `SELECT`'s `WINDOW` names.
+    Named(Name<'t>),
+    Spec(WindowSpec<'t>),
+}
+
+/// A value an `ORDER BY` sorts by.
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem<'t> {
     pub expr: Expr<'t>,
     pub descending: bool,
@@ -173,6 +207,7 @@ pub enum ExprKind<'t> {
         types: Vec<DataType>,
         arguments: Vec<Expr<'t>>,
     },
+    Over(Box<Over<'t>>),
     /// `t.price`, a table's column, or in a `MERGE`, an aggregate of one side: `LEFT.avg`, or
     /// `RIGHT.count()`. `value` is a `Column` or a `Call`.
     Qualified {
@@ -210,10 +245,11 @@ impl<'t> Expr<'t> {
         })
     }
 
-    /// A call's arguments, or a qualified value; none for anything else.
+    /// A call's arguments, `OVER` or not, or a qualified value; none for anything else.
     pub(crate) fn operands(&self) -> &[Expr<'t>] {
         match &self.kind {
             ExprKind::Call { arguments, .. } => arguments,
+            ExprKind::Over(over) => &over.arguments,
             ExprKind::Qualified { value, .. } => std::slice::from_ref(value),
             _ => &[],
         }
@@ -231,6 +267,13 @@ impl fmt::Display for Expr<'_> {
 pub struct Name<'t> {
     pub name: String,
     pub text: Text<'t>,
+}
+
+/// Equal if they're the same name: where they're written doesn't count.
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
 }
 
 /// A function's declaration.

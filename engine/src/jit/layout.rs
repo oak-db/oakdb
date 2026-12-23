@@ -165,6 +165,51 @@ fn write_reference(value: &[u8], bytes: &mut [u8]) {
     bytes[REFERENCE_LEN..REFERENCE_SIZE].copy_from_slice(&value.len().to_le_bytes());
 }
 
+/// What `field` holds where it has no value: zeroes, or an empty string.
+#[must_use]
+pub fn no_value(field: Field) -> Vec<u8> {
+    let mut bytes = vec![0; field_size(field)];
+    if field.place == Place::Referenced {
+        write_reference(&[], &mut bytes);
+    }
+    bytes
+}
+
+/// Copies the text that `fields`, an array of referenced fields, point to, and points them at the
+/// copy, which it returns.
+///
+/// # Safety
+/// They must point at bytes that are still alive.
+#[must_use]
+pub unsafe fn copy_strings(fields: &mut [u8]) -> Box<[u8]> {
+    /// The bytes that `field` points to.
+    unsafe fn text(field: &[u8]) -> &[u8] {
+        // A `NULL`'s may point nowhere.
+        if field[REFERENCE_POINTER..REFERENCE_LEN] == [0; REFERENCE_LEN] {
+            return &[];
+        }
+        // SAFETY: the caller vouches for them.
+        match unsafe { read_ref(Field::of(DataType::Blob), field) } {
+            ValueRef::Blob(bytes) => bytes,
+            _ => unreachable!("read as a BLOB"),
+        }
+    }
+    let mut copy = Vec::new();
+    for field in fields.chunks(REFERENCE_SIZE) {
+        // SAFETY: the caller vouches for the bytes.
+        copy.extend_from_slice(unsafe { text(field) });
+    }
+    let copy = copy.into_boxed_slice();
+    let mut rest = &*copy;
+    for field in fields.chunks_mut(REFERENCE_SIZE) {
+        // SAFETY: as above.
+        let (copied, after) = rest.split_at(unsafe { text(field) }.len());
+        write_reference(copied, field);
+        rest = after;
+    }
+    copy
+}
+
 /// The value of `field` at the start of `bytes`, as `write` put it there, borrowing a string's
 /// text rather than copying it.
 ///

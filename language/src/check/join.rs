@@ -2,8 +2,7 @@
 
 use super::expr::{Table, resolved};
 use crate::error::{Error, ErrorKind};
-use crate::schema::TableSchema;
-use crate::syntax::{self, ExprKind, Join};
+use crate::syntax::{ExprKind, Join};
 use crate::typed;
 
 /// Checks `join`, of `right` to `left`.
@@ -27,7 +26,7 @@ pub(super) fn check<'t>(
 
     // The columns that must be equal, then the ones that say which rows are before.
     let (mut equal, mut before) = (Vec::new(), Vec::new());
-    let mut parts = vec![resolved(&join.on, &[left, right])?];
+    let mut parts = vec![resolved(&join.on, &[left, right], &[])?];
     while let Some(part) = parts.pop() {
         let ExprKind::Call { function, arguments, .. } = &part.kind else {
             return error(part.text, format!("{part}: an ON compares {a}'s columns with {b}'s"));
@@ -39,7 +38,7 @@ pub(super) fn check<'t>(
         let columns = match &arguments[..] {
             [first, second] => {
                 let columns =
-                    |of_left, of_right| Some((column(of_left, left)?, column(of_right, right)?));
+                    |of_left, of_right| Some((left.column(of_left)?, right.column(of_right)?));
                 let straight = columns(first, second).map(|(l, r)| (l, r, false));
                 straight.or_else(|| columns(second, first).map(|(l, r)| (l, r, true)))
             }
@@ -86,28 +85,11 @@ pub(super) fn check<'t>(
             "{}: it must compare the first columns of both keys, the one with >= or > last, but \
              {a}'s key is {} and {b}'s is {}",
             join.on,
-            key(left.schema),
-            key(right.schema)
+            left.key(),
+            right.key()
         );
         return error(join.on.text, message);
     }
     let table = right.reference.name.name.clone();
     Ok(typed::Join { table, equal: count, strict, left: join.left })
-}
-
-/// The index of the column of `table` that `expr`, resolved, is, if it's one.
-fn column(expr: &syntax::Expr, table: Table) -> Option<usize> {
-    let ExprKind::Qualified { qualifier, value } = &expr.kind else { return None };
-    let ExprKind::Column(name) = &value.kind else { return None };
-    if qualifier != table.reference.called() {
-        return None;
-    }
-    table.schema.columns().iter().position(|column| column.name == *name)
-}
-
-/// A table's key, as a `CREATE TABLE` writes it.
-fn key(schema: &TableSchema) -> String {
-    let names: Vec<&str> =
-        schema.key().iter().map(|&c| schema.columns()[c].name.as_str()).collect();
-    format!("({})", names.join(", "))
 }

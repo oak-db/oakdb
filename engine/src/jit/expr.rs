@@ -337,7 +337,8 @@ pub(super) fn value_types(exprs: &[Expr], column_types: &[DataType]) -> Vec<Data
 }
 
 /// The type of `expr`, a row's value, of columns of `types`.
-pub(super) fn column_type(expr: &Expr, types: &[DataType]) -> DataType {
+#[must_use]
+pub fn column_type(expr: &Expr, types: &[DataType]) -> DataType {
     match expr {
         Expr::Constant(value) => value.data_type(),
         Expr::Null(data_type) => *data_type,
