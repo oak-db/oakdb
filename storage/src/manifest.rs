@@ -9,7 +9,7 @@ use language::schema::{Codecs, Compression, Storage, TableSchema};
 use std::io;
 
 /// The manifest version this engine writes, and the only one it reads.
-const CURRENT_MANIFEST_VERSION: u32 = 10;
+const CURRENT_MANIFEST_VERSION: u32 = 11;
 
 /// The manifest's record of one sstable.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,8 +25,6 @@ pub struct SSTableEntry {
     pub last_key: Bound,
     /// Each column's least and greatest value (see `min_max`).
     pub min_max: Vec<Option<MinMax>>,
-    /// When it was flushed.
-    pub created_at_unix_ms: u128,
     /// Each column's codecs: the table's when it was flushed.
     pub codecs: Vec<Codecs>,
     /// Its sections, in the file's order: as many as its format has.
@@ -69,13 +67,12 @@ impl SSTableEntry {
     }
 }
 
-/// The bytes of a manifest of a table of `schema` and its `sstables`: its version, its storage, its
-/// compression, its columns, which ones make the key, then its sstables, each with its first and
-/// last keys, its columns' min and max, its codecs and its sections.
+/// The bytes of a manifest of a table of `schema` and its `sstables`: its version and checksum,
+/// its storage, its compression, its columns, which ones make the key, then its sstables, each with
+/// its first and last keys, its columns' min and max, its codecs and its sections.
 #[must_use]
 pub fn write(schema: &TableSchema, sstables: &[SSTableEntry]) -> Vec<u8> {
     let mut writer = Writer::default();
-    writer.u32(CURRENT_MANIFEST_VERSION);
     writer.u8(match schema.storage() {
         Storage::Tabular => 0,
         Storage::Columnar => 1,
@@ -99,7 +96,6 @@ pub fn write(schema: &TableSchema, sstables: &[SSTableEntry]) -> Vec<u8> {
         for min_max in &sstable.min_max {
             min_max::write(min_max.as_ref(), &mut writer);
         }
-        writer.u128(sstable.created_at_unix_ms);
         for codecs in &sstable.codecs {
             writer.codecs(codecs);
         }
@@ -112,16 +108,15 @@ pub fn write(schema: &TableSchema, sstables: &[SSTableEntry]) -> Vec<u8> {
             writer.u64(section.checksum);
         }
     }
-    writer.bytes
+    writer.into_file(CURRENT_MANIFEST_VERSION)
 }
 
 /// The schema and sstables of a manifest of `bytes`, as `write` wrote them.
 ///
 /// # Errors
-/// `InvalidData` if it's of a version this engine doesn't read, or isn't a manifest.
+/// `InvalidData` if it's of a version this engine doesn't read, or is damaged.
 pub fn read(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
-    let mut reader = Reader::new("manifest", bytes);
-    reader.version(CURRENT_MANIFEST_VERSION)?;
+    let mut reader = Reader::of_file("manifest", bytes, CURRENT_MANIFEST_VERSION)?;
     let storage = match reader.u8()? {
         0 => Storage::Tabular,
         1 => Storage::Columnar,
@@ -157,7 +152,6 @@ pub fn read(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)> {
                     .iter()
                     .map(|&data_type| min_max::read(&mut reader, data_type))
                     .collect::<io::Result<_>>()?,
-                created_at_unix_ms: reader.u128()?,
                 codecs: types.iter().map(|_| reader.codecs()).collect::<io::Result<_>>()?,
                 sections: (0..reader.len()?)
                     .map(|_| {
