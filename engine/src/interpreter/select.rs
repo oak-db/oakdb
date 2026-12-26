@@ -5,21 +5,22 @@ use super::eval::{self, Inputs};
 use super::group;
 use super::order::Sorter;
 use super::output::{self, Batches, MAX_RESULT_BYTES, ResultStream};
-use super::parts::{Output, Parts, Query};
+use super::parts::{self, Parts};
 use super::profile::{self, Profile};
 use super::ranges;
 use super::tables::Tables;
 use super::window::{Frame, Gathered, Lag, MAX_ROWS, Rolling, Source, Window};
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
-use crate::jit::layout::{Field, Layout};
-use crate::jit::{self, CompiledQuery, Kept, Rolled, Slot};
+use crate::jit::layout::{Field, Layout, RowFields};
+use crate::jit::{self, AggregateQuery, Kept, Rolled, RollingQuery, RowQuery, Slot};
 use crate::row::{DataType, Value, ValueRef};
 use crate::storage::{ColumnRange, Key, Ranges, Scan};
 use api::engine::v1::{self as proto, ErrorCode};
 use language::functions::Functions;
 use language::typed::{self, ValueInput, WindowFunction};
 use proto::StatementResult;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -82,9 +83,8 @@ pub(super) fn explain(
     let plan = Plan::new(&tables, select, &context.functions)?;
     // As in `RowScan::start`, off the async worker.
     let assembly = tokio::task::block_in_place(|| {
-        let mut queries = plan.window_queries(&context.functions, tables.layout());
-        queries.push(plan.query(&context.functions, tables.layout()));
-        let assembly = queries.iter().map(jit::assembly).collect::<Result<Vec<_>, _>>()?;
+        let queries = plan.queries(&context.functions, tables.layout());
+        let assembly = queries.iter().map(jit::Query::assembly).collect::<Result<Vec<_>, _>>()?;
         Ok(assembly.join("\n"))
     });
     assembly.map_err(|cause: String| ExecuteError::internal("compile", cause))
@@ -148,13 +148,12 @@ impl RowScan {
         let mut profile = Profile::default();
         let tables = Tables::of(select, context);
         let plan = Plan::new(&tables, select, &context.functions)?;
-        let query = plan.query(&context.functions, tables.layout());
-        let of_window = plan.window_queries(&context.functions, tables.layout());
+        let (functions, input) = (&context.functions, tables.layout());
 
         // Started first, so its first sstables are read while the query compiles.
         let starting = Instant::now();
         let scan = tables
-            .scan(&of_window.first().unwrap_or(&query).reads(), &plan.ranges)
+            .scan(&plan.queries(functions, input)[0].reads(), &plan.ranges)
             .await
             .map_err(|e| ExecuteError::internal("select", e))?;
         profile.start = starting.elapsed();
@@ -162,38 +161,29 @@ impl RowScan {
         let compiling = Instant::now();
         // Compiling takes milliseconds of CPU, which would hold up the other requests on this async
         // worker.
-        let (query, of_window) = tokio::task::block_in_place(|| {
+        let (query, window) = tokio::task::block_in_place(|| {
             std::thread::scope(|threads| {
-                let of_window: Vec<_> =
-                    of_window.iter().map(|query| threads.spawn(|| jit::compile(query))).collect();
-                let query = jit::compile(&query);
-                let of_window = of_window
-                    .into_iter()
-                    .map(|query| query.join().expect("compiling doesn't panic"))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((query?, of_window))
+                let window = plan
+                    .gather
+                    .as_ref()
+                    .map(|gather| threads.spawn(|| gather.compile(&plan.bodies, functions, input)));
+                let query = plan.compile(functions, input)?;
+                let window = window.map(|window| window.join().expect("compiling doesn't panic"));
+                Ok((query, window.transpose()?))
             })
         })
         .map_err(|cause: String| ExecuteError::internal("compile", cause))?;
         profile.compile = compiling.elapsed();
 
-        let query = match query {
-            CompiledQuery::Rows(query) => Query::Rows {
-                query,
-                columns: plan.columns.clone(),
-                descending: plan.descending.clone(),
-                limit: plan.limit,
-            },
-            CompiledQuery::Aggregates(query) => Query::Aggregates(query),
-            CompiledQuery::Rolling(_) => unreachable!("only a window's query is one"),
-        };
-        let window = plan.gather.map(|gather| gather.window(of_window));
         let sorter = (!plan.descending.is_empty())
             .then(|| Sorter::new(plan.descending, plan.limit, &plan.columns));
         Ok(RowScan {
             scan,
             parts: Parts::new(query, window),
-            summary: plan.summary,
+            summary: match plan.output {
+                Output::Rows(_) => None,
+                Output::Aggregates { summary, .. } => Some(summary),
+            },
             bodies: plan.bodies,
             sink: Sink { sorter, remaining: plan.limit },
             columns: plan.columns,
@@ -218,9 +208,9 @@ impl RowScan {
     fn finish(&mut self, batches: &mut Batches) -> Result<(), ExecuteError> {
         let finishing = Instant::now();
         match self.parts.finish() {
-            Output::Rows { .. } => {}
-            Output::Sorted { sorter, .. } => push_sorted(sorter, batches),
-            Output::Aggregates(aggregates) => {
+            parts::Output::Rows { .. } => {}
+            parts::Output::Sorted { sorter, .. } => push_sorted(sorter, batches),
+            parts::Output::Aggregates(aggregates) => {
                 let summary = self.summary.as_ref().expect("aggregates have a summary");
                 for finished in aggregates.finish() {
                     if !self.sink.takes_more() {
@@ -262,21 +252,15 @@ fn push_group(
 
 /// A `SELECT` resolved against its tables, ready to compile.
 struct Plan {
-    /// The types of its tables' columns, then of its calls with an `OVER`.
-    types: Vec<DataType>,
-    /// The fields of a row of theirs.
-    fields: Vec<Field>,
-    /// Which of them is each column's flag.
-    null_flags: Vec<Option<usize>>,
+    /// Those of a row of its tables, whose columns the values of its calls with an `OVER` come after.
+    fields: RowFields,
     filter: Option<jit::Expr>,
     /// For a call with an `OVER`, what's read of the tables instead: then the query reads that, and has no
     /// `filter` of its own.
     gather: Option<Gather>,
     /// What the `WHERE` can let through, which is all the scan reads.
     ranges: Ranges,
-    output: jit::Output,
-    /// For aggregates, the row to compute from them.
-    summary: Option<Summary>,
+    output: Output,
     /// The bodies of the functions its values call that have one.
     bodies: Bodies,
     /// Whether each `ORDER BY` value sorts largest first; empty without one, or if the scan's
@@ -286,6 +270,15 @@ struct Plan {
     columns: Vec<output::ResultColumn>,
     /// The most rows the result may have.
     limit: usize,
+}
+
+/// What a `Plan`'s query outputs.
+enum Output {
+    /// These values of each row.
+    Rows(Vec<jit::Expr>),
+    /// What `slots` come to for each group of rows with the same `keys`, or for all of them without
+    /// keys. `summary` is the result's row to compute from them.
+    Aggregates { keys: Vec<jit::Expr>, slots: Vec<Slot>, summary: Summary },
 }
 
 impl Plan {
@@ -299,9 +292,11 @@ impl Plan {
         let written = select.items.iter().map(|item| (&item.value, item.name.as_str()));
         let written = written.chain(select.order_by.iter().map(|order| (&order.value, "ORDER BY")));
         let grouped = select.group_by.is_some();
-        let null_flags =
-            with_windows(&tables.null_flags(), select.windows.len(), tables.fields().len());
-        let nullable = null_flags.iter().map(Option::is_some);
+        let fields = tables.fields();
+        // A call with an `OVER` can always be `NULL`.
+        let nullable = (0..fields.columns().len())
+            .map(|c| fields.is_nullable(c))
+            .chain(select.windows.iter().map(|_| true));
         let mut slots = group::Slots::new(functions, nullable.collect());
         let mut planned = Vec::with_capacity(select.items.len() + select.order_by.len());
         for (value, name) in written {
@@ -335,7 +330,7 @@ impl Plan {
 
         let filter =
             filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
-        let types = tables.types();
+        let types: Vec<DataType> = fields.columns().iter().map(|field| field.data_type).collect();
         let ranges = ranges::extract(filter.as_ref(), tables.key(), &types);
         let mut descending: Vec<bool> =
             select.order_by.iter().map(|order| order.descending).collect();
@@ -344,19 +339,14 @@ impl Plan {
             descending.clear();
         }
 
-        let (output, summary) = if grouped {
+        let output = if grouped {
             let slots = slots.iter().map(|slot| compiled_slot(slot, &bodies));
             let slots = slots.collect::<Result<_, _>>()?;
-            let output = if keys.is_empty() {
-                jit::Output::OneGroup(slots)
-            } else {
-                let folded = keys.iter().map(|key| eval::fold(key, "GROUP BY", &bodies));
-                jit::Output::Groups { keys: folded.collect::<Result<_, _>>()?, slots }
-            };
-            let keys = keys.len();
-            (output, Some(Summary { values, conditions, visible: columns.len(), keys }))
+            let keys = fold_all(&keys, "GROUP BY", &bodies)?;
+            let summary = Summary { values, conditions, visible: columns.len(), keys: keys.len() };
+            Output::Aggregates { keys, slots, summary }
         } else {
-            (jit::Output::Rows(values), None)
+            Output::Rows(values)
         };
         let limit = match &limit {
             Some((rows, written)) => row_count(rows, written, "a LIMIT", &bodies)?,
@@ -365,14 +355,11 @@ impl Plan {
         // Clients ask for no rows to learn a table's columns, which shouldn't read any sstable.
         let ranges = if limit == 0 { Ranges::empty(types.len()) } else { ranges };
         let mut plan = Plan {
-            fields: tables.fields(),
-            null_flags,
-            types,
+            fields,
             filter,
             gather: None,
             ranges,
             output,
-            summary,
             bodies,
             descending,
             columns,
@@ -392,23 +379,18 @@ impl Plan {
         select: &typed::Select,
         functions: &Functions,
     ) -> Result<(), ExecuteError> {
-        let (columns, calls) = (self.types.len(), select.windows.len());
+        let columns = self.fields.columns().len();
         let mut gather = Gather {
-            read: Columns {
-                types: self.types.clone(),
-                fields: self.fields.clone(),
-                null_flags: tables.null_flags(),
-            },
+            read: self.fields.clone(),
             filter: self.filter.take(),
-            output: jit::Output::Rows(Vec::new()),
-            values: Columns::default(),
+            values: Vec::new(),
+            fields: RowFields::default(),
             gathered: Vec::new(),
             sources: Vec::new(),
             lags: Vec::new(),
             rollings: Vec::new(),
         };
-        // In the order `with_windows` says: columns, calls, the columns' flags, then the calls'.
-        let mut of_calls = Vec::with_capacity(calls);
+        let mut of_calls = Vec::with_capacity(select.windows.len());
         for call in &select.windows {
             let partition = &tables.key()[..call.partition];
             let partition =
@@ -454,25 +436,22 @@ impl Plan {
             });
         }
 
-        let mut flags = self.fields.split_off(columns);
-        for (field, ..) in &of_calls {
-            self.types.push(field.data_type);
-            self.fields.push(*field);
-            flags.push(Field::of(DataType::Bool));
-        }
-        self.fields.extend(flags);
-        gather.sources = vec![Source::Unread; self.fields.len()];
+        self.fields = with_calls(
+            &self.fields,
+            &of_calls.iter().map(|&(field, ..)| field).collect::<Vec<_>>(),
+        );
+        gather.sources = vec![Source::Unread; self.fields.all.len()];
         let read = self.query(functions, None).reads();
         for c in (0..columns).filter(|&c| read[c]) {
             let i = gather.add(&column(c), false, functions);
             gather.sources[c] = Source::Value(i);
-            if let Some(flag) = self.null_flags[c] {
+            if let Some(flag) = self.fields.null_flags[c] {
                 gather.sources[flag] = Source::Null(i);
             }
         }
         for (k, (_, value, null)) in of_calls.into_iter().enumerate() {
             gather.sources[columns + k] = value;
-            gather.sources[self.null_flags[columns + k].expect("a call has a flag")] = null;
+            gather.sources[self.fields.null_flags[columns + k].expect("a call has a flag")] = null;
         }
         gather.compute_rolled(functions, &mut self.bodies)?;
         self.gather = Some(gather);
@@ -502,68 +481,74 @@ impl Plan {
         at_most_max(row_count(&rows, &offset.written, "a lag's rows", &self.bodies)?, "a lag")
     }
 
-    /// The query, calling `functions`, over rows laid out as `input`, or over runs of columns if it's
-    /// `None`.
-    fn query<'a>(&'a self, functions: &'a Functions, input: Option<&'a Layout>) -> jit::Query<'a> {
-        jit::Query {
-            types: &self.types,
+    /// What the query reads: rows laid out as `input`, or runs of columns if it's `None`.
+    fn source<'a>(
+        &'a self,
+        functions: &'a Functions,
+        input: Option<&'a Layout>,
+    ) -> jit::Source<'a> {
+        jit::Source {
             fields: &self.fields,
-            null_flags: &self.null_flags,
             // Gathered rows are columns.
             input: if self.gather.is_some() { None } else { input },
             filter: self.filter.as_ref(),
-            output: &self.output,
             bodies: &self.bodies,
             functions,
         }
     }
 
-    /// The queries of a `Gather`, if there's one: the one that gathers what this reads, over rows laid
-    /// out as `query`'s, then one for each of its `rollings`.
-    fn window_queries<'a>(
+    fn query<'a>(&'a self, functions: &'a Functions, input: Option<&'a Layout>) -> jit::Query<'a> {
+        let output = match &self.output {
+            Output::Rows(values) => jit::Output::Rows(values),
+            Output::Aggregates { keys, slots, .. } => jit::Output::Aggregates { keys, slots },
+        };
+        jit::Query { source: self.source(functions, input), output }
+    }
+
+    /// Every query it runs, over tables whose rows are laid out as `input`: first the one that
+    /// reads the tables.
+    fn queries<'a>(
         &'a self,
         functions: &'a Functions,
         input: Option<&'a Layout>,
     ) -> Vec<jit::Query<'a>> {
-        let Some(gather) = &self.gather else { return Vec::new() };
-        let query = |columns: &'a Columns, input, filter, output| jit::Query {
-            types: &columns.types,
-            fields: &columns.fields,
-            null_flags: &columns.null_flags,
-            input,
-            filter,
-            output,
-            bodies: &self.bodies,
-            functions,
-        };
-        let rollings = gather
-            .rollings
-            .iter()
-            .map(|rolling| query(&gather.values, None, None, &rolling.output));
-        [query(&gather.read, input, gather.filter.as_ref(), &gather.output)]
-            .into_iter()
-            .chain(rollings)
-            .collect()
+        let gather = self.gather.iter();
+        let mut queries: Vec<_> =
+            gather.flat_map(|gather| gather.queries(&self.bodies, functions, input)).collect();
+        queries.push(self.query(functions, input));
+        queries
     }
-}
 
-/// What a query reads, as `jit::Query` has it.
-#[derive(Default)]
-struct Columns {
-    types: Vec<DataType>,
-    fields: Vec<Field>,
-    null_flags: Vec<Option<usize>>,
+    /// Compiles the query to run over each part, but not what a `Gather` runs before it.
+    fn compile(
+        &self,
+        functions: &Functions,
+        input: Option<&Layout>,
+    ) -> Result<parts::Query, String> {
+        let source = self.source(functions, input);
+        Ok(match &self.output {
+            Output::Rows(values) => parts::Query::Rows {
+                query: Arc::new(RowQuery::compile(source, values)?),
+                columns: self.columns.clone(),
+                descending: self.descending.clone(),
+                limit: self.limit,
+            },
+            Output::Aggregates { keys, slots, .. } => {
+                parts::Query::Aggregates(Arc::new(AggregateQuery::compile(source, keys, slots)?))
+            }
+        })
+    }
 }
 
 /// What a query with an `OVER` reads of its tables (see `window`), by a query of its own.
 struct Gather {
-    /// The tables' columns.
-    read: Columns,
+    /// The tables' fields.
+    read: RowFields,
     filter: Option<jit::Expr>,
-    /// The values to gather of each row, as `Output::Rows`.
-    output: jit::Output,
-    /// Those values, as `rollings` read them.
-    values: Columns,
+    /// The values to gather of each row.
+    values: Vec<jit::Expr>,
+    /// Those values' fields, as `rollings` read them. Set by `Gather::compute_rolled`.
+    fields: RowFields,
     /// As `Window`'s.
     gathered: Vec<Gathered>,
     sources: Vec<Source>,
@@ -577,25 +562,23 @@ struct PlannedRolling {
     partition: Vec<usize>,
     /// Of the values gathered.
     aggregates: Vec<typed::Aggregate>,
-    /// Set by `Gather::compute_rolled`.
-    output: jit::Output,
+    /// What `aggregates` are computed from, and each one's value. Set by `Gather::compute_rolled`.
+    slots: Vec<Slot>,
+    values: Vec<Rolled>,
 }
 
 impl Gather {
     /// The place of `value` among those gathered, adding it if it's new. `shared` is as `Gathered`'s.
     fn add(&mut self, value: &jit::Expr, shared: bool, functions: &Functions) -> usize {
-        let jit::Output::Rows(values) = &mut self.output else {
-            unreachable!("it outputs rows");
-        };
-        let i = values.iter().position(|other| other == value).unwrap_or_else(|| {
+        let i = self.values.iter().position(|other| other == value).unwrap_or_else(|| {
             let nullable = value.can_be_null(functions, &|input| match input {
-                jit::Input::Column(c) => self.read.null_flags[*c].is_some(),
+                jit::Input::Column(c) => self.read.is_nullable(*c),
                 _ => false,
             });
-            let field = field_of(value, &self.read.fields, &self.read.types);
-            values.push(value.clone());
+            let field = field_of(value, &self.read);
+            self.values.push(value.clone());
             self.gathered.push(Gathered { field, nullable, shared: false });
-            values.len() - 1
+            self.values.len() - 1
         });
         self.gathered[i].shared |= shared;
         i
@@ -612,15 +595,20 @@ impl Gather {
         let mut rollings = self.rollings.iter();
         let same = |other: &PlannedRolling| other.frame == frame && other.partition == partition;
         let r = rollings.position(same).unwrap_or_else(|| {
-            let output = jit::Output::Rows(Vec::new());
-            self.rollings.push(PlannedRolling { frame, partition, aggregates: Vec::new(), output });
+            self.rollings.push(PlannedRolling {
+                frame,
+                partition,
+                aggregates: Vec::new(),
+                slots: Vec::new(),
+                values: Vec::new(),
+            });
             self.rollings.len() - 1
         });
         self.rollings[r].aggregates.push(aggregate);
         (r, self.rollings[r].aggregates.len() - 1)
     }
 
-    /// Sets what `rollings` output, once every value is gathered. Adds the bodies they call to
+    /// Sets what `rollings` compute, once every value is gathered. Adds the bodies they call to
     /// `bodies`.
     fn compute_rolled(
         &mut self,
@@ -630,9 +618,8 @@ impl Gather {
         let nullable: Vec<bool> = self.gathered.iter().map(|gathered| gathered.nullable).collect();
         let flags = self.gathered.len()..;
         let fields = self.gathered.iter().map(|gathered| gathered.field);
-        self.values = Columns {
-            types: fields.clone().map(|field| field.data_type).collect(),
-            fields: fields.chain(nullable.iter().map(|_| Field::of(DataType::Bool))).collect(),
+        self.fields = RowFields {
+            all: fields.chain(nullable.iter().map(|_| Field::of(DataType::Bool))).collect(),
             null_flags: nullable.iter().zip(flags).map(|(&null, f)| null.then_some(f)).collect(),
         };
         for rolling in &mut self.rollings {
@@ -650,7 +637,7 @@ impl Gather {
             for expr in of_values.chain(slots.iter().flat_map(slot_values)) {
                 eval::add_bodies(expr, functions, bodies)?;
             }
-            let slots =
+            rolling.slots =
                 slots.iter().map(|slot| compiled_slot(slot, bodies)).collect::<Result<_, _>>()?;
             let values = placed.iter().zip(&rolling.aggregates).map(|((value, of), aggregate)| {
                 Ok(Rolled {
@@ -659,37 +646,81 @@ impl Gather {
                     data_type: aggregate.signature.result,
                 })
             });
-            let values = values.collect::<Result<_, ExecuteError>>()?;
-            rolling.output = jit::Output::Rolling { slots, values };
+            rolling.values = values.collect::<Result<_, ExecuteError>>()?;
         }
         Ok(())
     }
 
-    /// What the parts need to gather with its `queries`, compiled (see `Plan::window_queries`).
-    fn window(self, queries: Vec<CompiledQuery>) -> Window {
-        let mut queries = queries.into_iter();
-        let Some(CompiledQuery::Rows(query)) = queries.next() else {
-            unreachable!("it outputs rows");
-        };
-        let rollings = self.rollings.into_iter().zip(queries).map(|(rolling, query)| {
-            let CompiledQuery::Rolling(query) = query else {
-                unreachable!("it outputs values that roll");
-            };
-            let values = rolling.aggregates.iter();
-            Rolling {
-                query,
-                frame: rolling.frame,
-                partition: rolling.partition,
-                values: values.map(|aggregate| Field::of(aggregate.signature.result)).collect(),
-            }
-        });
-        Window {
-            query,
-            gathered: self.gathered,
-            fields: self.sources,
-            lags: self.lags,
-            rollings: rollings.collect(),
+    /// The tables' rows, laid out as `input`, or runs of columns if it's `None`.
+    fn rows<'a>(
+        &'a self,
+        bodies: &'a Bodies,
+        functions: &'a Functions,
+        input: Option<&'a Layout>,
+    ) -> jit::Source<'a> {
+        jit::Source { fields: &self.read, input, filter: self.filter.as_ref(), bodies, functions }
+    }
+
+    /// The rows gathered.
+    fn gathered_rows<'a>(
+        &'a self,
+        bodies: &'a Bodies,
+        functions: &'a Functions,
+    ) -> jit::Source<'a> {
+        jit::Source { fields: &self.fields, input: None, filter: None, bodies, functions }
+    }
+
+    /// The query that gathers, then one for each of its `rollings`.
+    fn queries<'a>(
+        &'a self,
+        bodies: &'a Bodies,
+        functions: &'a Functions,
+        input: Option<&'a Layout>,
+    ) -> Vec<jit::Query<'a>> {
+        let source = self.rows(bodies, functions, input);
+        let mut queries = vec![jit::Query { source, output: jit::Output::Rows(&self.values) }];
+        for PlannedRolling { slots, values, .. } in &self.rollings {
+            let source = self.gathered_rows(bodies, functions);
+            queries.push(jit::Query { source, output: jit::Output::Rolling { slots, values } });
         }
+        queries
+    }
+
+    /// Compiles `queries`, each in a thread, for the parts to gather with.
+    fn compile(
+        &self,
+        bodies: &Bodies,
+        functions: &Functions,
+        input: Option<&Layout>,
+    ) -> Result<Window, String> {
+        std::thread::scope(|threads| {
+            let compiling: Vec<_> = self
+                .rollings
+                .iter()
+                .map(|PlannedRolling { slots, values, .. }| {
+                    let source = self.gathered_rows(bodies, functions);
+                    threads.spawn(move || RollingQuery::compile(source, slots, values))
+                })
+                .collect();
+            let query = RowQuery::compile(self.rows(bodies, functions, input), &self.values)?;
+            let mut rollings = Vec::with_capacity(self.rollings.len());
+            for (rolling, compiling) in self.rollings.iter().zip(compiling) {
+                let query = compiling.join().expect("compiling doesn't panic")?;
+                rollings.push(Rolling {
+                    query: Arc::new(query),
+                    frame: rolling.frame,
+                    partition: rolling.partition.clone(),
+                    values: rolling.values.iter().map(|value| Field::of(value.data_type)).collect(),
+                });
+            }
+            Ok(Window {
+                query: Arc::new(query),
+                gathered: self.gathered.clone(),
+                fields: self.sources.clone(),
+                lags: self.lags.clone(),
+                rollings,
+            })
+        })
     }
 }
 
@@ -720,19 +751,24 @@ fn column(c: usize) -> jit::Expr {
 
 /// How `value`, of a row of `fields`, holds its value: a column as it does, and a computed one in the
 /// default place of its type.
-fn field_of(value: &jit::Expr, fields: &[Field], types: &[DataType]) -> Field {
+fn field_of(value: &jit::Expr, fields: &RowFields) -> Field {
     match value {
-        jit::Expr::Input(jit::Input::Column(c)) => fields[*c],
-        value => Field::of(jit::column_type(value, types)),
+        jit::Expr::Input(jit::Input::Column(c)) => fields.columns()[*c],
+        value => Field::of(jit::value_type(value, fields)),
     }
 }
 
-/// Which field is each column's flag, where `null_flags` says so of a row of `fields` fields, and
-/// the values of `calls` with an `OVER` come after its own columns: then come its flags, and one for
-/// each of those.
-fn with_windows(null_flags: &[Option<usize>], calls: usize, fields: usize) -> Vec<Option<usize>> {
-    let of_columns = null_flags.iter().map(|flag| flag.map(|flag| flag + calls));
-    of_columns.chain((0..calls).map(|k| Some(fields + calls + k))).collect()
+/// `fields`, with those of the values of `calls` with an `OVER`: the columns, the calls, the columns'
+/// flags, then one for each call.
+fn with_calls(fields: &RowFields, calls: &[Field]) -> RowFields {
+    let (columns, flags) = fields.all.split_at(fields.columns().len());
+    let of_calls: Vec<Field> = calls.iter().map(|_| Field::of(DataType::Bool)).collect();
+    let first = columns.len() + calls.len() + flags.len();
+    let of_columns = fields.null_flags.iter().map(|flag| flag.map(|flag| flag + calls.len()));
+    RowFields {
+        all: [columns, calls, flags, &of_calls].concat(),
+        null_flags: of_columns.chain((0..calls.len()).map(|k| Some(first + k))).collect(),
+    }
 }
 
 /// The number of rows `rows`, a `U64` constant, written as `written`, comes to. `what` it's of, for

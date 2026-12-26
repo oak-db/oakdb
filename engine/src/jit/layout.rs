@@ -98,6 +98,38 @@ pub(super) fn flags_after(nullable: impl ExactSizeIterator<Item = bool>) -> Vec<
     nullable.map(|nullable| if nullable { flags.next() } else { None }).collect()
 }
 
+/// The fields of a row: its columns', then the flags of those that can be `NULL`.
+#[derive(Debug, Clone, Default)]
+pub struct RowFields {
+    pub all: Vec<Field>,
+    /// Which of `all` is each column's flag; `None` for one that can't be `NULL`.
+    pub null_flags: Vec<Option<usize>>,
+}
+
+impl RowFields {
+    /// Those of a row of `schema`'s table.
+    #[must_use]
+    pub fn of(schema: &TableSchema) -> Self {
+        RowFields { all: fields(schema), null_flags: null_flags(schema) }
+    }
+
+    /// The columns' own, in order.
+    #[must_use]
+    pub fn columns(&self) -> &[Field] {
+        &self.all[..self.null_flags.len()]
+    }
+
+    #[must_use]
+    pub fn data_type(&self, column: usize) -> DataType {
+        self.columns()[column].data_type
+    }
+
+    #[must_use]
+    pub fn is_nullable(&self, column: usize) -> bool {
+        self.null_flags[column].is_some()
+    }
+}
+
 /// Where each field of a row's struct starts, and the struct's size, in bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layout {

@@ -68,6 +68,7 @@ pub(super) enum Source {
     Unread,
 }
 
+#[derive(Clone)]
 pub(super) struct Lag {
     /// Which of `Window::gathered` it gives.
     pub value: usize,

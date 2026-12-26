@@ -3,8 +3,7 @@
 use super::StatementContext;
 use super::ranges;
 use super::state::TableState;
-use crate::jit::layout::{self, Field, Layout};
-use crate::row::DataType;
+use crate::jit::layout::{Layout, RowFields};
 use crate::storage::{AsofJoin, JoinedScan, KeyRange, Ranges, Scan, Storage};
 use language::typed;
 use std::io;
@@ -27,26 +26,11 @@ impl<'a> Tables<'a> {
         Tables { table, join }
     }
 
-    /// The type of each column.
-    pub(super) fn types(&self) -> Vec<DataType> {
-        let mut types = self.table.schema().column_types();
-        types.extend(self.join.iter().flat_map(|(right, ..)| right.schema().column_types()));
-        types
-    }
-
-    /// The fields of a row (see `layout::fields`).
-    pub(super) fn fields(&self) -> Vec<Field> {
+    /// The fields of a row.
+    pub(super) fn fields(&self) -> RowFields {
         match &self.join {
             Some((.., join)) => join.fields.clone(),
-            None => layout::fields(self.table.schema()),
-        }
-    }
-
-    /// Which field is each column's flag; `None` for one that can't be `NULL`.
-    pub(super) fn null_flags(&self) -> Vec<Option<usize>> {
-        match &self.join {
-            Some((.., join)) => join.null_flags.clone(),
-            None => layout::null_flags(self.table.schema()),
+            None => RowFields::of(self.table.schema()),
         }
     }
 

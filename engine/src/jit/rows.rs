@@ -5,7 +5,7 @@ use super::expr::value_types;
 use super::layout::{self, Field, Layout};
 use super::orc::{Batch, Compiled};
 use crate::error::EvaluationError;
-use crate::jit::Expr;
+use crate::jit::{Expr, Output, Query, Source};
 use crate::row::{self, DataType, ValueRef};
 use std::sync::Arc;
 
@@ -20,15 +20,17 @@ pub struct RowQuery {
 }
 
 impl RowQuery {
-    /// The query `compiled` writes rows of `exprs`, over columns of `column_types`, flagging a
-    /// `NULL` as `null_flags` says.
-    pub(super) fn new(
-        compiled: Compiled,
-        exprs: &[Expr],
-        column_types: &[DataType],
-        null_flags: Vec<Option<usize>>,
-    ) -> Self {
-        RowQuery { compiled, output_types: value_types(exprs, column_types), null_flags }
+    /// Compiles the output of `values` for each of `source`'s rows.
+    ///
+    /// # Errors
+    /// If LLVM fails.
+    pub fn compile(source: Source, values: &[Expr]) -> Result<Self, String> {
+        let (compiled, _) = Compiled::new(&Query { source, output: Output::Rows(values) })?;
+        Ok(RowQuery {
+            compiled,
+            output_types: value_types(values, source.fields),
+            null_flags: source.output_flags(values),
+        })
     }
 }
 
