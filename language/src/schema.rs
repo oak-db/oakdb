@@ -140,8 +140,8 @@ pub struct ColumnSchema {
     pub column_type: ColumnType,
     /// Whether it can hold a `NULL`.
     pub nullable: bool,
-    /// How its values are encoded on disk, each codec applied to what the one before it made.
-    pub codecs: Vec<Codec>,
+    /// How its values are encoded on disk.
+    pub codecs: Codecs,
     /// How it's compressed after that, if not as the table is.
     pub compression: Option<Compression>,
 }
@@ -159,45 +159,53 @@ impl ColumnSchema {
     /// compression of its own but is stored by row.
     fn check_storage(&self, storage: Storage) -> Result<(), String> {
         let name = &self.name;
-        for &codec in &self.codecs {
-            let data_type = self.data_type();
-            let fixed =
-                data_type.is_number() || data_type.is_time() || data_type == DataType::Duration;
-            let inline_bytes = matches!(self.column_type, ColumnType::Limited { inline: true, .. });
-            let (takes, which) = match codec {
-                Codec::Delta | Codec::Zigzag => (fixed, "a number, TIME or DURATION"),
-                Codec::Xor => (
+        let data_type = self.data_type();
+        let fixed = data_type.is_number() || data_type.is_time() || data_type == DataType::Duration;
+        let wrong_type = |codec: &dyn fmt::Display, which: &str| {
+            Err(format!(
+                "column '{name}' is {}: only {which} column can be {codec}",
+                self.column_type
+            ))
+        };
+        for transform in &self.codecs.transforms {
+            let (takes, which) = match transform {
+                Transform::Delta | Transform::Zigzag => (fixed, "a number, TIME or DURATION"),
+                Transform::Xor => (
                     fixed || matches!(data_type, DataType::Uuid | DataType::Bool),
                     "a number, TIME, DURATION, UUID or BOOL",
                 ),
-                Codec::ByteSplit => (
+            };
+            if !takes {
+                return wrong_type(transform, which);
+            }
+        }
+        if let Some(packer) = self.codecs.packer {
+            let inline_bytes = matches!(self.column_type, ColumnType::Limited { inline: true, .. });
+            let (takes, which) = match packer {
+                Packer::ByteSplit => (
                     fixed || data_type == DataType::Uuid || inline_bytes,
                     "a number, TIME, DURATION, UUID or INLINE",
                 ),
-                Codec::Bitpack => (
+                Packer::Bitpack => (
                     (fixed && !data_type.is_float()) || data_type == DataType::Bool,
                     "an integer, TIME, DURATION or BOOL",
                 ),
-                Codec::Rle | Codec::Dictionary => (true, "any"),
+                Packer::Rle | Packer::Dictionary => (true, "any"),
             };
             if !takes {
-                return Err(format!(
-                    "column '{name}' is {}: only {which} column can be {codec}",
-                    self.column_type
-                ));
+                return wrong_type(&packer, which);
             }
-            if codec.is_packer() && storage == Storage::Tabular {
+            if storage == Storage::Tabular {
                 return Err(format!(
-                    "column '{name}' can't be {codec}: it changes how a column is laid out, so it \
+                    "column '{name}' can't be {packer}: it changes how a column is laid out, so it \
                      needs a COLUMNAR table"
                 ));
             }
         }
         if self.compression.is_some() && storage == Storage::Tabular {
             return Err(format!(
-                "column '{}' can't have its own COMPRESS: a TABULAR table's rows are compressed \
-                 together",
-                self.name
+                "column '{name}' can't have its own COMPRESS: a TABULAR table's rows are compressed \
+                 together"
             ));
         }
         Ok(())
@@ -273,15 +281,48 @@ impl fmt::Display for ColumnType {
     }
 }
 
-/// A step that encodes a column's values so that they compress better.
+/// How a column's values are encoded so that they compress better: by each transform, applied to what
+/// the one before it made, and then by the packer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Codecs {
+    pub transforms: Vec<Transform>,
+    pub packer: Option<Packer>,
+}
+
+/// As `CREATE TABLE` writes them, as `DELTA, BITPACK`.
+impl fmt::Display for Codecs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<String> = self.transforms.iter().map(ToString::to_string).collect();
+        names.extend(self.packer.map(|packer| packer.to_string()));
+        f.write_str(&names.join(", "))
+    }
+}
+
+/// A codec that rewrites each value in its place, given the previous row's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Codec {
+pub enum Transform {
     /// Each value as its difference from the previous row's.
     Delta,
     /// Signed values mapped so that small negative ones become small positive ones.
     Zigzag,
     /// Each value's bits XOR the previous row's.
     Xor,
+}
+
+/// As `CREATE TABLE` writes it.
+impl fmt::Display for Transform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Transform::Delta => "DELTA",
+            Transform::Zigzag => "ZIGZAG",
+            Transform::Xor => "XOR",
+        })
+    }
+}
+
+/// A codec that writes a whole column in another shape, so only a columnar table can have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packer {
     /// Byte 0 of every value, then byte 1 of every value, and so on.
     ByteSplit,
     /// Each run of equal values as the value once, and how many rows it has.
@@ -292,25 +333,14 @@ pub enum Codec {
     Dictionary,
 }
 
-impl Codec {
-    /// Whether it turns values into bytes in another order or size, so it comes last.
-    #[must_use]
-    pub fn is_packer(self) -> bool {
-        matches!(self, Codec::ByteSplit | Codec::Rle | Codec::Bitpack | Codec::Dictionary)
-    }
-}
-
 /// As `CREATE TABLE` writes it.
-impl fmt::Display for Codec {
+impl fmt::Display for Packer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Codec::Delta => "DELTA",
-            Codec::Zigzag => "ZIGZAG",
-            Codec::Xor => "XOR",
-            Codec::ByteSplit => "BYTE_SPLIT",
-            Codec::Rle => "RLE",
-            Codec::Bitpack => "BITPACK",
-            Codec::Dictionary => "DICTIONARY",
+            Packer::ByteSplit => "BYTE_SPLIT",
+            Packer::Rle => "RLE",
+            Packer::Bitpack => "BITPACK",
+            Packer::Dictionary => "DICTIONARY",
         })
     }
 }

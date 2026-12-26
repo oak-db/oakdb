@@ -1,10 +1,10 @@
 //! The codecs: how a column's values are encoded to compress better, and decoded back, in place.
 //!
-//! The transforms (`DELTA`, `ZIGZAG`, `XOR`) rewrite each value in its field, in the
-//! column's order when writing and backwards when reading. `BYTE_SPLIT` then reorders a columnar
-//! section's bytes.
+//! This file has the transforms, which rewrite each value in its field, in the column's order when
+//! writing and backwards when reading. A columnar section's packer comes after them (see
+//! `packing`).
 
-use super::{Codec, TableSchema};
+use super::{Codecs, Packer, TableSchema, Transform};
 use crate::jit::layout::{self, Field, Place};
 use std::iter::repeat;
 use std::mem::size_of;
@@ -16,30 +16,18 @@ pub(super) struct StoredColumn {
     /// Where in the row its field starts.
     pub offset: usize,
     pub field: Field,
-    pub codecs: Vec<Codec>,
-}
-
-impl StoredColumn {
-    /// Whether its section's bytes are split (see `split_bytes`).
-    pub fn byte_split(&self) -> bool {
-        self.codecs.contains(&Codec::ByteSplit)
-    }
-
-    /// Its packer that rewrites its whole section, if it has one (see `packing`).
-    pub fn packer(&self) -> Option<Codec> {
-        let packers = [Codec::Rle, Codec::Bitpack, Codec::Dictionary];
-        self.codecs.iter().copied().find(|codec| packers.contains(codec))
-    }
+    pub codecs: Codecs,
 }
 
 /// Each field of a table of `schema`, stored at `offset(field)` in its rows: a column's with its
 /// `codecs`, and a flag's bit-packed, where it has a section of its own.
 pub(super) fn stored_columns(
     schema: &TableSchema,
-    codecs: &[Vec<Codec>],
+    codecs: &[Codecs],
     offset: impl Fn(usize) -> usize,
 ) -> Vec<StoredColumn> {
-    let codecs = codecs.iter().cloned().chain(repeat(vec![Codec::Bitpack]));
+    let of_flags = Codecs { transforms: Vec::new(), packer: Some(Packer::Bitpack) };
+    let codecs = codecs.iter().cloned().chain(repeat(of_flags));
     let fields = layout::fields(schema).into_iter().zip(codecs).enumerate();
     fields.map(|(f, (field, codecs))| StoredColumn { offset: offset(f), field, codecs }).collect()
 }
@@ -49,11 +37,9 @@ pub(super) fn stored_columns(
 pub(super) fn encode_values(rows: &mut [u8], size: usize, columns: &[StoredColumn]) {
     let numbers = transformed(columns);
     each_number(rows, size, &numbers, |number, value, previous| {
-        number
-            .transforms
-            .iter()
-            .zip(previous)
-            .fold(value, |value, (&codec, previous)| transform(codec, value, previous, number.bits))
+        number.transforms.iter().zip(previous).fold(value, |value, (&transform, previous)| {
+            apply(transform, value, previous, number.bits)
+        })
     });
 }
 
@@ -62,31 +48,10 @@ pub(super) fn decode_values(rows: &mut [u8], size: usize, columns: &[StoredColum
     let numbers = transformed(columns);
     each_number(rows, size, &numbers, |number, value, previous| {
         let steps = number.transforms.iter().zip(previous).rev();
-        steps.fold(value, |value, (&codec, previous)| undo(codec, value, previous, number.bits))
+        steps.fold(value, |value, (&transform, previous)| {
+            undo(transform, value, previous, number.bits)
+        })
     });
-}
-
-/// Rewrites `values`, each `width` bytes, as byte 0 of every value, then byte 1 of every value, and
-/// so on.
-pub(super) fn split_bytes(values: &mut [u8], width: usize) {
-    let rows = values.len() / width;
-    let copy = values.to_vec();
-    for (i, value) in copy.chunks_exact(width).enumerate() {
-        for (j, &byte) in value.iter().enumerate() {
-            values[j * rows + i] = byte;
-        }
-    }
-}
-
-/// Undoes `split_bytes`.
-pub(super) fn join_bytes(values: &mut [u8], width: usize) {
-    let rows = values.len() / width;
-    let copy = values.to_vec();
-    for (i, value) in values.chunks_exact_mut(width).enumerate() {
-        for (j, byte) in value.iter_mut().enumerate() {
-            *byte = copy[j * rows + i];
-        }
-    }
 }
 
 /// A number in each row that transforms rewrite.
@@ -95,23 +60,20 @@ struct Number {
     /// Its width, in bytes, at most 16.
     width: usize,
     bits: u32,
-    transforms: Vec<Codec>,
+    transforms: Vec<Transform>,
 }
 
 /// The numbers of `columns` that transforms rewrite: the values of columns with any, and where each
-/// referenced value's bytes start, always as differences.
+/// referenced value's bytes start, as differences.
 fn transformed(columns: &[StoredColumn]) -> Vec<Number> {
     columns
         .iter()
         .filter_map(|column| {
             let (width, transforms) = match column.field.place {
-                // Unless a packer, which reads the values themselves, rewrites them.
-                Place::Referenced if column.packer().is_some() => return None,
-                Place::Referenced => (size_of::<u64>(), vec![Codec::Delta]),
-                Place::Inline(width) => {
-                    let transforms = column.codecs.iter().filter(|codec| !codec.is_packer());
-                    (width, transforms.copied().collect())
-                }
+                // A packer needs the starts as they are, to read the values.
+                Place::Referenced if column.codecs.packer.is_some() => return None,
+                Place::Referenced => (size_of::<u64>(), vec![Transform::Delta]),
+                Place::Inline(width) => (width, column.codecs.transforms.clone()),
             };
             #[allow(clippy::cast_possible_truncation)] // at most 16 bytes
             let bits = (width * 8) as u32;
@@ -121,30 +83,27 @@ fn transformed(columns: &[StoredColumn]) -> Vec<Number> {
         .collect()
 }
 
-/// Applies `codec` to `value`, of `bits` bits, given and updating `previous`, the value it
-/// was given at the previous row.
-fn transform(codec: Codec, value: u128, previous: &mut u128, bits: u32) -> u128 {
-    let encoded = match codec {
-        Codec::Delta => value.wrapping_sub(*previous),
-        Codec::Xor => value ^ *previous,
-        Codec::Zigzag => {
+/// Applies `transform` to `value`, of `bits` bits, and keeps it in `previous` for the next row.
+fn apply(transform: Transform, value: u128, previous: &mut u128, bits: u32) -> u128 {
+    let encoded = match transform {
+        Transform::Delta => value.wrapping_sub(*previous),
+        Transform::Xor => value ^ *previous,
+        Transform::Zigzag => {
             // Sign-extended from its width, so the sign bit is the top one.
             let signed = (value.cast_signed() << (128 - bits)) >> (128 - bits);
             ((signed << 1) ^ (signed >> 127)).cast_unsigned()
         }
-        Codec::ByteSplit | Codec::Rle | Codec::Bitpack | Codec::Dictionary => value,
     };
     *previous = value;
     encoded & mask(bits)
 }
 
-/// Undoes `transform`.
-fn undo(codec: Codec, encoded: u128, previous: &mut u128, bits: u32) -> u128 {
-    let value = match codec {
-        Codec::Delta => encoded.wrapping_add(*previous),
-        Codec::Xor => encoded ^ *previous,
-        Codec::Zigzag => (encoded >> 1) ^ 0u128.wrapping_sub(encoded & 1),
-        Codec::ByteSplit | Codec::Rle | Codec::Bitpack | Codec::Dictionary => encoded,
+/// Undoes `apply`.
+fn undo(transform: Transform, encoded: u128, previous: &mut u128, bits: u32) -> u128 {
+    let value = match transform {
+        Transform::Delta => encoded.wrapping_add(*previous),
+        Transform::Xor => encoded ^ *previous,
+        Transform::Zigzag => (encoded >> 1) ^ 0u128.wrapping_sub(encoded & 1),
     } & mask(bits);
     *previous = value;
     value
@@ -157,7 +116,8 @@ fn mask(bits: u32) -> u128 {
 
 /// For each of `numbers` in every row of `rows` (structs of `size` bytes), replaces its value with
 /// `replace(number, value, previous)`, where `previous` are the values its transforms were given at
-/// the previous row, from 0 at the first row. Numbers are unsigned little-endian. One pass over all rows, for the cache.
+/// the previous row, from 0 at the first row. Numbers are unsigned little-endian. One pass over all
+/// rows, for the cache.
 fn each_number(
     rows: &mut [u8],
     size: usize,

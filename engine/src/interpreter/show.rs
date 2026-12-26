@@ -35,8 +35,7 @@ pub(super) fn describe_table(table_state: &TableState) -> proto::RowSet {
     let columnar = schema.storage() == Storage::Columnar;
     for (i, c) in schema.columns().iter().enumerate() {
         let column_type = c.column_type.to_string();
-        let codecs: Vec<String> = c.codecs.iter().map(ToString::to_string).collect();
-        let codecs = codecs.join(", ");
+        let codecs = c.codecs.to_string();
         let compression = c.compression.unwrap_or(schema.compression()).to_string();
         batch.push([
             Some(ValueRef::Text(&c.name)),
