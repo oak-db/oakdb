@@ -98,33 +98,32 @@ impl Grammar {
         let mut closure = items;
 
         while let Some(item) = pending.pop() {
-            // Only an item whose dot is before a nonterminal adds items.
-            let Some(Symbol::NonTerminal(nonterminal)) = self.next_symbol(item) else {
-                continue;
-            };
-
-            // The tokens that can come after the nonterminal.
-            let after = &self.productions[item.production_index].rhs[item.dot_index + 1..];
-            let mut lookaheads = Vec::new();
-            for token in first_of_sequence(after, &self.first) {
-                match token {
-                    Some(token) => lookaheads.push(token),
-                    None => lookaheads.push(item.lookahead),
-                }
-            }
-
-            // Every production of the nonterminal, from its start, with each of those lookaheads.
-            for lookahead in lookaheads {
-                for &production_index in &self.by_lhs[nonterminal] {
-                    let new_item = LR1Item { production_index, dot_index: 0, lookahead };
-                    if closure.insert(new_item) {
-                        pending.push(new_item);
-                    }
+            for new_item in self.added_by(item) {
+                if closure.insert(new_item) {
+                    pending.push(new_item);
                 }
             }
         }
 
         closure
+    }
+
+    /// The items `item` adds to its closure: every production of the nonterminal its dot is
+    /// before, from its start, with each token that can come after the nonterminal.
+    fn added_by(&self, item: LR1Item) -> Vec<LR1Item> {
+        let Some(Symbol::NonTerminal(nonterminal)) = self.next_symbol(item) else {
+            return Vec::new();
+        };
+
+        let after = &self.productions[item.production_index].rhs[item.dot_index + 1..];
+        let mut added = Vec::new();
+        for token in first_of_sequence(after, &self.first) {
+            let lookahead = token.unwrap_or(item.lookahead);
+            for &production_index in &self.by_lhs[nonterminal] {
+                added.push(LR1Item { production_index, dot_index: 0, lookahead });
+            }
+        }
+        added
     }
 
     /// The state the parser goes to from `items` on `symbol`: each item whose dot is before
