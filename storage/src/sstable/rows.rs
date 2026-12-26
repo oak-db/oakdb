@@ -14,32 +14,84 @@
 //! numbers that compress well. Where a string's bytes start is always stored as a difference, as it
 //! only grows.
 
-use super::fields::{decode_rows, encode_field, write_entries};
+use super::fields::{encode_field, write_entries};
 use super::transforms::{StoredColumn, encode_values, stored_columns};
-use super::{Contents, Section, corrupt};
+use super::{Contents, Decoded, Section, corrupt};
 use crate::Entry;
-use crate::layout::{self, Layout};
+use crate::layout::{self, Layout, RowFields};
 use language::schema::{Codecs, TableSchema};
 use language::value::Value;
 use std::io;
 use std::mem::size_of;
+use std::ops::{Deref, Range};
 
 /// How many rows the block holds.
-pub const HEADER_LEN: usize = size_of::<u64>();
+const HEADER_LEN: usize = size_of::<u64>();
 
-/// `entries`, of a table of `schema`, as a header of their count, then their rows laid out as
-/// `layout`, then their deleted flags, at the returned offset. `write(column, value, field)` writes
-/// each column's field; a `NULL`'s repeats the previous row's, which compresses well.
+/// A block of rows to read, over the `bytes` of a decoded section or of a memtable's rows (see
+/// `in_memory`).
+pub struct Rows<B> {
+    bytes: B,
+    layout: Layout,
+    /// Where the deleted flags are.
+    deleted: Range<usize>,
+}
+
+impl<B: Deref<Target = [u8]>> Rows<B> {
+    /// The `len` rows in `bytes`, laid out as `layout`.
+    #[must_use]
+    pub fn new(bytes: B, len: usize, layout: Layout) -> Self {
+        let deleted_at = HEADER_LEN + len * layout.size;
+        Rows { bytes, layout, deleted: deleted_at..deleted_at + len }
+    }
+
+    /// Where row `i` starts, valid while `bytes` are.
+    #[must_use]
+    #[inline]
+    pub fn pointer(&self, i: usize) -> *const u8 {
+        self.bytes[HEADER_LEN + i * self.layout.size..].as_ptr()
+    }
+
+    /// Field `f` of row `i`, of `size` bytes.
+    #[must_use]
+    #[inline]
+    pub fn field(&self, i: usize, f: usize, size: usize) -> &[u8] {
+        let at = HEADER_LEN + i * self.layout.size + self.layout.offsets[f];
+        &self.bytes[at..at + size]
+    }
+
+    /// Each row's deleted flag, 1 for a tombstone.
+    #[must_use]
+    #[inline]
+    pub fn deleted(&self) -> &[u8] {
+        &self.bytes[self.deleted.clone()]
+    }
+}
+
+/// `entries`, of a table of `schema`, as the bytes of a block of rows laid out as `layout`, to read
+/// with `Rows`. Their referenced fields point into `entries`.
 ///
 /// # Panics
 /// If a row has a `NULL` in a column that isn't nullable.
-pub fn lay_out(
+#[must_use]
+pub fn in_memory(entries: &[Entry], layout: &Layout, schema: &TableSchema) -> Vec<u8> {
+    let fields = layout::fields(schema);
+    lay_out(entries, layout, schema, |c, value, bytes| layout::write(value, fields[c], bytes))
+}
+
+/// `entries`, of a table of `schema`, as a header of their count, then their rows laid out as
+/// `layout`, then their deleted flags. `write(column, value, field)` writes each column's field; a
+/// `NULL`'s repeats the previous row's, which compresses well.
+///
+/// # Panics
+/// If a row has a `NULL` in a column that isn't nullable.
+fn lay_out(
     entries: &[Entry],
     layout: &Layout,
     schema: &TableSchema,
     mut write: impl FnMut(usize, &Value, &mut [u8]),
-) -> (Vec<u8>, usize) {
-    let (fields, null_flags) = (layout::fields(schema), layout::null_flags(schema));
+) -> Vec<u8> {
+    let fields = RowFields::of(schema);
     let deleted_at = HEADER_LEN + entries.len() * layout.size;
     let mut bytes = vec![0; deleted_at + entries.len()];
     bytes[..HEADER_LEN].copy_from_slice(&(entries.len() as u64).to_le_bytes());
@@ -50,13 +102,13 @@ pub fn lay_out(
             write(c, value, &mut rows[row + at..]);
             return;
         }
-        rows[row + layout.offsets[null_flags[c].expect("a NULL's column is nullable")]] = 1;
+        rows[row + layout.offsets[fields.null_flags[c].expect("a NULL's column is nullable")]] = 1;
         if i > 0 {
             let previous = row - layout.size + at;
-            rows.copy_within(previous..previous + layout::field_size(fields[c]), row + at);
+            rows.copy_within(previous..previous + layout::field_size(fields.all[c]), row + at);
         }
     });
-    (bytes, deleted_at)
+    bytes
 }
 
 /// What each section holds: the only one, every row.
@@ -70,7 +122,7 @@ pub(super) fn contents(schema: &TableSchema, codecs: &[Codecs]) -> [Contents; 1]
 pub(super) fn sections(entries: &[Entry], schema: &TableSchema, codecs: &[Codecs]) -> Vec<Section> {
     let fields = layout::fields(schema);
     let mut text = Vec::new();
-    let (values, _) = lay_out(entries, &Layout::of(&fields), schema, |c, value, bytes| {
+    let values = lay_out(entries, &Layout::of(&fields), schema, |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut text);
     });
 
@@ -95,27 +147,29 @@ pub(super) fn encode(
 }
 
 /// Decodes a section of `len` rows, structs of `row_size` bytes that hold `columns`, decompressed,
-/// in place (see `decode_rows`).
+/// in place (see `Decoded::new`).
 ///
 /// # Errors
 /// If it doesn't have `len` rows, or a string in it is out of bounds or not UTF-8.
 pub(super) fn decode(
-    mut bytes: Vec<u8>,
+    bytes: Vec<u8>,
     columns: &[StoredColumn],
     row_size: usize,
     len: usize,
-) -> io::Result<Vec<u8>> {
-    let Some((header, rest)) = bytes.split_at_mut_checked(HEADER_LEN) else {
+) -> io::Result<Decoded> {
+    let Some((header, rest)) = bytes.split_at_checked(HEADER_LEN) else {
         return Err(corrupt("no header"));
     };
     if *header != (len as u64).to_le_bytes() {
         return Err(corrupt("it doesn't have as many rows as the manifest says"));
     }
-    let split = len.checked_mul(row_size).and_then(|at| rest.split_at_mut_checked(at));
-    let (rows, rest) = split.ok_or_else(|| corrupt("it's missing rows"))?;
-    let text = rest.get(len..).ok_or_else(|| corrupt("it's missing deleted flags"))?;
-    decode_rows(rows, row_size, columns, text)?;
-    Ok(bytes)
+    let rows_len = len.checked_mul(row_size).filter(|&rows_len| rows_len <= rest.len());
+    let rows_len = rows_len.ok_or_else(|| corrupt("it's missing rows"))?;
+    if rest.len() - rows_len < len {
+        return Err(corrupt("it's missing deleted flags"));
+    }
+    let deleted_at = HEADER_LEN + rows_len;
+    Decoded::new(bytes, HEADER_LEN..deleted_at, row_size, columns, deleted_at + len)
 }
 
 /// The file of an sstable, of its `sections`, as they're stored: its only one.

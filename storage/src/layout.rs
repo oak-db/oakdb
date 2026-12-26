@@ -83,12 +83,6 @@ pub fn fields(schema: &TableSchema) -> Vec<Field> {
     schema.columns().iter().map(field).chain(flags).collect()
 }
 
-/// Which of `fields(schema)` is each column's flag; `None` for one that isn't nullable.
-#[must_use]
-pub fn null_flags(schema: &TableSchema) -> Vec<Option<usize>> {
-    flags_after(schema.columns().iter().map(|column| column.nullable))
-}
-
 /// Which field is the flag of each value of a row, where `nullable` says whether each has one, and
 /// they come after the values' own.
 #[must_use]
@@ -109,7 +103,8 @@ impl RowFields {
     /// Those of a row of `schema`'s table.
     #[must_use]
     pub fn of(schema: &TableSchema) -> Self {
-        RowFields { all: fields(schema), null_flags: null_flags(schema) }
+        let null_flags = flags_after(schema.columns().iter().map(|column| column.nullable));
+        RowFields { all: fields(schema), null_flags }
     }
 
     /// The columns' own, in order.

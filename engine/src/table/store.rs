@@ -14,7 +14,7 @@ use storage::key::Bound;
 use storage::layout::{self, Layout};
 use storage::manifest::{self, SSTableEntry, SectionEntry};
 use storage::min_max;
-use storage::sstable::{self, Format, Section, StoredSection};
+use storage::sstable::{self, Decoded, Format, Section, StoredSection};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::task::{JoinSet, block_in_place, spawn_blocking};
@@ -197,7 +197,7 @@ impl TableStore {
         &self,
         entry: &SSTableEntry,
         missing: Vec<usize>,
-    ) -> io::Result<(Vec<Vec<u8>>, Reads)> {
+    ) -> io::Result<(Vec<Decoded>, Reads)> {
         let start = Instant::now();
         let sections = sstable::locate(entry, &self.schema, &missing);
         let ranges: Vec<_> = sections.iter().map(|section| section.range.clone()).collect();
@@ -247,15 +247,15 @@ impl TableStore {
 }
 
 /// Decompresses and decodes a `section`, `stored` so. Also returns what that took.
-fn load_section(section: StoredSection, stored: &[u8]) -> io::Result<(Vec<u8>, Reads)> {
+fn load_section(section: StoredSection, stored: &[u8]) -> io::Result<(Decoded, Reads)> {
     let start = Instant::now();
     let bytes = section.decompress(stored)?;
     let decompress = start.elapsed();
     let start = Instant::now();
-    let bytes = section.decode(bytes)?;
+    let decoded = section.decode(bytes)?;
     let load = start.elapsed();
-    let reads = Reads { decompressed: bytes.len(), decompress, load, ..Reads::default() };
-    Ok((bytes, reads))
+    let reads = Reads { decompressed: decoded.len(), decompress, load, ..Reads::default() };
+    Ok((decoded, reads))
 }
 
 /// Why a table's store can't be used: the table was dropped.
