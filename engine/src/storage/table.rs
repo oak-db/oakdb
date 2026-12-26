@@ -1,15 +1,12 @@
 use super::block::Block;
 use super::cache::TableCache;
-use super::codecs::stored_columns;
-use super::columns::{self, Section};
-use super::compression::{checksum, compress, decompress};
-use super::encoding::corrupt;
+use super::fetch;
 use super::key::Bound;
-use super::manifest::{self, COLUMNS_V1, ROWS_V1, SSTableEntry, SectionEntry};
+use super::manifest::{self, SSTableEntry, SectionEntry};
 use super::min_max;
-use super::rows;
 use super::scan::{MergedScan, Reads};
-use super::{Codecs, Compression, Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
+use super::sstable::{self, Format, Section, StoredSection};
+use super::{Codecs, Memtable, ObjectStore, Ranges, TableSchema};
 use crate::jit::layout::{self, Layout};
 use crate::row::Value;
 use futures_util::future::try_join_all;
@@ -109,18 +106,26 @@ impl TableStore {
         };
         let first_key = Bound::of(first_key.iter().map(Value::as_ref));
         let last_key = Bound::of(last_key.iter().map(Value::as_ref));
-        let entry_count = entries.len() as u64;
+        let entry_count = entries.len();
 
         // Going through a large memtable takes a while; keep it off the async worker.
         let min_max = block_in_place(|| min_max::of(&entries, &self.schema));
-        let encoded = encode(entries, &self.schema, &self.layout).await?;
+        let format = Format::of(self.schema.storage());
+        let codecs: Vec<Codecs> =
+            self.schema.columns().iter().map(|column| column.codecs.clone()).collect();
+        let laid_out =
+            block_in_place(|| sstable::lay_out(format, &entries, &self.schema, &codecs))?;
+        // Freed before compressing, which takes memory of its own.
+        drop(entries);
+        let (stored, sections) = store_sections(laid_out).await?;
+        let bytes = sstable::assemble(format, entry_count, stored);
 
         // Held until the manifest lists the sstable, so `destroy` can't miss it.
         let mut sstables = self.sstables.lock().await;
         let sstables = sstables.as_mut().ok_or_else(dropped)?;
         let sequence = sstables.len() as u64;
         let object_key = format!("{sequence}.sst");
-        self.objects.put(&object_key, encoded.bytes).await?;
+        self.objects.put(&object_key, bytes).await?;
 
         let created_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -132,14 +137,14 @@ impl TableStore {
         let mut with = sstables.clone();
         with.push(SSTableEntry {
             object_key,
-            format_version: encoded.format_version,
+            format,
             entry_count,
             first_key,
             last_key,
             min_max,
             created_at_unix_ms,
-            codecs: encoded.codecs,
-            sections: encoded.sections,
+            codecs,
+            sections,
         });
         self.write_manifest(&with).await?;
         *sstables = with;
@@ -177,89 +182,35 @@ impl TableStore {
         needed: &[bool],
     ) -> io::Result<(Block, Reads)> {
         let mut reads = Reads { sstables: 1, ..Reads::default() };
-        // An sstable is read as the format it was written in, whatever the table's storage is now.
-        let block = match entry.format_version {
-            ROWS_V1 => self.read_rows(entry, &mut reads).await,
-            COLUMNS_V1 => self.read_columns(entry, needed, &mut reads).await,
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported sstable format version {other} for {}", entry.object_key),
-                ));
+        let wanted = entry.sections_for(needed);
+        let load = |missing| self.load_sections(entry, missing);
+        let sections = self
+            .cache
+            .sections(&entry.object_key, &wanted, &mut reads, load)
+            .await
+            .map_err(|e| io::Error::other(format!("{}: {e}", entry.object_key)))?;
+        let block = match entry.format {
+            Format::Rows => {
+                Block::from_rows(sections, entry.entry_count, &self.layout, &self.schema)
             }
+            Format::Columns => Block::from_columns(sections, entry.entry_count, &self.schema),
         };
-        let block = block.map_err(|e| io::Error::other(format!("{}: {e}", entry.object_key)))?;
         Ok((block, reads))
     }
 
-    /// Reads a row sstable, which is a single section.
-    async fn read_rows(&self, entry: &SSTableEntry, reads: &mut Reads) -> io::Result<Block> {
-        let len = usize::try_from(entry.entry_count).map_err(io::Error::other)?;
-        let &[section] = &entry.sections[..] else {
-            return Err(corrupt("the manifest doesn't have its size"));
-        };
-        let load = |_| self.load_rows(entry, section, len);
-        let mut sections =
-            self.cache.sections(&entry.object_key, &[(0, section.size)], reads, load).await?;
-        let section = sections.remove(&0).expect("the section asked for");
-        Ok(Block::from_rows(section, len, &self.layout, &self.schema))
-    }
-
-    /// Reads the sections of a columnar sstable for the fields `needed` marks, and the deleted one,
-    /// which is the last.
-    async fn read_columns(
-        &self,
-        entry: &SSTableEntry,
-        needed: &[bool],
-        reads: &mut Reads,
-    ) -> io::Result<Block> {
-        let sections = needed.len() + 1;
-        if entry.sections.len() != sections {
-            return Err(corrupt("the manifest doesn't have its sections' lengths"));
-        }
-        let len = usize::try_from(entry.entry_count).map_err(io::Error::other)?;
-        let wanted = entry.sections_for(needed);
-        let load = |missing| self.load_columns(entry, len, missing);
-        let sections = self.cache.sections(&entry.object_key, &wanted, reads, load).await?;
-        Ok(Block::from_columns(sections, len, &self.schema))
-    }
-
-    /// Fetches and loads the `section` of a row sstable of `len` rows, and returns what that took.
-    async fn load_rows(
-        &self,
-        entry: &SSTableEntry,
-        section: SectionEntry,
-        len: usize,
-    ) -> io::Result<(Vec<Vec<u8>>, Reads)> {
-        let start = Instant::now();
-        let stored = self.objects.get(&entry.object_key).await?;
-        let stored = stored
-            .ok_or_else(|| io::Error::other("the manifest references it, but it's missing"))?;
-        let mut reads = Reads { fetched: stored.len(), fetch: start.elapsed(), ..Reads::default() };
-
-        let (bytes, took) = load_section(&stored, section, |mut bytes| {
-            rows::decode(&mut bytes, len, &self.layout, &self.schema, &entry.codecs)?;
-            Ok(bytes)
-        })?;
-        reads += took;
-        Ok((vec![bytes], reads))
-    }
-
-    /// Fetches and loads the `missing` sections of a columnar sstable of `len` rows, and returns
-    /// what that took.
+    /// Fetches and loads the `missing` sections of an sstable, and returns what that took.
     ///
     /// Each stretch of them that sit together in the file is one request, and the requests are made
     /// at once. So is each section loaded, in a task of its own.
-    async fn load_columns(
+    async fn load_sections(
         &self,
         entry: &SSTableEntry,
-        len: usize,
         missing: Vec<usize>,
     ) -> io::Result<(Vec<Vec<u8>>, Reads)> {
         let start = Instant::now();
-        let lengths: Vec<u64> = entry.sections.iter().map(|section| section.stored).collect();
-        let ranges = columns::section_ranges(&lengths, &missing);
-        let stretches = columns::coalesce(&ranges);
+        let sections = sstable::locate(entry, &self.schema, &missing);
+        let ranges: Vec<_> = sections.iter().map(|section| section.range.clone()).collect();
+        let stretches = fetch::coalesce(&ranges);
         let requests = stretches
             .iter()
             .map(|stretch| self.objects.get_range(&entry.object_key, stretch.clone()));
@@ -270,18 +221,11 @@ impl TableStore {
             ..Reads::default()
         };
 
-        let places = columns::in_stretches(&ranges, &stretches);
-        let stored = stored_columns(&self.schema, &entry.codecs, |_| 0);
+        let places = fetch::in_stretches(&ranges, &stretches);
         let mut loading = JoinSet::new();
-        for (i, (stretch, range)) in missing.into_iter().zip(places) {
+        for (i, (section, (stretch, range))) in sections.into_iter().zip(places).enumerate() {
             let fetched = Arc::clone(&fetched);
-            let (section, column) = (entry.sections[i], stored.get(i).cloned());
-            loading.spawn(async move {
-                let loaded = load_section(&fetched[stretch][range], section, |bytes| {
-                    columns::decode(bytes, column, len, section.size)
-                });
-                (i, loaded)
-            });
+            loading.spawn(async move { (i, load_section(section, &fetched[stretch][range])) });
         }
         // They finish in any order, and are returned in the file's.
         let mut sections = BTreeMap::new();
@@ -311,24 +255,13 @@ impl TableStore {
     }
 }
 
-/// Checks and decompresses a `section`, `stored` so, and decodes it with `decode`. Also returns
-/// what that took.
-fn load_section(
-    stored: &[u8],
-    section: SectionEntry,
-    decode: impl FnOnce(Vec<u8>) -> io::Result<Vec<u8>>,
-) -> io::Result<(Vec<u8>, Reads)> {
+/// Decompresses and decodes a `section`, `stored` so. Also returns what that took.
+fn load_section(section: StoredSection, stored: &[u8]) -> io::Result<(Vec<u8>, Reads)> {
     let start = Instant::now();
-    if checksum(stored) != section.checksum {
-        return Err(corrupt("its checksum doesn't match"));
-    }
-    let bytes = decompress(stored, section.compression, section.packed)?;
+    let bytes = section.decompress(stored)?;
     let decompress = start.elapsed();
     let start = Instant::now();
-    let bytes = decode(bytes)?;
-    if bytes.len() != section.size {
-        return Err(corrupt("it doesn't have the size the manifest says"));
-    }
+    let bytes = section.decode(bytes)?;
     let load = start.elapsed();
     let reads = Reads { decompressed: bytes.len(), decompress, load, ..Reads::default() };
     Ok((bytes, reads))
@@ -339,80 +272,20 @@ fn dropped() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "the table was dropped")
 }
 
-/// An sstable to write, and what the manifest says of it (see `SSTableEntry`).
-struct Encoded {
-    format_version: u32,
-    bytes: Vec<u8>,
-    codecs: Vec<Codecs>,
-    sections: Vec<SectionEntry>,
-}
-
-/// `entries`, in ascending key order, as an sstable of a table of `schema`, whose rows are laid out
-/// as `layout`. They're freed before a columnar one is compressed, which takes memory of its own.
-async fn encode(entries: Vec<Entry>, schema: &TableSchema, layout: &Layout) -> io::Result<Encoded> {
-    let codecs: Vec<Codecs> = schema.columns().iter().map(|column| column.codecs.clone()).collect();
-    Ok(match schema.storage() {
-        Storage::Tabular => {
-            let compression = schema.compression();
-            let (bytes, section) = block_in_place(|| {
-                let rows = rows::encode(&entries, layout, schema, &codecs)?;
-                let size = rows.len();
-                store(rows, size, compression)
-            })?;
-            let sections = vec![section];
-            Encoded { format_version: ROWS_V1, bytes, codecs, sections }
-        }
-        Storage::Columnar => {
-            let rows = entries.len();
-            let sections = block_in_place(|| columns::sections(&entries, schema, &codecs))?;
-            drop(entries);
-            let (bytes, sections) = compress_sections(sections).await?;
-            let bytes = columns::file(rows, &bytes);
-            Encoded { format_version: COLUMNS_V1, bytes, codecs, sections }
-        }
-    })
-}
-
 /// Compresses `sections`, as many at once as there are cores, and returns them in the same order,
 /// with what the manifest says of each. Each can take seconds, so they run on tokio's blocking
 /// threads, which leaves its workers to other statements.
-async fn compress_sections(
-    sections: Vec<Section>,
-) -> io::Result<(Vec<Vec<u8>>, Vec<SectionEntry>)> {
+async fn store_sections(sections: Vec<Section>) -> io::Result<(Vec<Vec<u8>>, Vec<SectionEntry>)> {
     let cores = Handle::current().metrics().num_workers();
-    let mut compressed: Vec<(usize, (Vec<u8>, SectionEntry))> =
+    let mut stored: Vec<(usize, (Vec<u8>, SectionEntry))> =
         stream::iter(sections.into_iter().enumerate())
             .map(|(i, section)| async move {
-                let compression = section.compression;
-                let compress = move || {
-                    let (bytes, size) = section.encode();
-                    store(bytes, size, compression)
-                };
-                let compressed = spawn_blocking(compress).await.map_err(io::Error::other)?;
-                io::Result::Ok((i, compressed?))
+                let stored = spawn_blocking(|| section.store()).await.map_err(io::Error::other)?;
+                io::Result::Ok((i, stored?))
             })
             .buffer_unordered(cores)
             .try_collect()
             .await?;
-    compressed.sort_unstable_by_key(|&(i, _)| i);
-    Ok(compressed.into_iter().map(|(_, section)| section).unzip())
-}
-
-/// `bytes`, of a section of `size` bytes unpacked, compressed with `compression`, as the file holds
-/// them, and what the manifest says of them.
-fn store(
-    bytes: Vec<u8>,
-    size: usize,
-    compression: Compression,
-) -> io::Result<(Vec<u8>, SectionEntry)> {
-    let packed = bytes.len();
-    let stored = compress(bytes, compression)?;
-    let section = SectionEntry {
-        stored: stored.len() as u64,
-        packed,
-        size,
-        compression,
-        checksum: checksum(&stored),
-    };
-    Ok((stored, section))
+    stored.sort_unstable_by_key(|&(i, _)| i);
+    Ok(stored.into_iter().map(|(_, section)| section).unzip())
 }

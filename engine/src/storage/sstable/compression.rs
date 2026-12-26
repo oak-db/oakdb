@@ -1,7 +1,7 @@
 //! How sstables are compressed and checked.
 
-use super::Compression;
-use super::encoding::corrupt;
+use super::corrupt;
+use crate::storage::Compression;
 use crc_fast::CrcAlgorithm;
 use lz4::liblz4::{BlockChecksum, BlockMode, BlockSize, ContentChecksum};
 use std::io::{self, Read, Write};

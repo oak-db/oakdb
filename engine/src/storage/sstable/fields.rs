@@ -1,17 +1,13 @@
 //! How values are written into an sstable and checked when it's read back, for both formats: rows
 //! (`rows`) and columns (`columns`).
 
-use super::codecs::{StoredColumn, decode_values};
-use super::{Entry, Record};
+use super::corrupt;
+use super::transforms::{StoredColumn, decode_values};
 use crate::jit::layout::{self, Field, Place};
 use crate::row::{self, DataType, Value};
+use crate::storage::{Entry, Record};
 use std::io;
 use std::mem::size_of;
-
-/// Why a file can't be read as an sstable: `what` is wrong with it.
-pub(super) fn corrupt(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("corrupt sstable: {what}"))
-}
 
 /// Checks that each of `entries`' rows has one value per column, of `columns`.
 ///
@@ -31,8 +27,8 @@ pub(super) fn check_row_widths(entries: &[Entry], columns: usize) -> io::Result<
     Ok(())
 }
 
-/// Calls `write(row, column, value)` for every value, `None` for a `NULL`. A tombstone writes only its key columns, as
-/// `key` lists them, and is marked in `deleted`.
+/// Calls `write(row, column, value)` for every value, `None` for a `NULL`. A tombstone writes only
+/// its key columns, as `key` lists them, and is marked in `deleted`.
 pub(super) fn write_entries(
     entries: &[Entry],
     key: &[usize],
