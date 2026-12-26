@@ -76,7 +76,7 @@ pub(super) fn unpack(
     let mut reader = Reader::new("sstable", bytes);
     let fields = rows.checked_mul(width).filter(|&fields| fields <= size);
     let fields = fields.ok_or_else(|| reader.corrupt("a section is smaller than its rows"))?;
-    let mut section = Section { bytes: Vec::new(), fields, width, size, referenced };
+    let mut section = Unpacking { bytes: Vec::new(), fields, width, size, referenced };
     section
         .bytes
         .try_reserve_exact(size)
@@ -103,7 +103,7 @@ fn split_bytes(values: &Values, packed: &mut Vec<u8>) {
     }
 }
 
-fn join_bytes(reader: &mut Reader, section: &mut Section, rows: usize) -> io::Result<()> {
+fn join_bytes(reader: &mut Reader, section: &mut Unpacking, rows: usize) -> io::Result<()> {
     let split = reader.take(section.fields)?;
     for (i, field) in section.bytes.chunks_exact_mut(section.width).enumerate() {
         for (j, byte) in field.iter_mut().enumerate() {
@@ -130,7 +130,7 @@ fn rle(values: &Values, packed: &mut Vec<u8>) -> usize {
     put_items(values, runs.iter().map(|(_, item)| *item), packed)
 }
 
-fn unrle(reader: &mut Reader, section: &mut Section, rows: usize) -> io::Result<()> {
+fn unrle(reader: &mut Reader, section: &mut Unpacking, rows: usize) -> io::Result<()> {
     let runs = count(reader)?;
     let lengths =
         reader.take(runs.checked_mul(4).ok_or_else(|| reader.corrupt("too many runs"))?)?;
@@ -176,7 +176,7 @@ fn dictionary(values: &Values, packed: &mut Vec<u8>) -> usize {
     text
 }
 
-fn undictionary(reader: &mut Reader, section: &mut Section, rows: usize) -> io::Result<()> {
+fn undictionary(reader: &mut Reader, section: &mut Unpacking, rows: usize) -> io::Result<()> {
     let len = count(reader)?;
     let items = (0..len).map(|_| section.item(reader)).collect::<io::Result<Vec<_>>>()?;
     let width = code_width(len);
@@ -240,7 +240,7 @@ fn bitpack(values: &Values, packed: &mut Vec<u8>) {
     }
 }
 
-fn unbitpack(reader: &mut Reader, section: &mut Section, rows: usize) -> io::Result<()> {
+fn unbitpack(reader: &mut Reader, section: &mut Unpacking, rows: usize) -> io::Result<()> {
     let width = section.width;
     let bits = u32::try_from(width * 8).map_err(|_| reader.corrupt("a field is too wide"))?;
     let mask = u128::MAX >> (128 - bits);
@@ -312,7 +312,7 @@ fn put_items<'a>(
 }
 
 /// A section being unpacked: its fields, then its text.
-struct Section {
+struct Unpacking {
     bytes: Vec<u8>,
     /// Where the text starts.
     fields: usize,
@@ -322,7 +322,7 @@ struct Section {
     referenced: bool,
 }
 
-impl Section {
+impl Unpacking {
     /// Reads an item, as `put_items` wrote it. A referenced value's bytes are added to the text, and
     /// it's returned as the field that points at them.
     fn item(&mut self, reader: &mut Reader) -> io::Result<Vec<u8>> {

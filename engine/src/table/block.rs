@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, Range};
 use storage::Entry;
 use storage::layout::{self, Field, Layout};
-use storage::sstable::{self, ROWS_HEADER_LEN};
+use storage::sstable::{self, Rows};
 
 // Fields are little-endian in memory and on disk. Compiled code reads blocks in place, so the
 // engine needs a little-endian CPU.
@@ -55,15 +55,8 @@ pub(super) struct Block {
 
 /// A block's rows: as rows, or held as columns.
 enum Data {
-    /// Header, rows, deleted flags (at `deleted_at`), then strings. A memtable block has no
-    /// strings. It's one buffer, as the sstable is: it's read in place, and its `TEXT` fields point
-    /// into its strings, so it can't be split or moved.
-    Rows {
-        bytes: Bytes,
-        deleted_at: usize,
-        /// Where a row puts each field.
-        layout: Layout,
-    },
+    /// One buffer, as the sstable is, read in place.
+    Rows(Rows<Bytes>),
     /// Each field's values, deltas undone, strings pointing at their text. Also a columnar
     /// table's memtable.
     Columns {
@@ -101,8 +94,7 @@ impl Block {
         schema: &TableSchema,
     ) -> Block {
         let section = sections.remove(&0).expect("a row sstable is read whole");
-        let deleted_at = ROWS_HEADER_LEN + len * layout.size;
-        let data = Data::Rows { bytes: Bytes::Cached(section), deleted_at, layout: layout.clone() };
+        let data = Data::Rows(Rows::new(Bytes::Cached(section), len, layout.clone()));
         Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), len)
     }
 
@@ -129,26 +121,19 @@ impl Block {
         layout: &Layout,
         schema: &TableSchema,
     ) -> Block {
-        let fields = layout::fields(schema);
+        let len = entries.len();
         let data = match schema.storage() {
             Storage::Columnar => {
-                let (sections, deleted) =
-                    sstable::lay_out_columns(&entries, schema, |c, value, bytes| {
-                        layout::write(value, fields[c], bytes);
-                    });
+                let (sections, deleted) = sstable::columns_in_memory(&entries, schema);
                 let sections = sections.into_iter().map(|section| Some(Bytes::Own(section)));
                 Data::Columns { sections: sections.collect(), deleted: Bytes::Own(deleted) }
             }
             Storage::Tabular => {
-                let (bytes, deleted_at) =
-                    sstable::lay_out_rows(&entries, layout, schema, |c, value, bytes| {
-                        layout::write(value, fields[c], bytes);
-                    });
-                Data::Rows { bytes: Bytes::Own(bytes), deleted_at, layout: layout.clone() }
+                let bytes = sstable::rows_in_memory(&entries, layout, schema);
+                Data::Rows(Rows::new(Bytes::Own(bytes), len, layout.clone()))
             }
         };
-        let len = entries.len();
-        Block::new(fields, schema.key().to_vec(), data, entries, len)
+        Block::new(layout::fields(schema), schema.key().to_vec(), data, entries, len)
     }
 
     fn new(
@@ -174,10 +159,7 @@ impl Block {
     pub(super) fn field(&self, i: usize, f: usize) -> Option<&[u8]> {
         let size = layout::field_size(self.fields[f]);
         match &self.data {
-            Data::Rows { bytes, layout, .. } => {
-                let at = ROWS_HEADER_LEN + i * layout.size + layout.offsets[f];
-                Some(&bytes[at..at + size])
-            }
+            Data::Rows(rows) => Some(rows.field(i, f, size)),
             Data::Columns { sections, .. } => {
                 Some(&sections[f].as_ref()?[i * size..(i + 1) * size])
             }
@@ -186,14 +168,14 @@ impl Block {
 
     /// Pushes a pointer to each live row in `range` of a block of rows, valid while the block
     /// lives.
-    pub(super) fn push_row_pointers(&self, range: Range<usize>, rows: &mut Vec<*const u8>) {
-        let Data::Rows { bytes, layout, .. } = &self.data else {
+    pub(super) fn push_row_pointers(&self, range: Range<usize>, pointers: &mut Vec<*const u8>) {
+        let Data::Rows(rows) = &self.data else {
             unreachable!("a scan of rows meets only blocks of rows");
         };
-        let deleted = &self.deleted()[range.clone()];
+        let deleted = &rows.deleted()[range.clone()];
         for (i, &flag) in range.zip(deleted) {
             if flag == 0 {
-                rows.push(bytes[ROWS_HEADER_LEN + i * layout.size..].as_ptr());
+                pointers.push(rows.pointer(i));
             }
         }
     }
@@ -258,7 +240,7 @@ impl Block {
     /// Each row's deleted flag, 1 for a tombstone, in either shape.
     fn deleted(&self) -> &[u8] {
         match &self.data {
-            Data::Rows { bytes, deleted_at, .. } => &bytes[*deleted_at..*deleted_at + self.len],
+            Data::Rows(rows) => rows.deleted(),
             Data::Columns { deleted, .. } => deleted,
         }
     }

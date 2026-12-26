@@ -53,23 +53,21 @@ impl AsofJoin {
         strict: bool,
         keeps_unmatched: bool,
     ) -> Self {
-        let (l, r) = (layout::fields(left.schema()), layout::fields(right.schema()));
-        let (l_columns, r_columns) =
-            (left.schema().columns().len(), right.schema().columns().len());
+        let (l, r) = (RowFields::of(left.schema()), RowFields::of(right.schema()));
+        let (l_columns, r_columns) = (l.columns().len(), r.columns().len());
         let of_left = |f| if f < l_columns { f } else { f + r_columns };
-        let of_right = |f| if f < r_columns { l_columns + f } else { l.len() + f };
+        let of_right = |f| if f < r_columns { l_columns + f } else { l.all.len() + f };
 
         let mut fields =
-            [&l[..l_columns], &r[..r_columns], &l[l_columns..], &r[r_columns..]].concat();
+            [l.columns(), r.columns(), &l.all[l_columns..], &r.all[r_columns..]].concat();
         let unmatched = keeps_unmatched.then_some(fields.len());
         fields.extend(unmatched.map(|_| Field::of(DataType::Bool)));
 
-        let l_flags = layout::null_flags(left.schema()).into_iter().map(|f| f.map(of_left));
-        let r_flags = layout::null_flags(right.schema()).into_iter();
-        let r_flags = r_flags.map(|f| f.map(of_right).or(unmatched));
+        let l_flags = l.null_flags.iter().map(|f| f.map(of_left));
+        let r_flags = r.null_flags.iter().map(|f| f.map(of_right).or(unmatched));
         AsofJoin {
-            left: (0..l.len()).map(of_left).collect(),
-            right: (0..r.len()).map(of_right).collect(),
+            left: (0..l.all.len()).map(of_left).collect(),
+            right: (0..r.all.len()).map(of_right).collect(),
             fields: RowFields { all: fields, null_flags: l_flags.chain(r_flags).collect() },
             unmatched,
             compared: left.schema().key()[..=equal].to_vec(),

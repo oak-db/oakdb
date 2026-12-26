@@ -9,13 +9,15 @@
 
 mod columns;
 mod compression;
+mod decoded;
 mod fields;
 mod packers;
 mod rows;
 mod transforms;
 
-pub use columns::lay_out as lay_out_columns;
-pub use rows::{HEADER_LEN as ROWS_HEADER_LEN, lay_out as lay_out_rows};
+pub use columns::in_memory as columns_in_memory;
+pub use decoded::Decoded;
+pub use rows::{Rows, in_memory as rows_in_memory};
 
 use super::manifest::{SSTableEntry, SectionEntry};
 use crate::{Entry, checksum, layout};
@@ -212,12 +214,12 @@ impl StoredSection {
         decompress(stored, self.entry.compression, self.entry.packed)
     }
 
-    /// Decodes `bytes`, decompressed, into the values `lay_out_rows` or `lay_out_columns` lays out.
-    /// What's returned must not move afterwards, or the pointers to its strings dangle.
+    /// Decodes `bytes`, decompressed, into what `rows_in_memory` or `columns_in_memory` lays out,
+    /// but with its text.
     ///
     /// # Errors
     /// If they don't hold what the manifest says, or a string is out of bounds or not UTF-8.
-    pub fn decode(self, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    pub fn decode(self, bytes: Vec<u8>) -> io::Result<Decoded> {
         let (rows, size) = (self.rows, self.entry.size);
         let decoded = match self.contents {
             Contents::Rows { columns, row_size } => rows::decode(bytes, &columns, row_size, rows)?,
@@ -226,7 +228,7 @@ impl StoredSection {
                 if bytes.len() != rows {
                     return Err(corrupt("the deleted section isn't a flag per row"));
                 }
-                bytes
+                Decoded::of_flags(bytes)
             }
         };
         if decoded.len() != size {
