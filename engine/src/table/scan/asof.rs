@@ -12,14 +12,16 @@
 
 use super::{MergedScan, Next, PART_ROWS, Part, Pointers, Reading, Reads, Run, first_not};
 use crate::jit::Batch;
-use crate::jit::layout::{self, Field, Layout, RowFields};
-use crate::row::{DataType, Value, ValueRef};
-use crate::storage::block::KeyRef;
-use crate::storage::{Storage, TableStore};
+use crate::table::TableStore;
+use crate::table::block::KeyRef;
+use language::schema::Storage;
+use language::types::DataType;
+use language::value::{Value, ValueRef};
 use std::cmp::Ordering;
 use std::io;
 use std::slice;
 use std::sync::Arc;
+use storage::layout::{self, Field, Layout, RowFields};
 
 /// Which rows a join matches, and the fields of a joined row: both tables' columns, the left's
 /// first, then both's flags (see `layout::fields`), then `unmatched`.

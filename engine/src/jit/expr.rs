@@ -2,14 +2,14 @@
 
 use super::arena::{self, Arena};
 use super::ir::Ir;
-use super::layout::RowFields;
 use super::structs;
 use crate::error::EvaluationError;
 use crate::functions::{self, Bodies};
 use crate::jit::{Expr, Input, Source};
-use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::{Functions, Signature};
 use language::typed::call_can_be_null;
+use language::types::DataType;
+use language::value::Value;
 use llvm_sys::core::{
     LLVMAddFunction, LLVMAddIncoming, LLVMAppendBasicBlockInContext, LLVMBuildBr, LLVMBuildCondBr,
     LLVMBuildPhi, LLVMBuildRet, LLVMConstNull, LLVMGetBasicBlockParent, LLVMGetInsertBlock,
@@ -18,6 +18,8 @@ use llvm_sys::core::{
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use llvm_sys::{LLVMIntPredicate, LLVMLinkage};
 use std::ffi::CString;
+use storage::layout::RowFields;
+use storage::row::INLINE_LEN;
 
 /// The row the loop is on, and what emitting its values needs.
 pub(crate) struct RowContext<'a> {

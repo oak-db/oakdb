@@ -9,7 +9,7 @@
 //! [rows: u64][sections but the deleted one: u64]
 //! [each section's stored length: (columns + nullable columns + 1) * u64]
 //! [a section per column, compressed, if it is]
-//!     [values: rows * field size]     -- each as in a row (see `jit::layout`)
+//!     [values: rows * field size]     -- each as in a row (see `layout`)
 //!     [text]                          -- for a TEXT, its contents, back to back
 //! [a section per nullable column, bit-packed, and compressed as the table is]
 //!     [flags: rows * u8]              -- 1 for a NULL
@@ -24,16 +24,20 @@ use super::fields::{decode_rows, encode_field, write_entries};
 use super::packers::{self, Values};
 use super::transforms::{StoredColumn, encode_values, stored_columns};
 use super::{Contents, Section, corrupt};
-use crate::jit::layout::{self, Place};
-use crate::row::Value;
-use crate::storage::{Codecs, Entry, TableSchema};
+use crate::Entry;
+use crate::layout::{self, Place};
+use language::schema::{Codecs, TableSchema};
+use language::value::Value;
 use std::io;
 use std::mem::{size_of, take};
 
 /// `entries`, of a table of `schema`, as a section per field of `layout::fields`, and their deleted
 /// flags. `write(column, value, field)` writes each column's field; a `NULL`'s repeats the previous
 /// row's, which compresses well.
-pub(in crate::storage) fn lay_out(
+///
+/// # Panics
+/// If a row has a `NULL` in a column that isn't nullable.
+pub fn lay_out(
     entries: &[Entry],
     schema: &TableSchema,
     mut write: impl FnMut(usize, &Value, &mut [u8]),

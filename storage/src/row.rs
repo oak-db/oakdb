@@ -1,7 +1,7 @@
 //! A table's rows, and how values are written as bytes: in a field of a row, or one after another.
 
-pub use language::types::{DataType, TimeUnit};
-pub use language::value::{Value, ValueRef};
+use language::types::DataType;
+use language::value::{Value, ValueRef};
 
 /// One table row's values, in the table's declared column order; `None` for a `NULL`.
 #[derive(Debug, Clone, PartialEq)]
@@ -9,7 +9,7 @@ pub struct Row(pub Box<[Option<Value>]>);
 
 impl Row {
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 }
@@ -56,6 +56,7 @@ macro_rules! with_primitive {
 ///
 /// # Panics
 /// If `field` is shorter than `value`.
+#[inline]
 pub fn write_inline(value: ValueRef, field: &mut [u8]) {
     with_primitive!(value, x => {
         let bytes = x.to_le_bytes();
@@ -78,7 +79,8 @@ pub fn write_inline(value: ValueRef, field: &mut [u8]) {
 /// # Safety
 /// A `TEXT`'s bytes must be UTF-8.
 #[must_use]
-pub unsafe fn read_inline(data_type: DataType, field: &[u8]) -> ValueRef<'_> {
+#[inline]
+pub(crate) unsafe fn read_inline(data_type: DataType, field: &[u8]) -> ValueRef<'_> {
     macro_rules! read {
         ($primitive:ty) => {
             <$primitive>::from_le_bytes(
@@ -116,7 +118,8 @@ pub unsafe fn read_inline(data_type: DataType, field: &[u8]) -> ValueRef<'_> {
 /// # Panics
 /// If the length is past the field's end.
 #[must_use]
-pub fn inline_bytes(field: &[u8]) -> &[u8] {
+#[inline]
+pub(crate) fn inline_bytes(field: &[u8]) -> &[u8] {
     let len = u32::from_le_bytes(field[..INLINE_LEN].try_into().expect("a u32"));
     &field[INLINE_LEN..INLINE_LEN + len as usize]
 }
@@ -124,6 +127,7 @@ pub fn inline_bytes(field: &[u8]) -> &[u8] {
 /// Appends `value` to `bytes`, so that values read back one after another: a number, `BOOL` or
 /// `TIME` as `write_inline` writes it, and a `TEXT` or `BLOB` as its length in bytes, a `u64`, then
 /// its bytes.
+#[inline]
 pub fn append(value: ValueRef, bytes: &mut Vec<u8>) {
     with_primitive!(value, x => bytes.extend_from_slice(&x.to_le_bytes()), value => {
         bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
@@ -133,6 +137,7 @@ pub fn append(value: ValueRef, bytes: &mut Vec<u8>) {
 
 /// Reads a value of `data_type` from the start of `bytes`, as `append` wrote it, and moves `bytes`
 /// past it. `None` if `bytes` ends early, a `BOOL` isn't 0 or 1, or a `TEXT` isn't UTF-8.
+#[inline]
 pub fn read<'a>(data_type: DataType, bytes: &mut &'a [u8]) -> Option<ValueRef<'a>> {
     let mut take = |len: usize| {
         let (taken, rest) = bytes.split_at_checked(len)?;

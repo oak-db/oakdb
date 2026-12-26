@@ -13,7 +13,6 @@ publish = false
 bytesize = "2"
 clap = { version = "4", features = ["derive"] }
 api = { path = "../api" }
-crc-fast = "1.6"
 futures-util = "0.3"
 language = { path = "../language" }
 llvm-sys = "191"
@@ -21,10 +20,9 @@ num-traits = "0.2.19"
 object_store = { version = "0.14.3", features = ["aws"] }
 prost = "0.14"
 rand = "0.10.2"
+storage = { path = "../storage" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 tonic = "0.14"
-zstd = "0.13.3"
-lz4 = "1.28.1"
 
 [profile.release]
 lto = "fat"

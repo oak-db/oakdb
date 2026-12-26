@@ -10,7 +10,9 @@
 //! (see `min_max`).
 
 use super::format::{Reader, Writer};
-use crate::row::{self, DataType, Value, ValueRef};
+use crate::row;
+use language::types::DataType;
+use language::value::{Value, ValueRef};
 use std::cmp::Ordering;
 use std::io;
 
@@ -22,7 +24,7 @@ const CUT: u8 = 0x80;
 
 /// A key as the manifest keeps it (see the module's doc).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Bound {
+pub struct Bound {
     /// The key's values, in the key's order, up to and including a cut one.
     values: Vec<Value>,
     /// Whether the last of `values` was cut.
@@ -31,7 +33,7 @@ pub(super) struct Bound {
 
 impl Bound {
     /// The bound of `key`, a key's values in the key's order.
-    pub(super) fn of<'a>(key: impl IntoIterator<Item = ValueRef<'a>>) -> Bound {
+    pub fn of<'a>(key: impl IntoIterator<Item = ValueRef<'a>>) -> Bound {
         let mut values = Vec::new();
         for value in key {
             let (value, cut) = match value {
@@ -53,13 +55,16 @@ impl Bound {
 
     /// Its values for the key's first `n` columns, or fewer if one before was cut. No key it stands
     /// for comes before them.
-    pub(super) fn prefix(&self, n: usize) -> &[Value] {
+    #[must_use]
+    #[inline]
+    pub fn prefix(&self, n: usize) -> &[Value] {
         &self.values[..n.min(self.values.len())]
     }
 
     /// Writes the bound for the manifest: its values in the key's order, up to a cut one. A number,
-    /// `BOOL`, `TIME`, `DURATION` or `UUID` is its bytes, as `row::append` writes them. A `TEXT` or `BLOB` is a byte of
-    /// its length, at most `MAX_CUT`, with `CUT` set if it was cut, then its bytes.
+    /// `BOOL`, `TIME`, `DURATION` or `UUID` is its bytes, as `row::append` writes them. A `TEXT` or
+    /// `BLOB` is a byte of its length, at most `MAX_CUT`, with `CUT` set if it was cut, then its
+    /// bytes.
     pub(super) fn write(&self, writer: &mut Writer) {
         let last = self.values.len().saturating_sub(1);
         for (i, value) in self.values.iter().enumerate() {
@@ -105,7 +110,8 @@ impl Bound {
 
     /// How the bound compares with `key`, a key's values in the key's order, or its first few:
     /// in the columns both have, `Equal` if they may be the same.
-    pub(super) fn compare<'a>(&self, key: impl IntoIterator<Item = ValueRef<'a>>) -> Ordering {
+    #[inline]
+    pub fn compare<'a>(&self, key: impl IntoIterator<Item = ValueRef<'a>>) -> Ordering {
         let last = self.values.len().saturating_sub(1);
         for (i, (bound, key)) in self.values.iter().zip(key).enumerate() {
             let ordering = match (bound, key) {
@@ -126,7 +132,9 @@ impl Bound {
     }
 
     /// Whether every key the bound stands for comes before every key `other` stands for.
-    pub(super) fn before(&self, other: &Bound) -> bool {
+    #[must_use]
+    #[inline]
+    pub fn before(&self, other: &Bound) -> bool {
         let is_cut = |bound: &Bound, i| bound.cut && i == bound.values.len() - 1;
         for (i, (a, b)) in self.values.iter().zip(&other.values).enumerate() {
             let cut = is_cut(self, i) || is_cut(other, i);
@@ -155,11 +163,13 @@ fn write_bytes(writer: &mut Writer, bytes: &[u8], cut: bool) {
 }
 
 /// How `bound`, a cut value, compares with `key`: `Equal` if `key` starts with it.
+#[inline]
 fn starts(bound: &[u8], key: &[u8]) -> Ordering {
     bound.cmp(&key[..key.len().min(bound.len())])
 }
 
 /// How `a` and `b` compare in the bytes both have.
+#[inline]
 fn common(a: &[u8], b: &[u8]) -> Ordering {
     let n = a.len().min(b.len());
     a[..n].cmp(&b[..n])

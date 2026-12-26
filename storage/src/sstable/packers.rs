@@ -4,8 +4,8 @@
 //! Each works on a row's item: its field, or for a referenced `TEXT` or `BLOB`, its bytes. Unpacked,
 //! rows with the same `TEXT` or `BLOB` point at the same bytes, so the section takes less memory.
 
-use crate::storage::Packer;
-use crate::storage::format::Reader;
+use crate::format::Reader;
+use language::schema::Packer;
 use std::collections::HashMap;
 use std::io;
 use std::mem::size_of;

@@ -1,5 +1,5 @@
 //! What a `SELECT`'s filter can match, so its scan can skip the sstables and rows that hold none of
-//! it (see `storage::Ranges`).
+//! it (see `table::Ranges`).
 //!
 //! Only comparisons of a column with a constant count, joined by `AND` and `OR`; anything else
 //! matches everything, but a constant that keeps no row, `FALSE` or `NULL`. Every such comparison narrows its column's range. The key range comes from
@@ -11,8 +11,9 @@
 //! everything between its two sides.
 
 use crate::jit::{Expr, Input};
-use crate::row::{DataType, Value};
-use crate::storage::{ColumnRange, KeyRange, Ranges};
+use crate::table::{ColumnRange, KeyRange, Ranges};
+use language::types::DataType;
+use language::value::Value;
 
 /// What `filter` can match in a table of column types `types`, keyed by columns `key`. `filter`
 /// must already be folded (see `eval::fold`).

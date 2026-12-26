@@ -5,7 +5,8 @@
 //! `ir`'s builder is positioned in a block of a function in `ir.module`, and every value and type
 //! passed belongs to `ir.context`.
 
-use crate::row::{DataType, ValueRef};
+use language::types::DataType;
+use language::value::ValueRef;
 use llvm_sys::core::{
     LLVMAddAttributeAtIndex, LLVMAddFunction, LLVMAddGlobal, LLVMBuildAShr, LLVMBuildAdd,
     LLVMBuildAlloca, LLVMBuildAnd, LLVMBuildCall2, LLVMBuildCast, LLVMBuildExtractValue,

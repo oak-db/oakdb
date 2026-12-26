@@ -21,15 +21,9 @@
 
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use storage::Record;
 
 const MAX_HEIGHT: usize = 32;
-
-/// What a key holds: its row, or a tombstone marking it deleted.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Record<V> {
-    Present(V),
-    Tombstone,
-}
 
 /// A tower node for one real key. `next[i]` points to the next node at level `i`, or null at the
 /// end of that level's list. `next` is allocated with exactly as many slots as this node's height.

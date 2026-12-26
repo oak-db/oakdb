@@ -10,6 +10,7 @@ RUN apt-get update \
 
 COPY api/ /src/api/
 COPY language/ /src/language/
+COPY storage/ /src/storage/
 WORKDIR /src/engine
 
 COPY engine/ ./

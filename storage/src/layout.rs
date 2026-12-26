@@ -1,6 +1,6 @@
-//! How rows sit in the batches the compiled loop reads and writes: as arrays of C structs, one
-//! field per column, then a `BOOL` per nullable column, its flag, true if the column is `NULL`. Then
-//! the column's own field holds any value of its type.
+//! How rows are laid out, in memory and in an sstable: as arrays of C structs, one field per
+//! column, then a `BOOL` per nullable column, its flag, true if the column is `NULL`. Then the
+//! column's own field holds any value of its type.
 //!
 //! | Type                   | Field                                   |
 //! |------------------------|-----------------------------------------|
@@ -15,12 +15,13 @@
 //! | `BLOB`                 | `{ ptr, i64 }`: its bytes, and length   |
 //! | `BLOB(n) INLINE`       | as `TEXT(n) INLINE`, with its bytes     |
 //!
-//! `Layout` places the fields as C does: each at the next multiple of its alignment.
-//! sstables store rows in this same layout, so a scan reads them in place (see `storage::block`). A
-//! `TEXT` or `BLOB` field points into its source bytes, so it's only valid while they are.
+//! `Layout` places the fields as C does: each at the next multiple of its alignment. A `TEXT` or
+//! `BLOB` field points into its source bytes, so it's only valid while they are.
 
-use crate::row::{self, DataType, Value, ValueRef};
-use crate::storage::{ColumnSchema, ColumnType, TableSchema};
+use crate::row;
+use language::schema::{ColumnSchema, ColumnType, TableSchema};
+use language::types::DataType;
+use language::value::{Value, ValueRef};
 
 /// The offsets inside a referenced field, `{ ptr, i64 }`.
 const REFERENCE_POINTER: usize = 0;
@@ -50,6 +51,7 @@ impl Field {
     /// A field of `data_type` in its default place: a `TEXT` or `BLOB` is referenced, any other
     /// type inline.
     #[must_use]
+    #[inline]
     pub fn of(data_type: DataType) -> Self {
         let place = match data_type.bits() {
             Some(bits) => Place::Inline(bits as usize / 8),
@@ -60,6 +62,7 @@ impl Field {
 
     /// Whether it's an inline `TEXT` or `BLOB`, which is read in place rather than loaded.
     #[must_use]
+    #[inline]
     pub fn is_inline_bytes(self) -> bool {
         matches!((self.data_type, self.place), (DataType::Text | DataType::Blob, Place::Inline(_)))
     }
@@ -88,7 +91,8 @@ pub fn null_flags(schema: &TableSchema) -> Vec<Option<usize>> {
 
 /// Which field is the flag of each value of a row, where `nullable` says whether each has one, and
 /// they come after the values' own.
-pub(super) fn flags_after(nullable: impl ExactSizeIterator<Item = bool>) -> Vec<Option<usize>> {
+#[must_use]
+pub fn flags_after(nullable: impl ExactSizeIterator<Item = bool>) -> Vec<Option<usize>> {
     let mut flags = nullable.len()..;
     nullable.map(|nullable| if nullable { flags.next() } else { None }).collect()
 }
@@ -153,6 +157,7 @@ impl Layout {
 
 /// How many bytes `field` takes.
 #[must_use]
+#[inline]
 pub fn field_size(field: Field) -> usize {
     match field.place {
         Place::Inline(n) => n,
@@ -170,6 +175,7 @@ fn field_align(field: Field) -> usize {
 }
 
 /// Writes `value` into `bytes`, the start of its `field` in a row.
+#[inline]
 pub fn write(value: &Value, field: Field, bytes: &mut [u8]) {
     match (field.place, value) {
         (Place::Inline(n), _) => row::write_inline(value.as_ref(), &mut bytes[..n]),
@@ -180,6 +186,7 @@ pub fn write(value: &Value, field: Field, bytes: &mut [u8]) {
 }
 
 /// Writes a referenced field into `bytes`, pointing at `value`.
+#[inline]
 fn write_reference(value: &[u8], bytes: &mut [u8]) {
     let pointer = (value.as_ptr() as usize).to_le_bytes();
     bytes[REFERENCE_POINTER..REFERENCE_LEN].copy_from_slice(&pointer);
@@ -188,6 +195,7 @@ fn write_reference(value: &[u8], bytes: &mut [u8]) {
 
 /// What `field` holds where it has no value: zeroes, or an empty string.
 #[must_use]
+#[inline]
 pub fn no_value(field: Field) -> Vec<u8> {
     let mut bytes = vec![0; field_size(field)];
     if field.place == Place::Referenced {
@@ -240,6 +248,7 @@ pub unsafe fn copy_strings(fields: &mut [u8]) -> Box<[u8]> {
 /// # Safety
 /// A referenced field must point at bytes that outlive `bytes`. A `TEXT`'s bytes must be UTF-8.
 #[must_use]
+#[inline]
 pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
     let word = |at: usize| -> [u8; size_of::<usize>()] {
         bytes[at..at + size_of::<usize>()].try_into().expect("a word")

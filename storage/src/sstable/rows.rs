@@ -1,11 +1,10 @@
 //! An sstable stored by row, for a `TABULAR` table: a block of rows, compressed whole, if it is.
 //!
-//! Before that, it's laid out the way compiled code reads rows, so a scan reads it in place (see
-//! `block`):
+//! Before that, its rows are laid out as they are in memory, so they can be read in place:
 //!
 //! ```text
 //! [rows: u64]
-//! [row structs: rows * layout.size]   -- laid out by `jit::layout::Layout`
+//! [row structs: rows * layout.size]   -- laid out by `layout::Layout`
 //! [deleted: rows * u8]                -- 1 for a tombstone, whose key is all it holds
 //! [strings]                           -- every TEXT's contents, back to back
 //! ```
@@ -18,19 +17,23 @@
 use super::fields::{decode_rows, encode_field, write_entries};
 use super::transforms::{StoredColumn, encode_values, stored_columns};
 use super::{Contents, Section, corrupt};
-use crate::jit::layout::{self, Layout};
-use crate::row::Value;
-use crate::storage::{Codecs, Entry, TableSchema};
+use crate::Entry;
+use crate::layout::{self, Layout};
+use language::schema::{Codecs, TableSchema};
+use language::value::Value;
 use std::io;
 use std::mem::size_of;
 
 /// How many rows the block holds.
-pub(in crate::storage) const HEADER_LEN: usize = size_of::<u64>();
+pub const HEADER_LEN: usize = size_of::<u64>();
 
 /// `entries`, of a table of `schema`, as a header of their count, then their rows laid out as
 /// `layout`, then their deleted flags, at the returned offset. `write(column, value, field)` writes
 /// each column's field; a `NULL`'s repeats the previous row's, which compresses well.
-pub(in crate::storage) fn lay_out(
+///
+/// # Panics
+/// If a row has a `NULL` in a column that isn't nullable.
+pub fn lay_out(
     entries: &[Entry],
     layout: &Layout,
     schema: &TableSchema,

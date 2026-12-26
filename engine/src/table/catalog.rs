@@ -1,13 +1,11 @@
-use super::format::{Reader, Writer};
-use super::table::TableStore;
-use super::{Cache, ObjectStore, TableSchema};
+use super::store::TableStore;
+use super::{Cache, ObjectStore};
+use language::schema::TableSchema;
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
+use storage::catalog;
 use tokio::sync::Mutex;
-
-/// The catalog version this engine writes.
-const CURRENT_CATALOG_VERSION: u32 = 1;
 
 const CATALOG_KEY: &str = "catalog";
 
@@ -27,7 +25,7 @@ impl CatalogStore {
     pub async fn open(objects: ObjectStore, cache: Cache) -> io::Result<Self> {
         let mut store = CatalogStore { objects, tables: Mutex::default(), cache: Arc::new(cache) };
         match store.objects.get(CATALOG_KEY).await? {
-            Some(bytes) => *store.tables.get_mut() = read_catalog(&bytes)?,
+            Some(bytes) => *store.tables.get_mut() = catalog::read(&bytes)?,
             // Written now, so a bucket that doesn't exist fails here rather than at the first table.
             None => store.write_catalog(&BTreeSet::new()).await?,
         }
@@ -49,15 +47,9 @@ impl CatalogStore {
         self.objects.scoped(&format!("tables/{name}"))
     }
 
-    /// Writes the catalog (see `read_catalog`): `tables`.
+    /// Writes the catalog: `tables`.
     async fn write_catalog(&self, tables: &BTreeSet<String>) -> io::Result<()> {
-        let mut writer = Writer::default();
-        writer.u32(CURRENT_CATALOG_VERSION);
-        writer.len(tables.len());
-        for name in tables {
-            writer.string(name);
-        }
-        self.objects.put(CATALOG_KEY, writer.bytes).await
+        self.objects.put(CATALOG_KEY, catalog::write(tables)).await
     }
 
     /// The names of every table, in order.
@@ -117,17 +109,4 @@ impl CatalogStore {
         }
         Ok(())
     }
-}
-
-/// The names of a catalog of `bytes`, as `CatalogStore::write_catalog` wrote them: its version, then
-/// each name.
-///
-/// # Errors
-/// `InvalidData` if it's of a version this engine doesn't read, or isn't a catalog.
-fn read_catalog(bytes: &[u8]) -> io::Result<BTreeSet<String>> {
-    let mut reader = Reader::new("catalog", bytes);
-    reader.version(CURRENT_CATALOG_VERSION)?;
-    let tables = (0..reader.len()?).map(|_| reader.string()).collect::<io::Result<_>>()?;
-    reader.finish()?;
-    Ok(tables)
 }

@@ -2,7 +2,8 @@
 //! `Add<N>`. Integer operations fail when the result doesn't fit; float ones are IEEE.
 
 use crate::error::EvaluationError;
-use crate::row::{DataType, Value};
+use language::types::DataType;
+use language::value::Value;
 use num_traits::{CheckedNeg, CheckedRem, CheckedShl, CheckedShr, NumCast, PrimInt};
 
 /// The primitive of a number type.

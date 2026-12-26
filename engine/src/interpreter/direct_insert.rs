@@ -3,9 +3,10 @@
 use super::output::{rows, values_len};
 use super::state::EngineState;
 use crate::error::ExecuteError;
-use crate::row::{DataType, Value};
-use crate::storage::ColumnSchema;
 use api::engine::v1::{self as proto, ErrorCode};
+use language::schema::ColumnSchema;
+use language::types::DataType;
+use language::value::Value;
 use proto::column::Values;
 
 /// Adds `batch`'s rows to `table`. `schema` lists the table's columns, each once, in any order; a

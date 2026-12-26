@@ -6,13 +6,13 @@ use crate::functions::Bodies;
 use crate::interpreter::tables::Tables;
 use crate::interpreter::window::{Gather, GatherBuilder};
 use crate::interpreter::{eval, group, output, parts, ranges};
-use crate::jit::layout::{Layout, RowFields};
 use crate::jit::{self, AggregateQuery, RowQuery, Slot};
-use crate::row::DataType;
-use crate::storage::{ColumnRange, Ranges};
+use crate::table::{ColumnRange, Ranges};
 use language::functions::Functions;
 use language::typed;
+use language::types::DataType;
 use std::sync::Arc;
+use storage::layout::{Layout, RowFields};
 
 /// A `SELECT` resolved against its tables, ready to compile.
 pub(super) struct Plan {

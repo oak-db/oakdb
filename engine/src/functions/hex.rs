@@ -5,8 +5,8 @@ use crate::error::EvaluationError;
 use crate::jit::arena::MAX_VALUE;
 use crate::jit::expr::{Argument, RowContext, emit_computed};
 use crate::jit::ir::Ir;
-use crate::row::Value;
 use language::functions::Signature;
+use language::value::Value;
 use llvm_sys::LLVMIntPredicate::{LLVMIntEQ, LLVMIntSLT};
 use llvm_sys::core::{
     LLVMAddIncoming, LLVMAppendBasicBlockInContext, LLVMBuildCondBr, LLVMBuildPhi,
