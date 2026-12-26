@@ -4,9 +4,9 @@ name: Crates
 on:
   push:
     branches: [master]
-    paths: [language/**, storage/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
+    paths: [language/**, storage/**, api/**, cli/**, lsp/**, clippy.toml, rustfmt.toml, .github/workflows/crates.yml]
   pull_request:
-    paths: [language/**, storage/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
+    paths: [language/**, storage/**, api/**, cli/**, lsp/**, clippy.toml, rustfmt.toml, .github/workflows/crates.yml]
 
 jobs:
   check:
