@@ -14,13 +14,14 @@ mod packers;
 mod rows;
 mod transforms;
 
-pub(super) use columns::lay_out as lay_out_columns;
-pub(super) use rows::{HEADER_LEN as ROWS_HEADER_LEN, lay_out as lay_out_rows};
+pub use columns::lay_out as lay_out_columns;
+pub use rows::{HEADER_LEN as ROWS_HEADER_LEN, lay_out as lay_out_rows};
 
 use super::manifest::{SSTableEntry, SectionEntry};
-use super::{Codecs, Compression, Entry, Storage, TableSchema};
-use crate::jit::layout;
+use crate::Entry;
+use crate::layout;
 use compression::{checksum, compress, decompress};
+use language::schema::{Codecs, Compression, Storage, TableSchema};
 use std::io;
 use std::ops::Range;
 use transforms::StoredColumn;
@@ -32,14 +33,15 @@ const COLUMNS: u32 = 3;
 
 /// The format an sstable is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Format {
+pub enum Format {
     Rows,
     Columns,
 }
 
 impl Format {
     /// The one that new sstables of a table with `storage` are written in.
-    pub(super) fn of(storage: Storage) -> Format {
+    #[must_use]
+    pub fn of(storage: Storage) -> Format {
         match storage {
             Storage::Tabular => Format::Rows,
             Storage::Columnar => Format::Columns,
@@ -89,7 +91,7 @@ enum Contents {
 }
 
 /// A section to write, laid out but not encoded.
-pub(super) struct Section {
+pub struct Section {
     /// How many rows the sstable has.
     rows: usize,
     values: Vec<u8>,
@@ -104,7 +106,7 @@ pub(super) struct Section {
 ///
 /// # Errors
 /// If a row doesn't have one value per column.
-pub(super) fn lay_out(
+pub fn lay_out(
     format: Format,
     entries: &[Entry],
     schema: &TableSchema,
@@ -123,7 +125,7 @@ impl Section {
     ///
     /// # Errors
     /// If they can't be compressed.
-    pub(super) fn store(self) -> io::Result<(Vec<u8>, SectionEntry)> {
+    pub fn store(self) -> io::Result<(Vec<u8>, SectionEntry)> {
         let compression = self.compression;
         let (bytes, size) = self.encode();
         let packed = bytes.len();
@@ -155,7 +157,8 @@ impl Section {
 }
 
 /// The file of an sstable of `rows` rows, of its `sections`, as `Section::store` returned them.
-pub(super) fn assemble(format: Format, rows: usize, sections: Vec<Vec<u8>>) -> Vec<u8> {
+#[must_use]
+pub fn assemble(format: Format, rows: usize, sections: Vec<Vec<u8>>) -> Vec<u8> {
     match format {
         Format::Rows => rows::file(sections),
         Format::Columns => columns::file(rows, &sections),
@@ -163,7 +166,7 @@ pub(super) fn assemble(format: Format, rows: usize, sections: Vec<Vec<u8>>) -> V
 }
 
 /// A section to read from an sstable's file.
-pub(super) struct StoredSection {
+pub struct StoredSection {
     /// Where it is in the file.
     pub range: Range<u64>,
     /// How many rows the sstable has.
@@ -174,11 +177,8 @@ pub(super) struct StoredSection {
 
 /// The `wanted` sections, by their place in the file, of the sstable that `entry` lists, of a table
 /// of `schema`. They're in the file's order.
-pub(super) fn locate(
-    entry: &SSTableEntry,
-    schema: &TableSchema,
-    wanted: &[usize],
-) -> Vec<StoredSection> {
+#[must_use]
+pub fn locate(entry: &SSTableEntry, schema: &TableSchema, wanted: &[usize]) -> Vec<StoredSection> {
     let mut start = match entry.format {
         Format::Rows => 0,
         Format::Columns => columns::header_len(entry.sections.len()) as u64,
@@ -205,7 +205,7 @@ impl StoredSection {
     ///
     /// # Errors
     /// If they aren't the ones that were written.
-    pub(super) fn decompress(&self, stored: &[u8]) -> io::Result<Vec<u8>> {
+    pub fn decompress(&self, stored: &[u8]) -> io::Result<Vec<u8>> {
         if checksum(stored) != self.entry.checksum {
             return Err(corrupt("its checksum doesn't match"));
         }
@@ -217,7 +217,7 @@ impl StoredSection {
     ///
     /// # Errors
     /// If they don't hold what the manifest says, or a string is out of bounds or not UTF-8.
-    pub(super) fn decode(self, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    pub fn decode(self, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
         let (rows, size) = (self.rows, self.entry.size);
         let decoded = match self.contents {
             Contents::Rows { columns, row_size } => rows::decode(bytes, &columns, row_size, rows)?,

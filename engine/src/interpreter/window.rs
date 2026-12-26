@@ -16,11 +16,11 @@ mod rolling;
 use super::parts::SCAN_BATCH_ROWS;
 use super::profile::Ran;
 use crate::error::EvaluationError;
-use crate::jit::layout::{self, Field, Place};
 use crate::jit::{Batch, RowQuery, Rows};
-use crate::storage::Part;
+use crate::table::Part;
 use std::sync::Arc;
 use std::time::Instant;
+use storage::layout::{self, Field, Place};
 use tokio::sync::oneshot;
 
 pub(super) use plan::{Gather, GatherBuilder};

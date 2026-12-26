@@ -15,14 +15,16 @@
 use super::aggregate::{self, Accumulator};
 use super::arena::Arena;
 use super::expr::{RowContext, value_types};
-use super::layout::{self, Field, Layout};
 use super::orc::{Batch, Compiled};
 use crate::error::EvaluationError;
 use crate::jit::{Expr, Output, Query, Slot, Source};
-use crate::row::{self, DataType, Value};
+use language::types::DataType;
+use language::value::Value;
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use std::slice;
 use std::sync::Arc;
+use storage::layout::{self, Field, Layout};
+use storage::row;
 
 /// A query compiled to aggregate the rows that pass: per group, or all as one. Tasks may share it,
 /// each with `Aggregates` of its own.

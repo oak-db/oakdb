@@ -6,7 +6,7 @@ use crate::interpreter::eval::{self, Inputs};
 use crate::interpreter::order::Sorter;
 use crate::interpreter::output::Batches;
 use crate::jit;
-use crate::row::Value;
+use language::value::Value;
 
 /// How to compute a result row from a group's keys and aggregates. Computed by `eval`, not
 /// compiled: there are few rows, and an aggregate of no rows is `NULL`.

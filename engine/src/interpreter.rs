@@ -18,9 +18,9 @@ pub use state::EngineState;
 pub use window::MAX_ROWS;
 
 use crate::error::ExecuteError;
-use crate::storage::TableSchema;
 use api::engine::v1::{self as proto, ErrorCode};
 use language::functions::Functions;
+use language::schema::TableSchema;
 use language::typed;
 use language::{Context, syntax};
 use proto::StatementResult;

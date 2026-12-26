@@ -9,8 +9,8 @@ use super::{Function, emit_any_null, emit_binary, values_of};
 use crate::error::EvaluationError;
 use crate::jit::expr::{Argument, Emitted, RowContext};
 use crate::jit::ir::Ir;
-use crate::row::Value;
 use language::functions::Signature;
+use language::value::Value;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::prelude::LLVMValueRef;
 

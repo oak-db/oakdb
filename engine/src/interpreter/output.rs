@@ -4,13 +4,15 @@
 //! schema first, then the rows in batches.
 
 use crate::error::ExecuteError;
-use crate::row::{DataType, Row, Value, ValueRef};
 use api::engine::v1 as proto;
+use language::types::DataType;
+use language::value::{Value, ValueRef};
 use prost::Message;
 use prost::encoding::encoded_len_varint;
 use proto::column::Values;
 use proto::statement_result::Body;
 use proto::{StatementResult, Statistics};
+use storage::row::Row;
 use tokio::sync::mpsc;
 
 /// The most a gRPC client receives in one message by default.

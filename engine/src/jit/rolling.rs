@@ -19,7 +19,6 @@ use super::aggregate;
 use super::arena::Arena;
 use super::expr::{Emit, Emitted, Errors, RowAccess, RowContext, passed};
 use super::ir::Ir;
-use super::layout::Field;
 use super::orc::Jit;
 use super::query::{MERGE_SYMBOL, MergeFn, emit_pointer_at};
 use super::structs;
@@ -34,6 +33,7 @@ use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use std::ffi::CStr;
 use std::ops::Range;
 use std::ptr;
+use storage::layout::Field;
 
 /// The names `emit` gives the functions.
 const ADD_SYMBOL: &CStr = c"add";

@@ -6,13 +6,13 @@ use super::{Gathered, Lag, MAX_ROWS, Source, Window};
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
 use crate::interpreter::{eval, group};
-use crate::jit::layout::{Field, Layout, RowFields};
 use crate::jit::{self, Rolled, RollingQuery, RowQuery, Slot};
-use crate::row::DataType;
 use api::engine::v1::ErrorCode;
 use language::functions::Functions;
 use language::typed::{self, ValueInput, WindowFunction};
+use language::types::DataType;
 use std::sync::Arc;
+use storage::layout::{Field, Layout, RowFields};
 
 /// What to gather for a query's calls with an `OVER`, to compile into a `Window`.
 pub(in crate::interpreter) struct Gather {

@@ -26,18 +26,19 @@
 
 use super::expr::{self, Emit, Emitted, Errors, RowAccess, RowContext};
 use super::ir::Ir;
-use super::layout::{self, Field, Layout, RowFields};
 use super::query::MERGE_SYMBOL;
 use super::structs;
 use crate::functions::{AggregateFunction, emit_cast, quantile_q};
 use crate::jit::{Expr, Slot, Source};
-use crate::row::{DataType, Value};
+use language::types::DataType;
+use language::value::Value;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::core::{
     LLVMAddFunction, LLVMAppendBasicBlockInContext, LLVMBuildBr, LLVMBuildCondBr, LLVMBuildRet,
     LLVMGetBasicBlockParent, LLVMGetInsertBlock, LLVMGetParam, LLVMPositionBuilderAtEnd,
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
+use storage::layout::{self, Field, Layout, RowFields};
 
 /// A slot's accumulator, and which of the state's fields it and its set's `seen` byte are.
 pub(super) struct Accumulator {

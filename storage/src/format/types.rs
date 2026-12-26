@@ -2,8 +2,10 @@
 //! format, so a code never changes meaning.
 
 use super::{Reader, Writer};
-use crate::row::{DataType, TimeUnit};
-use crate::storage::{BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Transform};
+use language::schema::{
+    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Transform,
+};
+use language::types::{DataType, TimeUnit};
 use std::io;
 use std::num::NonZeroU32;
 
@@ -55,7 +57,7 @@ const ZSTD: u8 = 2;
 
 impl Writer {
     /// How many codecs there are, then each one's code, the packer's last.
-    pub fn codecs(&mut self, codecs: &Codecs) {
+    pub(crate) fn codecs(&mut self, codecs: &Codecs) {
         self.len(codecs.transforms.len() + usize::from(codecs.packer.is_some()));
         for transform in &codecs.transforms {
             self.u8(match transform {
@@ -74,7 +76,7 @@ impl Writer {
         }
     }
 
-    pub fn compression(&mut self, compression: Compression) {
+    pub(crate) fn compression(&mut self, compression: Compression) {
         match compression {
             Compression::None => self.u8(UNCOMPRESSED),
             Compression::Lz4(level) => {
@@ -137,7 +139,7 @@ impl Writer {
 
     /// `column`'s name, type, whether it's nullable, its codecs, and its own compression, if it has
     /// one.
-    pub fn column(&mut self, column: &ColumnSchema) {
+    pub(crate) fn column(&mut self, column: &ColumnSchema) {
         self.string(&column.name);
         self.column_type(column.column_type);
         self.u8(u8::from(column.nullable));
@@ -150,7 +152,7 @@ impl Writer {
 }
 
 impl Reader<'_> {
-    pub fn codecs(&mut self) -> io::Result<Codecs> {
+    pub(crate) fn codecs(&mut self) -> io::Result<Codecs> {
         let mut codecs = Codecs::default();
         for _ in 0..self.len()? {
             if codecs.packer.is_some() {
@@ -170,7 +172,7 @@ impl Reader<'_> {
         Ok(codecs)
     }
 
-    pub fn compression(&mut self) -> io::Result<Compression> {
+    pub(crate) fn compression(&mut self) -> io::Result<Compression> {
         Ok(match self.u8()? {
             UNCOMPRESSED => Compression::None,
             LZ4 => Compression::Lz4(self.u8()?),
@@ -226,7 +228,7 @@ impl Reader<'_> {
     }
 
     /// A column, as `Writer::column` wrote it.
-    pub fn column(&mut self) -> io::Result<ColumnSchema> {
+    pub(crate) fn column(&mut self) -> io::Result<ColumnSchema> {
         let name = self.string()?;
         let column_type = self.column_type()?;
         let nullable = self.u8()? != 0;
