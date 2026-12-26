@@ -1,11 +1,9 @@
-//! The codecs: how a column's values are encoded to compress better, and decoded back, in place.
-//!
-//! This file has the transforms, which rewrite each value in its field, in the column's order when
-//! writing and backwards when reading. A columnar section's packer comes after them (see
-//! `packing`).
+//! The transforms: the codecs that rewrite each value in its field, to compress better, in the
+//! column's order when writing and backwards when reading. A columnar section's packer comes after
+//! them (see `packers`).
 
-use super::{Codecs, Packer, TableSchema, Transform};
 use crate::jit::layout::{self, Field, Place};
+use crate::storage::{Codecs, Packer, TableSchema, Transform};
 use std::iter::repeat;
 use std::mem::size_of;
 
