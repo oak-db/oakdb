@@ -1,23 +1,16 @@
-//! How sstables are compressed and checked.
+//! How sstables are compressed.
 
 use super::corrupt;
-use crc_fast::CrcAlgorithm;
 use language::schema::Compression;
 use lz4::liblz4::{BlockChecksum, BlockMode, BlockSize, ContentChecksum};
 use std::io::{self, Read, Write};
-
-/// The checksum of `bytes`, as they're stored. It stands in for checking every value on read:
-/// loading a block only checks its strings.
-pub(super) fn checksum(bytes: &[u8]) -> u64 {
-    crc_fast::checksum(CrcAlgorithm::Crc64Nvme, bytes)
-}
 
 /// `bytes`, compressed with `compression`.
 pub(super) fn compress(bytes: Vec<u8>, compression: Compression) -> io::Result<Vec<u8>> {
     match compression {
         Compression::None => Ok(bytes),
         Compression::Lz4(level) => {
-            // Its checksums are left out: `checksum` covers what's stored.
+            // Its checksums are left out: the section's own covers what's stored.
             let mut encoder = lz4::EncoderBuilder::new()
                 .block_size(BlockSize::Max4MB)
                 .block_mode(BlockMode::Linked)

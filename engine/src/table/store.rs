@@ -9,7 +9,7 @@ use language::value::Value;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use storage::key::Bound;
 use storage::layout::{self, Layout};
 use storage::manifest::{self, SSTableEntry, SectionEntry};
@@ -95,9 +95,6 @@ impl TableStore {
     /// # Errors
     /// If the table was dropped, or the sstable or the manifest can't be written. Then the manifest
     /// doesn't list the sstable, and a retry writes it again in its place.
-    ///
-    /// # Panics
-    /// If the system clock is before the Unix epoch.
     pub async fn flush(&self, memtable: &Memtable) -> io::Result<()> {
         let entries = memtable.snapshot();
         // Sorted, so the first and last are the key bounds.
@@ -127,11 +124,6 @@ impl TableStore {
         let object_key = format!("{sequence}.sst");
         self.objects.put(&object_key, bytes).await?;
 
-        let created_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is before the Unix epoch")
-            .as_millis();
-
         // Listed only once the manifest is written, so a failed write is retried at the same key
         // rather than listed twice.
         let mut with = sstables.clone();
@@ -142,7 +134,6 @@ impl TableStore {
             first_key,
             last_key,
             min_max,
-            created_at_unix_ms,
             codecs,
             sections,
         });

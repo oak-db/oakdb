@@ -8,6 +8,7 @@
 //! - [`catalog`]: the names of the tables.
 
 pub mod catalog;
+mod checksum;
 mod format;
 pub mod key;
 pub mod layout;
