@@ -18,9 +18,8 @@ pub use columns::lay_out as lay_out_columns;
 pub use rows::{HEADER_LEN as ROWS_HEADER_LEN, lay_out as lay_out_rows};
 
 use super::manifest::{SSTableEntry, SectionEntry};
-use crate::Entry;
-use crate::layout;
-use compression::{checksum, compress, decompress};
+use crate::{Entry, checksum, layout};
+use compression::{compress, decompress};
 use language::schema::{Codecs, Compression, Storage, TableSchema};
 use std::io;
 use std::ops::Range;
@@ -135,7 +134,7 @@ impl Section {
             packed,
             size,
             compression,
-            checksum: checksum(&stored),
+            checksum: checksum::of(&stored),
         };
         Ok((stored, entry))
     }
@@ -206,7 +205,8 @@ impl StoredSection {
     /// # Errors
     /// If they aren't the ones that were written.
     pub fn decompress(&self, stored: &[u8]) -> io::Result<Vec<u8>> {
-        if checksum(stored) != self.entry.checksum {
+        // Stands in for checking every value: `decode` only checks strings.
+        if checksum::of(stored) != self.entry.checksum {
             return Err(corrupt("its checksum doesn't match"));
         }
         decompress(stored, self.entry.compression, self.entry.packed)
