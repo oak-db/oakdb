@@ -10,11 +10,10 @@ mod byte_split;
 mod dictionary;
 mod rle;
 
-use super::fields::{read_reference, write_reference};
+use super::fields::{REFERENCE_SIZE, read_reference, write_reference};
 use crate::format::Reader;
 use language::schema::Packer;
 use std::io;
-use std::mem::size_of;
 
 /// Packs `values`. Also returns the size of the section unpacked.
 pub(super) fn pack(packer: Packer, values: &Values) -> (Vec<u8>, usize) {
@@ -143,12 +142,15 @@ impl Unpacking<'_> {
         }
         let len = self.count()?;
         let value = self.reader.take(len)?;
+        if u32::try_from(len).is_err() {
+            return Err(self.reader.corrupt("a value is too long"));
+        }
         if self.bytes.len() + len > self.size {
             return Err(self.reader.corrupt("its text is longer than the manifest says"));
         }
         let start = self.bytes.len() - self.text_at;
         self.bytes.extend_from_slice(value);
-        let mut field = vec![0; 2 * size_of::<u64>()];
+        let mut field = vec![0; REFERENCE_SIZE];
         write_reference(start, len, &mut field);
         Ok(field)
     }

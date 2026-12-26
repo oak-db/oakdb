@@ -14,7 +14,7 @@ use language::value::ValueRef;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
-use storage::layout::{self, Field, Place};
+use storage::row::field::{self, Field};
 
 /// Aggregates of the same frames.
 pub(in crate::interpreter) struct Rolling {
@@ -126,7 +126,7 @@ impl Rolling {
             .values
             .iter()
             .map(|&field| Column {
-                values: layout::no_value(field).repeat(end - first),
+                values: vec![0; (end - first) * field.size()],
                 nulls: vec![1; end - first],
                 strings: Vec::new(),
             })
@@ -174,9 +174,9 @@ impl Rolling {
             row = first + next;
         }
         for (column, field) in results.iter_mut().zip(&self.values) {
-            if field.place == Place::Referenced {
+            if field.is_reference() {
                 // SAFETY: they point to the arena, or nowhere if there's no value.
-                column.strings.push(unsafe { layout::copy_strings(&mut column.values) });
+                column.strings.push(unsafe { field::copy_referenced(&mut column.values) });
             }
         }
         Ok(results)
@@ -316,7 +316,7 @@ impl Gathering {
         let field = window.gathered[i].field;
         let (chunk, row) = self.find(row);
         // SAFETY: it's a value of the field, and not a string.
-        match unsafe { layout::read_ref(field, chunk.columns[i].value(field, row)) } {
+        match unsafe { field::read_ref(field, chunk.columns[i].value(field, row)) } {
             ValueRef::I8(n) => n.into(),
             ValueRef::I16(n) => n.into(),
             ValueRef::I32(n) => n.into(),

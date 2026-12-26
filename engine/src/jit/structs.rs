@@ -1,12 +1,12 @@
-//! The LLVM types of the fields and rows that `layout` describes, and where LLVM places a struct's
+//! The LLVM types of the fields and rows that `storage::row` describes, and where LLVM places a struct's
 //! fields.
 
 use super::ir::Ir;
-use language::types::DataType;
 use llvm_sys::core::{LLVMArrayType2, LLVMCountStructElementTypes};
 use llvm_sys::prelude::{LLVMModuleRef, LLVMTypeRef};
 use llvm_sys::target::{LLVMABISizeOfType, LLVMGetModuleDataLayout, LLVMOffsetOfElement};
-use storage::layout::{Field, Layout, Place};
+use storage::row::Layout;
+use storage::row::field::Field;
 
 /// The struct of a row of `fields`, in order.
 pub(super) unsafe fn struct_type(ir: &Ir, fields: impl IntoIterator<Item = Field>) -> LLVMTypeRef {
@@ -18,11 +18,10 @@ pub(super) unsafe fn struct_type(ir: &Ir, fields: impl IntoIterator<Item = Field
 
 /// The LLVM type of `field`.
 pub(super) unsafe fn field_type(ir: &Ir, field: Field) -> LLVMTypeRef {
-    match (field.place, field.data_type) {
-        (Place::Inline(n), DataType::Text | DataType::Blob) => unsafe {
-            LLVMArrayType2(ir.i8, n as u64)
-        },
-        (_, data_type) => ir.type_of(data_type),
+    if field.is_inline_bytes() {
+        unsafe { LLVMArrayType2(ir.i8, field.size() as u64) }
+    } else {
+        ir.type_of(field.data_type())
     }
 }
 

@@ -12,7 +12,8 @@ use language::functions::Functions;
 use language::typed::{self, ValueInput, WindowFunction};
 use language::types::DataType;
 use std::sync::Arc;
-use storage::layout::{Field, Layout, RowFields};
+use storage::row::field::Field;
+use storage::row::{Layout, RowFields};
 
 /// What to gather for a query's calls with an `OVER`, to compile into a `Window`.
 pub(in crate::interpreter) struct Gather {
@@ -102,7 +103,11 @@ impl Gather {
                     query: Arc::new(query),
                     frame: rolling.frame,
                     partition: rolling.partition.clone(),
-                    values: rolling.values.iter().map(|value| Field::of(value.data_type)).collect(),
+                    values: rolling
+                        .values
+                        .iter()
+                        .map(|value| Field::from(value.data_type))
+                        .collect(),
                 });
             }
             Ok(Window {
@@ -238,7 +243,7 @@ impl<'a> GatherBuilder<'a> {
                 *argument = typed::Expr::Input(ValueInput::Column(i));
             }
         }
-        let field = Field::of(aggregate.signature.result);
+        let field = Field::from(aggregate.signature.result);
         let (rolling, value) = self.roll(frame, partition, aggregate);
         Ok(CallValue {
             field,
@@ -297,7 +302,7 @@ impl<'a> GatherBuilder<'a> {
     pub(in crate::interpreter) fn with_calls(&self) -> RowFields {
         let (columns, flags) = self.read.all.split_at(self.read.columns().len());
         let calls: Vec<Field> = self.calls.iter().map(|call| call.field).collect();
-        let of_calls = vec![Field::of(DataType::Bool); calls.len()];
+        let of_calls = vec![Field::from(DataType::Bool); calls.len()];
         let first = columns.len() + calls.len() + flags.len();
         let of_columns =
             self.read.null_flags.iter().map(|flag| flag.map(|flag| flag + calls.len()));
@@ -352,7 +357,7 @@ impl<'a> GatherBuilder<'a> {
     fn gathered_fields(&self) -> RowFields {
         let count = self.gathered.len();
         let mut all: Vec<Field> = self.gathered.iter().map(|gathered| gathered.field).collect();
-        all.resize(2 * count, Field::of(DataType::Bool));
+        all.resize(2 * count, Field::from(DataType::Bool));
         let flags = self.gathered.iter().zip(count..);
         let null_flags = flags.map(|(gathered, flag)| gathered.nullable.then_some(flag)).collect();
         RowFields { all, null_flags }
@@ -410,6 +415,6 @@ fn column(c: usize) -> jit::Expr {
 fn field_of(value: &jit::Expr, fields: &RowFields) -> Field {
     match value {
         jit::Expr::Input(jit::Input::Column(c)) => fields.columns()[*c],
-        value => Field::of(jit::value_type(value, fields)),
+        value => Field::from(jit::value_type(value, fields)),
     }
 }

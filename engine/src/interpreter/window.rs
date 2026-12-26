@@ -20,7 +20,7 @@ use crate::jit::{Batch, RowQuery, Rows};
 use crate::table::Part;
 use std::sync::Arc;
 use std::time::Instant;
-use storage::layout::{self, Field, Place};
+use storage::row::field::{self, Field};
 use tokio::sync::oneshot;
 
 pub(super) use plan::{Gather, GatherBuilder};
@@ -199,8 +199,8 @@ impl Windowed {
         let nulls = window.lags.iter().map(|lag| lag.nulls(&window, &rows)).collect();
         let missing = window.lags.iter().map(|lag| {
             let any = rows.own_start() < lag.offset;
-            let value = layout::no_value(window.gathered[lag.value].field);
-            value.repeat(if any { SCAN_BATCH_ROWS.min(rows.own().rows) } else { 0 })
+            let len = if any { SCAN_BATCH_ROWS.min(rows.own().rows) } else { 0 };
+            vec![0; len * window.gathered[lag.value].field.size()]
         });
         let missing = missing.collect();
         ran.merge += lagging.elapsed();
@@ -301,9 +301,9 @@ async fn gather(part: &mut Part, window: &Window, ran: &mut Ran) -> Result<Chunk
             if gathered.nullable {
                 query.append_nulls(i, &mut column.nulls);
             }
-            if gathered.field.place == Place::Referenced {
+            if gathered.field.is_reference() {
                 // SAFETY: as above.
-                let text = unsafe { layout::copy_strings(&mut column.values[start..]) };
+                let text = unsafe { field::copy_referenced(&mut column.values[start..]) };
                 column.strings.push(text);
             }
         }
@@ -367,7 +367,7 @@ impl Window {
 impl Column {
     /// The value of `row`, a `field`, and of those after it.
     fn value(&self, field: Field, row: usize) -> &[u8] {
-        &self.values[row * layout::field_size(field)..]
+        &self.values[row * field.size()..]
     }
 }
 
@@ -436,12 +436,12 @@ impl Gathering {
         let (a, b) = (self.find(a), self.find(b));
         columns.iter().all(|&i| {
             let field = gathered[i].field;
-            let size = layout::field_size(field);
+            let size = field.size();
             let [a, b] = [a, b].map(|(chunk, row)| &chunk.columns[i].value(field, row)[..size]);
             // SAFETY: the columns hold their strings' text.
             a == b
-                || field.place == Place::Referenced
-                    && unsafe { layout::read_ref(field, a) == layout::read_ref(field, b) }
+                || field.is_reference()
+                    && unsafe { field::read_ref(field, a) == field::read_ref(field, b) }
         })
     }
 }

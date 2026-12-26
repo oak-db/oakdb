@@ -16,8 +16,7 @@ use language::value::Value;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::LLVMOpcode;
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
-use storage::layout::Place;
-use storage::row::INLINE_LEN;
+use storage::row::field::INLINE_LEN;
 
 /// How two values compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,7 +195,7 @@ unsafe fn emit_string_order(
 ///     order = len < n ? -1 : len > n;
 /// ```
 ///
-/// Past its length, the field is `\0`s (see `row::INLINE_LEN`), so reading `n` bytes stays in it,
+/// Past its length, the field is `\0`s (see `field::INLINE_LEN`), so reading `n` bytes stays in it,
 /// and a field shorter than `n` sorts no later than the constant: before it if they differ there,
 /// and by length if they don't.
 unsafe fn emit_inline_order(
@@ -213,8 +212,7 @@ unsafe fn emit_inline_order(
         _ => return None,
     };
     let field = row.fields.all[*c];
-    let Place::Inline(width) = field.place else { return None };
-    if !field.is_inline_bytes() || constant.len() > width - INLINE_LEN {
+    if !field.is_inline_bytes() || INLINE_LEN + constant.len() > field.size() {
         return None;
     }
     let ir = row.ir;

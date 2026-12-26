@@ -33,7 +33,7 @@ use llvm_sys::prelude::{LLVMBasicBlockRef, LLVMTypeRef, LLVMValueRef};
 use std::ffi::CStr;
 use std::ops::Range;
 use std::ptr;
-use storage::layout::Field;
+use storage::row::field::Field;
 
 /// The names `emit` gives the functions.
 const ADD_SYMBOL: &CStr = c"add";
@@ -385,7 +385,7 @@ unsafe fn emit_roll(
                 let of_slots = aggregate::emit_values(&row, slots, &all);
                 let row = RowContext { slots: &of_slots, ..row };
                 for (value, out) in values.iter().zip(out.chunks(2)) {
-                    let ty = structs::field_type(ir, Field::of(value.data_type));
+                    let ty = structs::field_type(ir, Field::from(value.data_type));
                     emit_value(&row, value, ir.gep(ty, out[0], i), ir.gep(ir.i8, out[1], i));
                 }
                 ir.store_local(ir.add(i, ir.const_i64(1)), rows.at);

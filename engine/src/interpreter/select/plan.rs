@@ -12,7 +12,7 @@ use language::functions::Functions;
 use language::typed;
 use language::types::DataType;
 use std::sync::Arc;
-use storage::layout::{Layout, RowFields};
+use storage::row::{Layout, RowFields};
 
 /// A `SELECT` resolved against its tables, ready to compile.
 pub(super) struct Plan {
@@ -103,7 +103,7 @@ impl Plan {
 
         let filter =
             filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
-        let types: Vec<DataType> = fields.columns().iter().map(|field| field.data_type).collect();
+        let types: Vec<DataType> = fields.columns().iter().map(|field| field.data_type()).collect();
         let ranges = ranges::extract(filter.as_ref(), tables.key(), &types);
         let mut descending: Vec<bool> =
             select.order_by.iter().map(|order| order.descending).collect();

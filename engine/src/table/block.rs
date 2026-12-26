@@ -30,7 +30,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::{Deref, Range};
 use storage::Entry;
-use storage::layout::{self, Field, Layout};
+use storage::row::field::{self, Field};
+use storage::row::{Layout, RowFields};
 use storage::sstable::{self, Rows};
 
 // Fields are little-endian in memory and on disk. Compiled code reads blocks in place, so the
@@ -42,7 +43,7 @@ compile_error!("the engine only runs on little-endian machines");
 pub(super) struct Block {
     /// How many rows it holds, tombstones included.
     len: usize,
-    /// The table's fields, as `layout::fields` gives them, read or not.
+    /// The table's fields, as `RowFields` gives them, read or not.
     fields: Vec<Field>,
     /// Which of `fields` make the key, in the key's order.
     key: Vec<usize>,
@@ -95,7 +96,7 @@ impl Block {
     ) -> Block {
         let section = sections.remove(&0).expect("a row sstable is read whole");
         let data = Data::Rows(Rows::new(Bytes::Cached(section), len, layout.clone()));
-        Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), len)
+        Block::new(RowFields::of(schema).all, schema.key().to_vec(), data, Vec::new(), len)
     }
 
     /// A block over a columnar sstable's sections, of `len` rows of a table of `schema`, by their
@@ -106,7 +107,7 @@ impl Block {
         len: usize,
         schema: &TableSchema,
     ) -> Block {
-        let fields = layout::fields(schema);
+        let fields = RowFields::of(schema).all;
         let deleted = sections.remove(&fields.len()).expect("the deleted section is always read");
         let columns = (0..fields.len()).map(|c| sections.remove(&c).map(Bytes::Cached)).collect();
         let data = Data::Columns { sections: columns, deleted: Bytes::Cached(deleted) };
@@ -133,7 +134,7 @@ impl Block {
                 Data::Rows(Rows::new(Bytes::Own(bytes), len, layout.clone()))
             }
         };
-        Block::new(layout::fields(schema), schema.key().to_vec(), data, entries, len)
+        Block::new(RowFields::of(schema).all, schema.key().to_vec(), data, entries, len)
     }
 
     fn new(
@@ -157,7 +158,7 @@ impl Block {
 
     /// Field `f` of row `i`; `None` for one that wasn't read.
     pub(super) fn field(&self, i: usize, f: usize) -> Option<&[u8]> {
-        let size = layout::field_size(self.fields[f]);
+        let size = self.fields[f].size();
         match &self.data {
             Data::Rows(rows) => Some(rows.field(i, f, size)),
             Data::Columns { sections, .. } => {
@@ -219,7 +220,7 @@ impl Block {
         for (section, &field) in sections.iter().zip(&self.fields) {
             match section {
                 Some(section) => {
-                    let size = layout::field_size(field);
+                    let size = field.size();
                     run.push(section[range.start * size..].as_ptr());
                 }
                 None => run.push(std::ptr::null()),
@@ -256,7 +257,7 @@ impl Block {
         // SAFETY: a TEXT field points at UTF-8 that `StoredSection::decode` checked, or into
         // `_memtable_entries`, and either lives as long as `self`. It checked an inline TEXT in
         // place, and `from_memtable` wrote one from a `String`.
-        unsafe { layout::read_ref(self.fields[c], field) }
+        unsafe { field::read_ref(self.fields[c], field) }
     }
 }
 

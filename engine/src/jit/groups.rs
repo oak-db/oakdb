@@ -23,8 +23,9 @@ use language::value::Value;
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use std::slice;
 use std::sync::Arc;
-use storage::layout::{self, Field, Layout};
-use storage::row;
+use storage::row::Layout;
+use storage::row::field::{self, Field};
+use storage::row::value;
 
 /// A query compiled to aggregate the rows that pass: per group, or all as one. Tasks may share it,
 /// each with `Aggregates` of its own.
@@ -55,7 +56,7 @@ impl AggregateQuery {
         let (compiled, key_layout) = Compiled::new(&Query { source, output })?;
         let key = key_layout.map(|layout| Key {
             types: value_types(keys, source.fields),
-            null_flags: source.output_flags(keys),
+            null_flags: source.output_fields(keys).null_flags,
             layout,
         });
         let accumulators = aggregate::accumulators(slots, source.fields);
@@ -322,7 +323,11 @@ impl Key {
                 }
             }
             // SAFETY: a string in the key points into its row, or the query's constants.
-            row::append(unsafe { layout::read_ref(Field::of(key_type), &key[offset..]) }, encoded);
+            let value = unsafe { field::read_ref(Field::from(key_type), &key[offset..]) };
+            if key_type.bits().is_none() {
+                encoded.extend_from_slice(&value::size(value).to_le_bytes());
+            }
+            value::write(value, encoded);
         }
     }
 
@@ -338,8 +343,17 @@ impl Key {
                     continue;
                 }
             }
-            let value = row::read(key_type, &mut encoded).expect("a key `encode` wrote");
-            values.push(Some(value.into()));
+            let size = if let Some(bits) = key_type.bits() {
+                bits as usize / 8
+            } else {
+                let (size, rest) = encoded.split_first_chunk().expect("a string's length");
+                encoded = rest;
+                usize::from_le_bytes(*size)
+            };
+            let (value, rest) = encoded.split_at(size);
+            encoded = rest;
+            // SAFETY: `encode` wrote it, so a `TEXT` is UTF-8.
+            values.push(Some(unsafe { value::from_bytes(key_type, value) }.into()));
         }
         values
     }

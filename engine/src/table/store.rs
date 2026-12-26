@@ -11,9 +11,9 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 use storage::key::Bound;
-use storage::layout::{self, Layout};
 use storage::manifest::{self, SSTableEntry, SectionEntry};
 use storage::min_max;
+use storage::row::{Layout, RowFields};
 use storage::sstable::{self, Decoded, Format, Section, StoredSection};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
@@ -44,7 +44,7 @@ impl TableStore {
     ) -> io::Result<Self> {
         let store = TableStore {
             objects,
-            layout: Layout::of(&layout::fields(&schema)),
+            layout: Layout::of(&RowFields::of(&schema).all),
             schema,
             cache,
             sstables: Mutex::new(Some(Vec::new())),
@@ -65,7 +65,7 @@ impl TableStore {
         let (schema, sstables) = manifest::read(&bytes)?;
         Ok(TableStore {
             objects,
-            layout: Layout::of(&layout::fields(&schema)),
+            layout: Layout::of(&RowFields::of(&schema).all),
             schema,
             cache,
             sstables: Mutex::new(Some(sstables)),
@@ -144,7 +144,7 @@ impl TableStore {
 
     /// Starts a scan that merges every flushed `SSTable` (per the manifest) with `memtables`,
     /// oldest first, in ascending key order, streaming rows as output. Only the fields `needed`
-    /// marks (see `layout::fields`), and the key, are sure to be read: a columnar sstable leaves the
+    /// marks (see `RowFields`), and the key, are sure to be read: a columnar sstable leaves the
     /// others as zeroes.
     ///
     /// Rows outside `ranges` may be left out, and sstables with none in it aren't read. The others

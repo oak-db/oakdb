@@ -120,8 +120,12 @@ impl Ir {
             (_, Some(32)) => self.i32,
             (_, Some(128)) => self.i128,
             (_, Some(_)) => self.i64,
-            // SAFETY: its fields are types of this context.
-            (_, None) => unsafe { self.struct_type(&[self.pointer, self.i64]) },
+            // A pointer and a length, packed as `storage` writes a reference.
+            (_, None) => {
+                let mut fields = [self.pointer, self.i32];
+                // SAFETY: its fields are types of this context.
+                unsafe { LLVMStructTypeInContext(self.context, fields.as_mut_ptr(), 2, 1) }
+            }
         }
     }
 
@@ -298,7 +302,7 @@ impl Ir {
         unsafe { LLVMBuildExtractValue(self.builder, aggregate, index, NO_NAME) }
     }
 
-    /// A `{ ptr, len }` string, as a `TEXT` or `BLOB` field holds it.
+    /// A `{ ptr, len }` string, as a `TEXT` or `BLOB` field holds it. `len` is an `i32`.
     pub unsafe fn string(&self, pointer: LLVMValueRef, len: LLVMValueRef) -> LLVMValueRef {
         unsafe {
             let string = LLVMGetUndef(self.type_of(DataType::Text));

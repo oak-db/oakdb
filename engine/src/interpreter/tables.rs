@@ -8,7 +8,7 @@ use language::schema::Storage;
 use language::typed;
 use std::io;
 use std::sync::Arc;
-use storage::layout::{Layout, RowFields};
+use storage::row::{Layout, RowFields};
 
 /// The tables a `SELECT` reads, whose rows have the first's columns, then the joined one's.
 pub(super) struct Tables<'a> {
