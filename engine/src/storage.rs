@@ -22,7 +22,8 @@ use crate::row::{Row, Value};
 pub use cache::Cache;
 pub use catalog::CatalogStore;
 pub use language::schema::{
-    Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, TableSchema, Transform,
+    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, TableSchema,
+    Transform,
 };
 pub use object_store::ObjectStore;
 pub use ranges::{ColumnRange, KeyRange, Ranges};

@@ -239,7 +239,6 @@ fn result_unit(signature: &Signature) -> TimeUnit {
 }
 
 /// Emits `part` of the `TIME` `time`, of `unit`, as an `I64`: the part functions above, compiled.
-#[allow(clippy::many_single_char_names)] // Hinnant's names.
 unsafe fn emit_part(ir: &Ir, part: Part, time: LLVMValueRef, unit: TimeUnit) -> LLVMValueRef {
     unsafe {
         let n = |n: u64| ir.const_i64(n);
@@ -258,34 +257,46 @@ unsafe fn emit_part(ir: &Ir, part: Part, time: LLVMValueRef, unit: TimeUnit) -> 
             Part::Hour => div(nanoseconds, n(TimeUnit::Hours.nanoseconds())),
             // Hinnant's `weekday_from_days`: 1970-01-01 was a Thursday.
             Part::DayOfWeek => rem(add(days, n(4)), n(7)),
-            Part::Year | Part::Month | Part::Day | Part::DayOfYear => {
-                // Hinnant's `civil_from_days`.
-                let z = add(days, n(719_468));
-                let era = div(z, n(146_097));
-                let doe = sub(z, mul(era, n(146_097)));
-                let yoe = div(
-                    sub(
-                        add(sub(doe, div(doe, n(1460))), div(doe, n(36_524))),
-                        div(doe, n(146_096)),
-                    ),
-                    n(365),
-                );
-                let y = add(yoe, mul(era, n(400)));
-                let doy = sub(doe, sub(add(mul(n(365), yoe), div(yoe, n(4))), div(yoe, n(100))));
-                let mp = div(add(mul(n(5), doy), n(2)), n(153));
-                let d = add(sub(doy, div(add(mul(n(153), mp), n(2)), n(5))), n(1));
-                let is_before_10 = ir.icmp(LLVMIntPredicate::LLVMIntULT, mp, n(10));
-                let m = ir.select(is_before_10, add(mp, n(3)), sub(mp, n(9)));
-                let is_before_march = ir.icmp(LLVMIntPredicate::LLVMIntULE, m, n(2));
-                let year = add(y, ir.extend(is_before_march, ir.i64, false));
-                match part {
-                    Part::Year => year,
-                    Part::Month => m,
-                    Part::Day => d,
-                    _ => add(sub(days, emit_days_from_civil(ir, year, 1, 1)), n(1)),
-                }
+            Part::Year => emit_civil_from_days(ir, days).year,
+            Part::Month => emit_civil_from_days(ir, days).month,
+            Part::Day => emit_civil_from_days(ir, days).day,
+            Part::DayOfYear => {
+                let year = emit_civil_from_days(ir, days).year;
+                add(sub(days, emit_days_from_civil(ir, year, 1, 1)), n(1))
             }
         }
+    }
+}
+
+/// A date the loop computed, each an `i64`.
+struct Civil {
+    year: LLVMValueRef,
+    month: LLVMValueRef,
+    day: LLVMValueRef,
+}
+
+/// Emits the date `days` after 1970-01-01, by Hinnant's `civil_from_days`.
+unsafe fn emit_civil_from_days(ir: &Ir, days: LLVMValueRef) -> Civil {
+    unsafe {
+        let n = |n: u64| ir.const_i64(n);
+        let (add, sub, mul) = (|x, y| ir.add(x, y), |x, y| ir.sub(x, y), |x, y| ir.mul(x, y));
+        let div = |x, y| ir.udiv(x, y);
+        let z = add(days, n(719_468));
+        let era = div(z, n(146_097));
+        let doe = sub(z, mul(era, n(146_097)));
+        let yoe = div(
+            sub(add(sub(doe, div(doe, n(1460))), div(doe, n(36_524))), div(doe, n(146_096))),
+            n(365),
+        );
+        let y = add(yoe, mul(era, n(400)));
+        let doy = sub(doe, sub(add(mul(n(365), yoe), div(yoe, n(4))), div(yoe, n(100))));
+        let mp = div(add(mul(n(5), doy), n(2)), n(153));
+        let day = add(sub(doy, div(add(mul(n(153), mp), n(2)), n(5))), n(1));
+        let is_before_10 = ir.icmp(LLVMIntPredicate::LLVMIntULT, mp, n(10));
+        let month = ir.select(is_before_10, add(mp, n(3)), sub(mp, n(9)));
+        let is_before_march = ir.icmp(LLVMIntPredicate::LLVMIntULE, month, n(2));
+        let year = add(y, ir.extend(is_before_march, ir.i64, false));
+        Civil { year, month, day }
     }
 }
 

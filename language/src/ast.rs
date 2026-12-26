@@ -6,7 +6,9 @@ mod expr;
 
 use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
-use crate::schema::{Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform};
+use crate::schema::{
+    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform,
+};
 use crate::symbols::{NonTerminal, Token};
 use crate::syntax::{
     self, Declaration, Frame, FrameStart, FrameUnit, Join, Name, Projection, Query, SelectItem,
@@ -128,11 +130,12 @@ fn build_table_reference<'t>(node: &SyntaxTree<'t>) -> TableReference<'t> {
 
 /// `JoinClause ::= [ ASOF [ LEFT ] JOIN TableReference ON Expr ]`
 fn build_join<'t>(node: &SyntaxTree<'t>) -> Result<Option<Box<Join<'t>>>, Error<'t>> {
-    let parts = children(node, NonTerminal::JoinClause);
-    let [_asof, .., table, _on, on] = parts else {
-        return Ok(None);
+    let (left, table, on) = match children(node, NonTerminal::JoinClause) {
+        [] => return Ok(None),
+        [_asof, _join, table, _on, on] => (false, table, on),
+        [_asof, _left, _join, table, _on, on] => (true, table, on),
+        _ => malformed(NonTerminal::JoinClause),
     };
-    let left = parts.len() == 6;
     Ok(Some(Box::new(Join { table: build_table_reference(table), left, on: build_expr(on)? })))
 }
 
@@ -207,12 +210,13 @@ fn build_window_spec<'t>(
 fn build_frame<'t>(node: &SyntaxTree<'t>) -> Option<Frame<'t>> {
     let (unit, start) = match children(node, NonTerminal::FrameClause) {
         [] => return None,
-        [unit, start] | [unit, _, start, ..] => (unit, start),
+        [unit, start] | [unit, _, start, _, _, _] => (unit, start),
         _ => malformed(NonTerminal::FrameClause),
     };
     let unit = match token(unit, NonTerminal::FrameUnit).token {
         Token::Rows => FrameUnit::Rows,
-        _ => FrameUnit::Range,
+        Token::Range => FrameUnit::Range,
+        _ => malformed(NonTerminal::FrameUnit),
     };
     // `FrameStart ::= UNBOUNDED PRECEDING | CURRENT ROW | DecimalLiteral PRECEDING`
     // `             | DurationLiteral PRECEDING`
@@ -222,7 +226,10 @@ fn build_frame<'t>(node: &SyntaxTree<'t>) -> Option<Frame<'t>> {
     let start = match start.token {
         Token::Unbounded => FrameStart::Unbounded,
         Token::Current => FrameStart::CurrentRow,
-        _ => FrameStart::Preceding(build_literal(start)),
+        Token::DecimalLiteral | Token::DurationLiteral => {
+            FrameStart::Preceding(build_literal(start))
+        }
+        _ => malformed(NonTerminal::FrameStart),
     };
     Some(Frame { unit, start, text: node.text().expect("a frame has tokens") })
 }
@@ -307,8 +314,13 @@ fn build_create_table<'t>(node: &SyntaxTree<'t>) -> Result<syntax::StatementKind
     };
     // `StorageClause ::= [ TABULAR | COLUMNAR ]`; the default is TABULAR.
     let storage = match children(storage, NonTerminal::StorageClause) {
-        [SyntaxTree::Leaf(token)] if token.token == Token::Columnar => Storage::Columnar,
-        _ => Storage::Tabular,
+        [] => Storage::Tabular,
+        [SyntaxTree::Leaf(keyword)] => match keyword.token {
+            Token::Tabular => Storage::Tabular,
+            Token::Columnar => Storage::Columnar,
+            _ => malformed(NonTerminal::StorageClause),
+        },
+        _ => malformed(NonTerminal::StorageClause),
     };
     Ok(syntax::StatementKind::CreateTable {
         table: identifier(table),
@@ -329,13 +341,13 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     let column_type = match children(column_type, NonTerminal::ColumnType) {
         [data_type] => ColumnType::Normal(build_data_type(data_type)),
         [SyntaxTree::Leaf(keyword), _lparen, SyntaxTree::Leaf(limit), _rparen, inline @ ..] => {
-            let data_type = match keyword.token {
-                Token::TypeText => DataType::Text,
-                Token::TypeBlob => DataType::Blob,
+            let bytes = match keyword.token {
+                Token::TypeText => BytesType::Text,
+                Token::TypeBlob => BytesType::Blob,
                 _ => malformed(NonTerminal::ColumnType),
             };
-            let limit = limit_of(data_type, limit)?;
-            ColumnType::Limited { data_type, limit, inline: !inline.is_empty() }
+            let limit = limit_of(bytes.data_type(), limit)?;
+            ColumnType::Limited { bytes, limit, inline: !inline.is_empty() }
         }
         _ => malformed(NonTerminal::ColumnType),
     };

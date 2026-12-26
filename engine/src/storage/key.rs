@@ -84,10 +84,11 @@ impl Bound {
                 let bytes = reader.take(usize::from(header & !CUT))?.to_vec();
                 values.push(match data_type {
                     DataType::Blob => Value::Blob(bytes),
-                    _ => Value::Text(
+                    DataType::Text => Value::Text(
                         String::from_utf8(bytes)
                             .map_err(|_| reader.corrupt("a bound's TEXT isn't UTF-8"))?,
                     ),
+                    fixed => unreachable!("a {fixed} has a width"),
                 });
                 if header & CUT != 0 {
                     return Ok(Bound { values, cut: true });
