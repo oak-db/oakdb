@@ -29,3 +29,4 @@ lto = "fat"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+excessive_nesting = "warn"

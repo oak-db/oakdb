@@ -229,17 +229,8 @@ impl Rolling {
                     );
                 }
                 Frame::Range { order, length } => {
-                    let mut start = range_start(window, rows, order, length, partition, row);
-                    for r in row..next {
-                        let least = rows.integer(window, order, r) - i128::from(length);
-                        while rows.integer(window, order, start) < least {
-                            start += 1;
-                        }
-                        if r - start > MAX_ROWS {
-                            return Err(EvaluationError::FrameTooLong);
-                        }
-                        starts.push(start as u64);
-                    }
+                    let start = range_start(window, rows, order, length, partition, row);
+                    range_starts(window, rows, order, length, start, row..next, &mut starts)?;
                 }
             }
             (row, partition) = (next, next);
@@ -276,6 +267,33 @@ fn range_start(
 ) -> usize {
     let least = rows.integer(window, order, row) - i128::from(length);
     first_where(partition, row, |r| rows.integer(window, order, r) >= least)
+}
+
+/// Adds to `starts` the first row of the frame of each of `own`, rows of one partition: the first
+/// whose `order` is at most `length` less than its own. `start` is the first one's.
+///
+/// # Errors
+/// If a frame has too many rows to be in memory.
+fn range_starts(
+    window: &Window,
+    rows: &Gathering,
+    order: usize,
+    length: u64,
+    mut start: usize,
+    own: Range<usize>,
+    starts: &mut Vec<u64>,
+) -> Result<(), EvaluationError> {
+    for row in own {
+        let least = rows.integer(window, order, row) - i128::from(length);
+        while rows.integer(window, order, start) < least {
+            start += 1;
+        }
+        if row - start > MAX_ROWS {
+            return Err(EvaluationError::FrameTooLong);
+        }
+        starts.push(start as u64);
+    }
+    Ok(())
 }
 
 /// The first of `from..to` that `holds`, as every one after it does; `to` if there's none.

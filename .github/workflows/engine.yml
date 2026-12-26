@@ -5,9 +5,9 @@ name: Engine
 on:
   push:
     branches: [master]
-    paths: [engine/**, api/**, language/**, storage/**, .github/workflows/engine.yml]
+    paths: [engine/**, api/**, language/**, storage/**, clippy.toml, rustfmt.toml, .github/workflows/engine.yml]
   pull_request:
-    paths: [engine/**, api/**, language/**, storage/**, .github/workflows/engine.yml]
+    paths: [engine/**, api/**, language/**, storage/**, clippy.toml, rustfmt.toml, .github/workflows/engine.yml]
 
 jobs:
   check:

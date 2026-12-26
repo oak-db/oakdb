@@ -2,7 +2,7 @@
 //! the language's.
 
 pub mod engine {
-    #[allow(clippy::pedantic)]
+    #[allow(clippy::pedantic, clippy::excessive_nesting)]
     pub mod v1 {
         tonic::include_proto!("engine.v1");
     }

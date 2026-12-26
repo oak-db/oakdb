@@ -87,14 +87,7 @@ impl<'a> Slots<'a> {
         };
         let mut expanded = |body: &typed::Expr<Aggregate>, conditions: &mut Vec<jit::Expr>| {
             body.map_inputs(&mut |inner| {
-                // Its arguments that can be `NULL` even in a row where `aggregate`'s aren't.
-                let own = nullable_of(functions, &inner.arguments, &|_| false);
-                let mut present = present.to_vec();
-                for value in own.map(|value| value.with_arguments(&aggregate.arguments)) {
-                    if !present.contains(&value) {
-                        present.push(value);
-                    }
-                }
+                let present = present_for(functions, inner, aggregate, present);
                 let inner = inner.with_arguments(&aggregate.arguments);
                 self.aggregate(&inner, &present, conditions)
             })
@@ -166,6 +159,24 @@ fn nullable_of<'e>(
     nullable: &impl Fn(&ValueInput) -> bool,
 ) -> impl Iterator<Item = &'e Value> {
     arguments.iter().filter(move |value| value.can_be_null(functions, nullable))
+}
+
+/// What can't be `NULL` in the rows `inner` is over, called in `outer`'s body: `present`, as for
+/// `outer`, and `inner`'s arguments that can be `NULL` even where `outer`'s aren't.
+fn present_for(
+    functions: &Functions,
+    inner: &Aggregate,
+    outer: &Aggregate,
+    present: &[Value],
+) -> Vec<Value> {
+    let mut present = present.to_vec();
+    for value in nullable_of(functions, &inner.arguments, &|_| false) {
+        let value = value.with_arguments(&outer.arguments);
+        if !present.contains(&value) {
+            present.push(value);
+        }
+    }
+    present
 }
 
 /// The version `aggregate` calls.
