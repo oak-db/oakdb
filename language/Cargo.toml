@@ -19,3 +19,4 @@ strum = { version = "0.28.0", features = ["derive"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+excessive_nesting = "warn"
