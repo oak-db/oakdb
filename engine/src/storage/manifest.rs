@@ -4,7 +4,7 @@
 use super::format::{Reader, Writer};
 use super::key::Bound;
 use super::min_max::{self, MinMax};
-use super::{Codec, Compression, Storage, TableSchema};
+use super::{Codecs, Compression, Storage, TableSchema};
 use std::io;
 
 /// The manifest version this engine writes, and the only one it reads.
@@ -36,7 +36,7 @@ pub(super) struct SSTableEntry {
     /// When it was flushed.
     pub created_at_unix_ms: u128,
     /// Each column's codecs: the table's when it was flushed.
-    pub codecs: Vec<Vec<Codec>>,
+    pub codecs: Vec<Codecs>,
     /// Its sections, in the file's order; a row sstable is a single one.
     pub sections: Vec<SectionEntry>,
 }

@@ -6,7 +6,7 @@ mod expr;
 
 use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
-use crate::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage};
+use crate::schema::{Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform};
 use crate::symbols::{NonTerminal, Token};
 use crate::syntax::{
     self, Declaration, Frame, FrameStart, FrameUnit, Join, Name, Projection, Query, SelectItem,
@@ -341,7 +341,7 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     };
     // `CodecClause ::= [ CODEC ( CodecList ) ]`
     let codecs = match children(codecs, NonTerminal::CodecClause) {
-        [] => Vec::new(),
+        [] => Codecs::default(),
         [_codec, _lparen, codecs, _rparen] => build_codec_list(codecs),
         _ => malformed(NonTerminal::CodecClause),
     };
@@ -356,36 +356,42 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
 }
 
 /// `CodecList ::= Transforms | Transforms , PackerName | PackerName`
-fn build_codec_list(node: &SyntaxTree) -> Vec<Codec> {
-    // `Transforms ::= TransformName | Transforms , TransformName`
-    let transforms =
-        |node| children(node, NonTerminal::Transforms).iter().step_by(2).map(build_codec);
+fn build_codec_list(node: &SyntaxTree) -> Codecs {
     match children(node, NonTerminal::CodecList) {
-        [packer @ SyntaxTree::Node(NonTerminal::PackerName, _)] => vec![build_codec(packer)],
-        [names] => transforms(names).collect(),
-        [names, _comma, packer] => transforms(names).chain([build_codec(packer)]).collect(),
+        [packer @ SyntaxTree::Node(NonTerminal::PackerName, _)] => {
+            Codecs { transforms: Vec::new(), packer: Some(build_packer(packer)) }
+        }
+        [transforms] => Codecs { transforms: build_transforms(transforms), packer: None },
+        [transforms, _comma, packer] => {
+            Codecs { transforms: build_transforms(transforms), packer: Some(build_packer(packer)) }
+        }
         _ => malformed(NonTerminal::CodecList),
     }
 }
 
+/// `Transforms ::= TransformName | Transforms , TransformName`
+fn build_transforms(node: &SyntaxTree) -> Vec<Transform> {
+    children(node, NonTerminal::Transforms).iter().step_by(2).map(build_transform).collect()
+}
+
 /// `TransformName ::= DELTA | ZIGZAG | XOR`
+fn build_transform(node: &SyntaxTree) -> Transform {
+    match token(node, NonTerminal::TransformName).token {
+        Token::Delta => Transform::Delta,
+        Token::Zigzag => Transform::Zigzag,
+        Token::Xor => Transform::Xor,
+        _ => malformed(NonTerminal::TransformName),
+    }
+}
+
 /// `PackerName ::= BYTE_SPLIT | RLE | BITPACK | DICTIONARY`
-fn build_codec(node: &SyntaxTree) -> Codec {
-    let keyword = match node {
-        SyntaxTree::Node(kind @ (NonTerminal::TransformName | NonTerminal::PackerName), _) => {
-            token(node, *kind)
-        }
-        _ => malformed(NonTerminal::CodecList),
-    };
-    match keyword.token {
-        Token::Delta => Codec::Delta,
-        Token::Zigzag => Codec::Zigzag,
-        Token::Xor => Codec::Xor,
-        Token::ByteSplit => Codec::ByteSplit,
-        Token::Rle => Codec::Rle,
-        Token::Bitpack => Codec::Bitpack,
-        Token::Dictionary => Codec::Dictionary,
-        _ => malformed(NonTerminal::CodecList),
+fn build_packer(node: &SyntaxTree) -> Packer {
+    match token(node, NonTerminal::PackerName).token {
+        Token::ByteSplit => Packer::ByteSplit,
+        Token::Rle => Packer::Rle,
+        Token::Bitpack => Packer::Bitpack,
+        Token::Dictionary => Packer::Dictionary,
+        _ => malformed(NonTerminal::PackerName),
     }
 }
 

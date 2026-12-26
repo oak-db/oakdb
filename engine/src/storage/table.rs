@@ -9,7 +9,7 @@ use super::manifest::{self, COLUMNS_V1, ROWS_V1, SSTableEntry, SectionEntry};
 use super::min_max;
 use super::rows;
 use super::scan::{MergedScan, Reads};
-use super::{Codec, Compression, Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
+use super::{Codecs, Compression, Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
 use crate::jit::{self, layout::Layout};
 use crate::row::Value;
 use futures_util::future::try_join_all;
@@ -343,15 +343,14 @@ fn dropped() -> io::Error {
 struct Encoded {
     format_version: u32,
     bytes: Vec<u8>,
-    codecs: Vec<Vec<Codec>>,
+    codecs: Vec<Codecs>,
     sections: Vec<SectionEntry>,
 }
 
 /// `entries`, in ascending key order, as an sstable of a table of `schema`, whose rows are laid out
 /// as `layout`. They're freed before a columnar one is compressed, which takes memory of its own.
 async fn encode(entries: Vec<Entry>, schema: &TableSchema, layout: &Layout) -> io::Result<Encoded> {
-    let codecs: Vec<Vec<Codec>> =
-        schema.columns().iter().map(|column| column.codecs.clone()).collect();
+    let codecs: Vec<Codecs> = schema.columns().iter().map(|column| column.codecs.clone()).collect();
     Ok(match schema.storage() {
         Storage::Tabular => {
             let compression = schema.compression();

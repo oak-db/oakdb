@@ -3,7 +3,7 @@
 //! the codes below. Part of the format, so a code never changes meaning.
 
 use crate::row::{DataType, TimeUnit};
-use crate::storage::{Codec, ColumnSchema, ColumnType, Compression};
+use crate::storage::{Codecs, ColumnSchema, ColumnType, Compression, Packer, Transform};
 use std::io;
 use std::num::NonZeroU32;
 
@@ -45,16 +45,14 @@ const LIMITED_BLOB: u8 = 17;
 const UUID: u8 = 18;
 const DURATION: u8 = 19;
 
-/// Each codec, by its code: its place here.
-const CODECS: [Codec; 7] = [
-    Codec::Delta,
-    Codec::Zigzag,
-    Codec::Xor,
-    Codec::ByteSplit,
-    Codec::Rle,
-    Codec::Bitpack,
-    Codec::Dictionary,
-];
+// The codes of the codecs: the transforms', then the packers'.
+const DELTA: u8 = 0;
+const ZIGZAG: u8 = 1;
+const XOR: u8 = 2;
+const BYTE_SPLIT: u8 = 3;
+const RLE: u8 = 4;
+const BITPACK: u8 = 5;
+const DICTIONARY: u8 = 6;
 
 // The codes of the compressions. LZ4's and zstd's are followed by their level.
 const UNCOMPRESSED: u8 = 0;
@@ -100,10 +98,23 @@ impl Writer {
         self.bytes.extend_from_slice(text.as_bytes());
     }
 
-    pub fn codecs(&mut self, codecs: &[Codec]) {
-        self.len(codecs.len());
-        for &codec in codecs {
-            self.u8(code(&CODECS, codec));
+    /// How many codecs there are, then each one's code, the packer's last.
+    pub fn codecs(&mut self, codecs: &Codecs) {
+        self.len(codecs.transforms.len() + usize::from(codecs.packer.is_some()));
+        for transform in &codecs.transforms {
+            self.u8(match transform {
+                Transform::Delta => DELTA,
+                Transform::Zigzag => ZIGZAG,
+                Transform::Xor => XOR,
+            });
+        }
+        if let Some(packer) = codecs.packer {
+            self.u8(match packer {
+                Packer::ByteSplit => BYTE_SPLIT,
+                Packer::Rle => RLE,
+                Packer::Bitpack => BITPACK,
+                Packer::Dictionary => DICTIONARY,
+            });
         }
     }
 
@@ -230,14 +241,24 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| self.corrupt("a string isn't UTF-8"))
     }
 
-    pub fn codecs(&mut self) -> io::Result<Vec<Codec>> {
-        (0..self.len()?)
-            .map(|_| {
-                let code = self.u8()?;
-                let codec = CODECS.get(code as usize).copied();
-                codec.ok_or_else(|| self.corrupt(&format!("no codec is {code}")))
-            })
-            .collect()
+    pub fn codecs(&mut self) -> io::Result<Codecs> {
+        let mut codecs = Codecs::default();
+        for _ in 0..self.len()? {
+            if codecs.packer.is_some() {
+                return Err(self.corrupt("a codec comes after a packer"));
+            }
+            match self.u8()? {
+                DELTA => codecs.transforms.push(Transform::Delta),
+                ZIGZAG => codecs.transforms.push(Transform::Zigzag),
+                XOR => codecs.transforms.push(Transform::Xor),
+                BYTE_SPLIT => codecs.packer = Some(Packer::ByteSplit),
+                RLE => codecs.packer = Some(Packer::Rle),
+                BITPACK => codecs.packer = Some(Packer::Bitpack),
+                DICTIONARY => codecs.packer = Some(Packer::Dictionary),
+                code => return Err(self.corrupt(&format!("no codec is {code}"))),
+            }
+        }
+        Ok(codecs)
     }
 
     pub fn compression(&mut self) -> io::Result<Compression> {

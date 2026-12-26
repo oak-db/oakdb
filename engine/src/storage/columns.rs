@@ -17,13 +17,13 @@
 //!     [deleted: rows * u8]            -- 1 for a tombstone, whose key is all it holds
 //! ```
 //!
-//! A column's values are encoded by its codecs before compressing, as in a block of rows (see
-//! `rows`), and a `BYTE_SPLIT` one's bytes are then reordered (see `codecs`).
+//! Before compressing, a column's values are encoded by its transforms, as in a block of rows (see
+//! `rows`), and then written by its packer, if it has one (see `packing`).
 
-use super::codecs::{StoredColumn, encode_values, join_bytes, split_bytes, stored_columns};
+use super::codecs::{StoredColumn, encode_values, stored_columns};
 use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
 use super::packing::{self, Values};
-use super::{Codec, Compression, Entry, TableSchema};
+use super::{Codecs, Compression, Entry, TableSchema};
 use crate::jit::layout::{self, Place};
 use crate::row::Value;
 use std::io;
@@ -79,12 +79,9 @@ impl Section {
         let Section { values: mut bytes, text, column, .. } = self;
         if let Some(column) = column {
             let width = layout::field_size(column.field);
-            let (byte_split, packer) = (column.byte_split(), column.packer());
+            let packer = column.codecs.packer;
             let referenced = column.field.place == Place::Referenced;
             encode_values(&mut bytes, width, &[column]);
-            if byte_split {
-                split_bytes(&mut bytes, width);
-            }
             if let Some(packer) = packer {
                 let text = referenced.then_some(&text[..]);
                 return packing::pack(packer, &Values { fields: &bytes, width, text });
@@ -104,7 +101,7 @@ impl Section {
 pub(super) fn sections(
     entries: &[Entry],
     schema: &TableSchema,
-    codecs: &[Vec<Codec>],
+    codecs: &[Codecs],
 ) -> io::Result<Vec<Section>> {
     let fields = layout::fields(schema);
     check_row_widths(entries, schema.columns().len())?;
@@ -217,7 +214,7 @@ pub(super) fn decode(
         return Ok(section);
     };
     let width = layout::field_size(column.field);
-    let mut section = match column.packer() {
+    let mut section = match column.codecs.packer {
         Some(packer) => {
             let referenced = column.field.place == Place::Referenced;
             packing::unpack(packer, &section, len, width, referenced, size)?
@@ -226,9 +223,6 @@ pub(super) fn decode(
     };
     let split = len.checked_mul(width).and_then(|at| section.split_at_mut_checked(at));
     let (rows, text) = split.ok_or_else(|| corrupt("a section is missing rows"))?;
-    if column.byte_split() {
-        join_bytes(rows, width);
-    }
     decode_rows(rows, width, &[column], text)?;
     Ok(section)
 }

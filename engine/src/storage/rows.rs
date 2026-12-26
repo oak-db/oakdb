@@ -17,7 +17,7 @@
 
 use super::codecs::{encode_values, stored_columns};
 use super::encoding::{check_row_widths, corrupt, decode_rows, encode_field, write_entries};
-use super::{Codec, Entry, TableSchema};
+use super::{Codecs, Entry, TableSchema};
 use crate::jit::layout::{self, Layout};
 use crate::row::Value;
 use std::io;
@@ -64,7 +64,7 @@ pub(super) fn encode(
     entries: &[Entry],
     layout: &Layout,
     schema: &TableSchema,
-    codecs: &[Vec<Codec>],
+    codecs: &[Codecs],
 ) -> io::Result<Vec<u8>> {
     let fields = layout::fields(schema);
     check_row_widths(entries, schema.columns().len())?;
@@ -90,7 +90,7 @@ pub(super) fn decode(
     len: usize,
     layout: &Layout,
     schema: &TableSchema,
-    codecs: &[Vec<Codec>],
+    codecs: &[Codecs],
 ) -> io::Result<()> {
     let Some((header, rest)) = bytes.split_at_mut_checked(HEADER_LEN) else {
         return Err(corrupt("no header"));

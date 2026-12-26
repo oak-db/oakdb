@@ -21,7 +21,9 @@ use crate::row::{Row, Value};
 
 pub use cache::Cache;
 pub use catalog::CatalogStore;
-pub use language::schema::{Codec, ColumnSchema, ColumnType, Compression, Storage, TableSchema};
+pub use language::schema::{
+    Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, TableSchema, Transform,
+};
 pub use object_store::ObjectStore;
 pub use ranges::{ColumnRange, KeyRange, Ranges};
 pub use scan::{AsofJoin, JoinedScan, MergedScan, Next, Part, Reads, Scan};

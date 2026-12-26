@@ -1,11 +1,10 @@
-//! The packers `RLE`, `BITPACK` and `DICTIONARY`: a column's section, its values and text, written
-//! in another shape, and unpacked back into the one it has without them. (`BYTE_SPLIT`, which only
-//! reorders bytes, is in `codecs`.)
+//! The packers: a column's section, its values and text, written in another shape, and unpacked back
+//! into the one it has without them.
 //!
 //! Each works on a row's item: its field, or for a referenced `TEXT` or `BLOB`, its bytes. Unpacked,
 //! rows with the same `TEXT` or `BLOB` point at the same bytes, so the section takes less memory.
 
-use super::Codec;
+use super::Packer;
 use super::format::Reader;
 use std::collections::HashMap;
 use std::io;
@@ -44,16 +43,19 @@ impl Values<'_> {
 }
 
 /// `values` packed with `packer`, and the size of the section unpacked.
-pub(super) fn pack(packer: Codec, values: &Values) -> (Vec<u8>, usize) {
+pub(super) fn pack(packer: Packer, values: &Values) -> (Vec<u8>, usize) {
     let mut bytes = Vec::new();
     let text = match packer {
-        Codec::Rle => rle(values, &mut bytes),
-        Codec::Dictionary => dictionary(values, &mut bytes),
-        Codec::Bitpack => {
+        Packer::ByteSplit => {
+            split_bytes(values, &mut bytes);
+            0
+        }
+        Packer::Rle => rle(values, &mut bytes),
+        Packer::Bitpack => {
             bitpack(values, &mut bytes);
             0
         }
-        _ => unreachable!("{packer} isn't a packer here"),
+        Packer::Dictionary => dictionary(values, &mut bytes),
     };
     (bytes, values.fields.len() + text)
 }
@@ -62,9 +64,9 @@ pub(super) fn pack(packer: Codec, values: &Values) -> (Vec<u8>, usize) {
 /// `referenced`, then their text. It's `size` bytes, as the manifest says.
 ///
 /// # Errors
-/// If `bytes` isn't such a section, so packed.
+/// If `bytes` isn't a section packed with `packer`.
 pub(super) fn unpack(
-    packer: Codec,
+    packer: Packer,
     bytes: &[u8],
     rows: usize,
     width: usize,
@@ -81,13 +83,34 @@ pub(super) fn unpack(
         .map_err(|_| reader.corrupt("there's no memory for it"))?;
     section.bytes.resize(fields, 0);
     match packer {
-        Codec::Rle => unrle(&mut reader, &mut section, rows)?,
-        Codec::Dictionary => undictionary(&mut reader, &mut section, rows)?,
-        Codec::Bitpack => unbitpack(&mut reader, &mut section, rows)?,
-        _ => unreachable!("{packer} isn't a packer here"),
+        Packer::ByteSplit => join_bytes(&mut reader, &mut section, rows)?,
+        Packer::Rle => unrle(&mut reader, &mut section, rows)?,
+        Packer::Bitpack => unbitpack(&mut reader, &mut section, rows)?,
+        Packer::Dictionary => undictionary(&mut reader, &mut section, rows)?,
     }
     reader.finish()?;
     Ok(section.bytes)
+}
+
+/// Byte 0 of every field, then byte 1 of every field, and so on.
+fn split_bytes(values: &Values, packed: &mut Vec<u8>) {
+    let rows = values.rows();
+    packed.resize(values.fields.len(), 0);
+    for (i, field) in values.fields.chunks_exact(values.width).enumerate() {
+        for (j, &byte) in field.iter().enumerate() {
+            packed[j * rows + i] = byte;
+        }
+    }
+}
+
+fn join_bytes(reader: &mut Reader, section: &mut Section, rows: usize) -> io::Result<()> {
+    let split = reader.take(section.fields)?;
+    for (i, field) in section.bytes.chunks_exact_mut(section.width).enumerate() {
+        for (j, byte) in field.iter_mut().enumerate() {
+            *byte = split[j * rows + i];
+        }
+    }
+    Ok(())
 }
 
 /// Each run of equal items: how many rows it has, then the item once.
