@@ -1,16 +1,15 @@
-//! How sstables are compressed.
+//! Compresses and decompresses the sections of an sstable.
 
 use super::corrupt;
 use language::schema::Compression;
 use lz4::liblz4::{BlockChecksum, BlockMode, BlockSize, ContentChecksum};
 use std::io::{self, Read, Write};
 
-/// `bytes`, compressed with `compression`.
 pub(super) fn compress(bytes: Vec<u8>, compression: Compression) -> io::Result<Vec<u8>> {
     match compression {
         Compression::None => Ok(bytes),
         Compression::Lz4(level) => {
-            // Its checksums are left out: the section's own covers what's stored.
+            // Without LZ4's own checksums, as the manifest has one of each section.
             let mut encoder = lz4::EncoderBuilder::new()
                 .block_size(BlockSize::Max4MB)
                 .block_mode(BlockMode::Linked)
@@ -26,10 +25,10 @@ pub(super) fn compress(bytes: Vec<u8>, compression: Compression) -> io::Result<V
     }
 }
 
-/// Undoes `compress`. `size` is how many bytes were compressed.
+/// Undoes `compress`, which was given `size` bytes.
 ///
 /// # Errors
-/// `InvalidData` if `stored` is corrupt, or isn't of `size` bytes.
+/// `InvalidData` if `stored` is damaged, or isn't `size` bytes decompressed.
 pub(super) fn decompress(
     stored: &[u8],
     compression: Compression,
@@ -44,7 +43,7 @@ pub(super) fn decompress(
         }
         Compression::Lz4(_) => {
             let decoder = lz4::Decoder::new(stored).map_err(|e| corrupt(&e.to_string()))?;
-            // One byte past `size`, to tell a longer section from a whole one.
+            // One byte more than `size`, so that the check below notices a longer section.
             let limit = size as u64 + 1;
             decoder.take(limit).read_to_end(&mut bytes).map_err(|e| corrupt(&e.to_string()))?
         }

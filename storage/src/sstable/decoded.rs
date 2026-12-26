@@ -1,16 +1,17 @@
-//! A section as it's read: decoded in place, its values checked, and its referenced fields pointing
-//! at their bytes. It's the same for both formats, rows (`rows`) and columns (`columns`).
+//! A decoded section, of either format, ready to be read in place: its transforms are undone, its
+//! strings are checked, and its referenced fields point at their bytes.
 
 use super::corrupt;
-use super::transforms::{StoredColumn, decode_values};
+use super::fields::{StoredColumn, read_reference};
+use super::transforms::decode_values;
 use crate::layout::{Field, Place};
 use crate::row;
 use language::types::DataType;
 use std::io;
 use std::ops::{Deref, Range};
 
-/// A decoded section, whose referenced fields point into its own bytes. Moving it is fine, as they
-/// stay where they are on the heap; nothing can change or take them.
+/// A section's bytes. The referenced fields point into them, which is safe because they can't be
+/// changed or taken out, and don't move on the heap when the `Decoded` is moved.
 pub struct Decoded(Vec<u8>);
 
 impl Deref for Decoded {
@@ -22,14 +23,14 @@ impl Deref for Decoded {
 }
 
 impl Decoded {
-    /// Decodes `bytes` in place. At `rows` it has structs of `row_size` bytes that hold `columns`,
-    /// and from `text` on, after them, the bytes of the referenced ones.
+    /// Decodes `bytes` in place. Its rows, of `row_size` bytes each, are at `rows` and hold
+    /// `columns`. The text starts at `text`, after the rows.
     ///
     /// # Errors
-    /// As `check_field`.
+    /// If a string is out of bounds or not UTF-8.
     ///
     /// # Panics
-    /// If `bytes` ends before `text`, or `rows` after it.
+    /// If `bytes` ends before `text`, or `rows` ends after it.
     pub(super) fn new(
         mut bytes: Vec<u8>,
         rows: Range<usize>,
@@ -52,23 +53,20 @@ impl Decoded {
         Ok(Decoded(bytes))
     }
 
-    /// A section of deleted flags, which are stored as they're read.
+    /// A section of deleted flags, which need no decoding.
     pub(super) fn of_flags(flags: Vec<u8>) -> Decoded {
         Decoded(flags)
     }
 }
 
-/// Whether `check_field` has anything to check in `field`: a referenced field, or an inline `TEXT`
-/// or `BLOB`.
+/// Whether `check_field` has anything to do for `field`: it does for a `TEXT` or `BLOB`.
 fn needs_check(field: Field) -> bool {
     field.place == Place::Referenced || field.is_inline_bytes()
 }
 
-/// Checks a field read from disk, at the start of `bytes`, if `needs_check`. A referenced field is
-/// two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's pointed at its
-/// bytes instead (see `layout`). An inline `TEXT` or `BLOB` must be no longer than its field,
-/// and a `TEXT`'s bytes must be UTF-8.
-fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
+/// Checks the `field` at the start of `bytes`: a `TEXT` or `BLOB` must be within its field or
+/// `text`, and a `TEXT` must be UTF-8. Then points a referenced one at its bytes in `text`.
+fn check_field(bytes: &mut [u8], field: Field, text: &[u8]) -> io::Result<()> {
     let is_text = field.data_type == DataType::Text;
     match field.place {
         Place::Inline(n) if field.is_inline_bytes() => {
@@ -83,19 +81,19 @@ fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<
         }
         Place::Inline(_) => {}
         Place::Referenced => {
-            let start = u64::from_le_bytes(bytes[..8].try_into().expect("a u64"));
-            let len = u64::from_le_bytes(bytes[8..16].try_into().expect("a u64"));
-            let end = start.checked_add(len).filter(|&end| end <= referenced.len() as u64);
-            let Some(end) = end else {
-                return Err(corrupt("a referenced value is out of bounds"));
+            let (start, len) = read_reference(bytes);
+            let end = match start.checked_add(len) {
+                Some(end) if end <= text.len() as u64 => end,
+                _ => return Err(corrupt("a referenced value is out of bounds")),
             };
-            #[allow(clippy::cast_possible_truncation)] // `end` is within `referenced.len()`
+            #[allow(clippy::cast_possible_truncation)] // both are within `text.len()`
             let (start, end) = (start as usize, end as usize);
             if is_text {
-                std::str::from_utf8(&referenced[start..end])
+                std::str::from_utf8(&text[start..end])
                     .map_err(|_| corrupt("a string isn't UTF-8"))?;
             }
-            let pointer = (referenced.as_ptr() as usize + start).to_le_bytes();
+            // The length stays where it is, as `layout` puts it in the same place.
+            let pointer = (text.as_ptr() as usize + start).to_le_bytes();
             bytes[..pointer.len()].copy_from_slice(&pointer);
         }
     }
