@@ -1,4 +1,4 @@
-//! How rows sit in the batches the compiled loop reads and writes: as arrays of LLVM structs, one
+//! How rows sit in the batches the compiled loop reads and writes: as arrays of C structs, one
 //! field per column, then a `BOOL` per nullable column, its flag, true if the column is `NULL`. Then
 //! the column's own field holds any value of its type.
 //!
@@ -15,17 +15,12 @@
 //! | `BLOB`                 | `{ ptr, i64 }`: its bytes, and length   |
 //! | `BLOB(n) INLINE`       | as `TEXT(n) INLINE`, with its bytes     |
 //!
-//! LLVM places the fields using the machine's data layout, and `Layout` records the offsets.
+//! `Layout` places the fields as C does: each at the next multiple of its alignment.
 //! sstables store rows in this same layout, so a scan reads them in place (see `storage::block`). A
 //! `TEXT` or `BLOB` field points into its source bytes, so it's only valid while they are.
 
-use super::ir::{Ir, Module};
-use super::machine::TargetMachine;
 use crate::row::{self, DataType, Value, ValueRef};
 use crate::storage::{ColumnSchema, ColumnType, TableSchema};
-use llvm_sys::core::{LLVMArrayType2, LLVMCountStructElementTypes};
-use llvm_sys::prelude::{LLVMModuleRef, LLVMTypeRef};
-use llvm_sys::target::{LLVMABISizeOfType, LLVMGetModuleDataLayout, LLVMOffsetOfElement};
 
 /// The offsets inside a referenced field, `{ ptr, i64 }`.
 const REFERENCE_POINTER: usize = 0;
@@ -138,33 +133,25 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Where `module`'s data layout puts the fields of `struct_type`.
-    pub(super) unsafe fn of(module: LLVMModuleRef, struct_type: LLVMTypeRef) -> Self {
-        unsafe {
-            let data = LLVMGetModuleDataLayout(module);
-            let bytes = |n: u64| usize::try_from(n).expect("a struct fits in memory");
-            let fields = LLVMCountStructElementTypes(struct_type);
-            Layout {
-                offsets: (0..fields)
-                    .map(|f| bytes(LLVMOffsetOfElement(data, struct_type, f)))
-                    .collect(),
-                size: bytes(LLVMABISizeOfType(data, struct_type)),
-            }
+    /// That of a row of `fields`, in order.
+    #[must_use]
+    pub fn of(fields: &[Field]) -> Self {
+        let mut offsets = Vec::with_capacity(fields.len());
+        let mut end: usize = 0;
+        let mut largest_align = 1;
+        for &field in fields {
+            let align = field_align(field);
+            let offset = end.next_multiple_of(align);
+            offsets.push(offset);
+            end = offset + field_size(field);
+            largest_align = largest_align.max(align);
         }
+        // So that the next row's fields are aligned too.
+        Layout { offsets, size: end.next_multiple_of(largest_align) }
     }
 }
 
-/// The LLVM type of `field`.
-pub(super) unsafe fn field_type(ir: &Ir, field: Field) -> LLVMTypeRef {
-    match (field.place, field.data_type) {
-        (Place::Inline(n), DataType::Text | DataType::Blob) => unsafe {
-            LLVMArrayType2(ir.i8, n as u64)
-        },
-        (_, data_type) => ir.type_of(data_type),
-    }
-}
-
-/// How many bytes `field` takes: the size of its `field_type`.
+/// How many bytes `field` takes.
 #[must_use]
 pub fn field_size(field: Field) -> usize {
     match field.place {
@@ -173,11 +160,12 @@ pub fn field_size(field: Field) -> usize {
     }
 }
 
-/// The struct of a row of `fields`, in order.
-pub(super) unsafe fn struct_type(ir: &Ir, fields: impl IntoIterator<Item = Field>) -> LLVMTypeRef {
-    unsafe {
-        let fields: Vec<LLVMTypeRef> = fields.into_iter().map(|f| field_type(ir, f)).collect();
-        ir.struct_type(&fields)
+/// What `field`'s offset is a multiple of: its size, unless it's made of smaller parts.
+fn field_align(field: Field) -> usize {
+    match field.place {
+        Place::Inline(_) if field.is_inline_bytes() => align_of::<u8>(),
+        Place::Inline(n) => n,
+        Place::Referenced => align_of::<usize>(),
     }
 }
 
@@ -272,20 +260,5 @@ pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
                 fixed => unreachable!("a {fixed} is never referenced"),
             }
         }
-    }
-}
-
-/// How a row of `fields` is laid out for the compiled loop, and so in an sstable.
-///
-/// # Errors
-/// If LLVM fails.
-pub fn row_layout(fields: &[Field]) -> Result<Layout, String> {
-    let machine = TargetMachine::host()?;
-    // SAFETY: the module is new, and dropped after the layout is read from it.
-    unsafe {
-        let module = Module::new(c"layout");
-        machine.configure(module.module);
-        let ir = Ir::new(module.context, module.module);
-        Ok(Layout::of(module.module, struct_type(&ir, fields.iter().copied())))
     }
 }

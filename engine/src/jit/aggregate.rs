@@ -28,6 +28,7 @@ use super::expr::{self, Emit, Emitted, Errors, RowAccess, RowContext};
 use super::ir::Ir;
 use super::layout::{self, Field, Layout, RowFields};
 use super::query::MERGE_SYMBOL;
+use super::structs;
 use crate::functions::{AggregateFunction, emit_cast, quantile_q};
 use crate::jit::{Expr, Slot, Source};
 use crate::row::{DataType, Value};
@@ -117,7 +118,7 @@ impl Kind {
 /// `seen` byte, then each slot's accumulator.
 pub(super) unsafe fn field_types(ir: &Ir, slots: &[Slot], columns: &RowFields) -> Vec<LLVMTypeRef> {
     let accumulators = slots.iter().map(|slot| match Kind::of(slot, columns) {
-        Kind::Kept { data_type, .. } => unsafe { layout::field_type(ir, Field::of(data_type)) },
+        Kind::Kept { data_type, .. } => unsafe { structs::field_type(ir, Field::of(data_type)) },
         Kind::Quantile { .. } => ir.pointer,
     });
     sets(slots).iter().map(|_| ir.i8).chain(accumulators).collect()

@@ -1,7 +1,7 @@
 //! Compiles a `SELECT` into native code with LLVM: a loop over a batch of rows that filters them,
 //! then outputs or aggregates those that pass.
 //!
-//! - `layout`: how rows sit in memory.
+//! - `layout`: how rows sit in memory; `structs`: their LLVM types.
 //! - `query`: emits the loop; `ir` has the IR helpers, and `expr` emits the values.
 //! - `rows`, `aggregate`, `groups`, `rolling`: each kind of output, and reading it back.
 //! - `arena`: memory for the strings the loop computes.
@@ -20,6 +20,7 @@ mod orc;
 mod query;
 mod rolling;
 mod rows;
+mod structs;
 
 pub use expr::value_type;
 pub use groups::{AggregateQuery, Aggregates};
