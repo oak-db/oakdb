@@ -2,10 +2,11 @@
 //! it (see `table::Ranges`).
 //!
 //! Only comparisons of a column with a constant count, joined by `AND` and `OR`; anything else
-//! matches everything, but a constant that keeps no row, `FALSE` or `NULL`. Every such comparison narrows its column's range. The key range comes from
-//! the key's columns in order: each one fixed by an `=` narrows it to that value, and the first one
-//! that isn't may bound it. So with a key `(symbol, ts)`, `symbol = 'A' AND ts > 10` matches from
-//! `('A', 10)` to `('A', anything)`, but `ts > 10` alone leaves the key range open.
+//! matches everything, but a constant that keeps no row, `FALSE` or `NULL`. Every such comparison
+//! narrows its column's range. The key range comes from the key's columns in order: each one fixed
+//! by an `=` narrows it to that value, and the first one that isn't may bound it. So with a key
+//! `(symbol, ts)`, `symbol = 'A' AND ts > 10` matches from `('A', 10)` to `('A', anything)`, but
+//! `ts > 10` alone leaves the key range open.
 //!
 //! The ranges may be wider than the filter, never narrower: `<` counts as `<=`, and an `OR` covers
 //! everything between its two sides.
@@ -41,28 +42,28 @@ fn ranges(expr: &Expr, key: &[usize], types: &[DataType]) -> Ranges {
 
 /// What every one of `conjuncts` can match.
 fn conjunction(conjuncts: &[&Expr], key: &[usize], types: &[DataType]) -> Ranges {
-    // An `OR`, a `false` or a `NULL` narrows the ranges by itself.
-    let mut ranges = Ranges::all(types.len());
+    // What the comparisons let through of each column, and what the `OR`s let through.
+    let mut columns = vec![ColumnRange::default(); types.len()];
+    let mut of_ors = Ranges::all(types.len());
     for part in conjuncts {
         match part {
             Expr::Constant(Value::Bool(false)) | Expr::Null(_) => {
                 return Ranges::empty(types.len());
             }
             part if is_call(part, "logical_or") => {
-                ranges = ranges.intersect(self::ranges(part, key, types));
+                of_ors = of_ors.intersect(ranges(part, key, types));
             }
-            _ => {}
+            _ => {
+                let Some((c, range)) = comparison(part, types) else { continue };
+                let Some(both) = columns[c].clone().intersect(range) else {
+                    return Ranges::empty(types.len());
+                };
+                columns[c] = both;
+            }
         }
     }
-    let mut columns = Vec::with_capacity(types.len());
-    for (c, &data_type) in types.iter().enumerate() {
-        let Some((low, high)) = column_bounds(conjuncts, c, data_type) else {
-            return Ranges::empty(types.len());
-        };
-        columns.push(ColumnRange { low, high });
-    }
     let keys = key_range(&columns, key);
-    ranges.intersect(Ranges { keys, columns })
+    of_ors.intersect(Ranges { keys, columns })
 }
 
 /// The keys, of key columns `key`, whose columns' values may be in `columns`.
@@ -84,54 +85,31 @@ pub(super) fn key_range(columns: &[ColumnRange], key: &[usize]) -> KeyRange {
     KeyRange::within(prefix.clone(), prefix)
 }
 
-/// The least and greatest value of column `c`, of type `data_type`, that `conjuncts` all let
-/// through, each `None` if unbounded; `None` if none does.
-fn column_bounds(
-    conjuncts: &[&Expr],
-    c: usize,
-    data_type: DataType,
-) -> Option<(Option<Value>, Option<Value>)> {
-    let (mut low, mut high): (Option<Value>, Option<Value>) = (None, None);
-    for part in conjuncts {
-        let Some((column, comparison, value, column_first)) = compared(part) else { continue };
-        if column != c || value.data_type() != data_type {
-            continue;
-        }
-        // `c < value` and `value > c` both bound `c` from above.
-        let (raises, lowers) = match (comparison, column_first) {
-            ("less_than" | "less_or_equal", true)
-            | ("greater_than" | "greater_or_equal", false) => (false, true),
-            ("greater_than" | "greater_or_equal", true)
-            | ("less_than" | "less_or_equal", false) => (true, false),
-            ("equal", _) => (true, true),
-            _ => continue,
-        };
-        if raises && low.as_ref().is_none_or(|low| value > low) {
-            low = Some(value.clone());
-        }
-        if lowers && high.as_ref().is_none_or(|high| value < high) {
-            high = Some(value.clone());
-        }
-    }
-    match (&low, &high) {
-        (Some(low), Some(high)) if low > high => None,
-        _ => Some((low, high)),
-    }
-}
-
-/// The column, comparison, constant and whether the column comes first, of `expr` if it compares a
-/// column with a constant.
-fn compared(expr: &Expr) -> Option<(usize, &str, &Value, bool)> {
+/// If `expr` compares a column with a constant of its type: the column, and the range of its
+/// values that can pass.
+fn comparison(expr: &Expr, types: &[DataType]) -> Option<(usize, ColumnRange)> {
     let Expr::Call { function, arguments, .. } = expr else { return None };
-    match arguments.as_slice() {
-        [Expr::Input(Input::Column(c)), Expr::Constant(value)] => {
-            Some((*c, function.as_str(), value, true))
-        }
-        [Expr::Constant(value), Expr::Input(Input::Column(c))] => {
-            Some((*c, function.as_str(), value, false))
-        }
-        _ => None,
+    let (c, value, column_first) = match arguments.as_slice() {
+        [Expr::Input(Input::Column(c)), Expr::Constant(value)] => (*c, value, true),
+        [Expr::Constant(value), Expr::Input(Input::Column(c))] => (*c, value, false),
+        _ => return None,
+    };
+    if value.data_type() != types[c] {
+        return None;
     }
+    let bound = Some(value.clone());
+    let range = match (function.as_str(), column_first) {
+        ("equal", _) => ColumnRange { low: bound.clone(), high: bound },
+        // `c < value` and `value > c` both bound `c` from above.
+        ("less_than" | "less_or_equal", true) | ("greater_than" | "greater_or_equal", false) => {
+            ColumnRange { low: None, high: bound }
+        }
+        ("greater_than" | "greater_or_equal", true) | ("less_than" | "less_or_equal", false) => {
+            ColumnRange { low: bound, high: None }
+        }
+        _ => return None,
+    };
+    Some((c, range))
 }
 
 /// Pushes the parts of `expr` that are joined by `AND`, or `expr` itself.

@@ -71,6 +71,16 @@ impl Run {
     fn front_key(&self) -> KeyRef<'_> {
         self.block.key(self.next_row)
     }
+
+    /// Takes out the rows before `end`, as a run of their own. `None` if there are none.
+    fn take_until(&mut self, end: usize) -> Option<Run> {
+        if end <= self.next_row {
+            return None;
+        }
+        let taken = Run { end, ..self.clone() };
+        self.next_row = end;
+        Some(taken)
+    }
 }
 
 /// What the compiled loop reads a batch from: pointers into a part's blocks.
@@ -351,10 +361,7 @@ impl MergedScan {
 
         let mut runs = Vec::new();
         for (run, end) in self.open.iter_mut().zip(ends) {
-            if end > run.next_row {
-                runs.push(Run { end, ..run.clone() });
-                run.next_row = end;
-            }
+            runs.extend(run.take_until(end));
         }
         self.open.retain(|run| run.len() > 0);
         let columnar = self.store.schema().storage() == Storage::Columnar;
@@ -418,10 +425,7 @@ impl Part {
             let end = first_not(&run.block, run.next_row, run.end, |key| {
                 key.cmp_prefix(prefix) == Ordering::Less
             });
-            if end > run.next_row {
-                before.push(Run { end, ..run.clone() });
-                run.next_row = end;
-            }
+            before.extend(run.take_until(end));
         }
         self.runs.retain(|run| run.len() > 0);
         let split = !before.is_empty();
