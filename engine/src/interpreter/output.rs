@@ -174,38 +174,28 @@ impl Batch {
         if column.null_rows.binary_search(&index).is_ok() {
             return None;
         }
-        Some(match column.values.as_ref().expect("every column has values") {
-            Values::F64s(c) => ValueRef::F64(c.values[row]),
-            Values::F32s(c) => ValueRef::F32(c.values[row]),
-            Values::I32s(c) => match column_type {
-                DataType::I8 => ValueRef::I8(c.values[row] as i8),
-                DataType::I16 => ValueRef::I16(c.values[row] as i16),
-                _ => ValueRef::I32(c.values[row]),
-            },
-            Values::U32s(c) => match column_type {
-                DataType::U8 => ValueRef::U8(c.values[row] as u8),
-                DataType::U16 => ValueRef::U16(c.values[row] as u16),
-                _ => ValueRef::U32(c.values[row]),
-            },
-            Values::I64s(c) => match column_type {
-                DataType::Duration => ValueRef::Duration(c.values[row]),
-                _ => ValueRef::I64(c.values[row]),
-            },
-            Values::U64s(c) => match column_type {
-                DataType::Time(unit) => ValueRef::Time { time: c.values[row], unit },
-                _ => ValueRef::U64(c.values[row]),
-            },
-            Values::Bools(c) => ValueRef::Bool(c.values[row]),
-            Values::Strings(c) => ValueRef::Text(&c.values[row]),
-            Values::Bytes(c) => {
-                let bytes = &c.values[row];
-                match column_type {
-                    DataType::Uuid => ValueRef::Uuid(u128::from_be_bytes(
-                        bytes.as_slice().try_into().expect("a UUID is 16 bytes"),
-                    )),
-                    _ => ValueRef::Blob(bytes),
-                }
+        let values = column.values.as_ref().expect("every column has values");
+        Some(match (column_type, values) {
+            (DataType::I8, Values::I32s(c)) => ValueRef::I8(c.values[row] as i8),
+            (DataType::I16, Values::I32s(c)) => ValueRef::I16(c.values[row] as i16),
+            (DataType::I32, Values::I32s(c)) => ValueRef::I32(c.values[row]),
+            (DataType::I64, Values::I64s(c)) => ValueRef::I64(c.values[row]),
+            (DataType::U8, Values::U32s(c)) => ValueRef::U8(c.values[row] as u8),
+            (DataType::U16, Values::U32s(c)) => ValueRef::U16(c.values[row] as u16),
+            (DataType::U32, Values::U32s(c)) => ValueRef::U32(c.values[row]),
+            (DataType::U64, Values::U64s(c)) => ValueRef::U64(c.values[row]),
+            (DataType::F32, Values::F32s(c)) => ValueRef::F32(c.values[row]),
+            (DataType::F64, Values::F64s(c)) => ValueRef::F64(c.values[row]),
+            (DataType::Bool, Values::Bools(c)) => ValueRef::Bool(c.values[row]),
+            (DataType::Time(unit), Values::U64s(c)) => ValueRef::Time { time: c.values[row], unit },
+            (DataType::Duration, Values::I64s(c)) => ValueRef::Duration(c.values[row]),
+            (DataType::Uuid, Values::Bytes(c)) => {
+                let bytes = c.values[row].as_slice().try_into().expect("a UUID is 16 bytes");
+                ValueRef::Uuid(u128::from_be_bytes(bytes))
             }
+            (DataType::Text, Values::Strings(c)) => ValueRef::Text(&c.values[row]),
+            (DataType::Blob, Values::Bytes(c)) => ValueRef::Blob(&c.values[row]),
+            (other, _) => unreachable!("{other} values in another type's column"),
         })
     }
 

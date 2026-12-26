@@ -144,7 +144,8 @@ pub fn read<'a>(data_type: DataType, bytes: &mut &'a [u8]) -> Option<ValueRef<'a
         let value = take(usize::try_from(len).ok()?)?;
         return Some(match data_type {
             DataType::Blob => ValueRef::Blob(value),
-            _ => ValueRef::Text(std::str::from_utf8(value).ok()?),
+            DataType::Text => ValueRef::Text(std::str::from_utf8(value).ok()?),
+            fixed => unreachable!("a {fixed} has a width"),
         });
     };
     let field = take(bits as usize / 8)?;

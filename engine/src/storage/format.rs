@@ -3,37 +3,22 @@
 //! the codes below. Part of the format, so a code never changes meaning.
 
 use crate::row::{DataType, TimeUnit};
-use crate::storage::{Codecs, ColumnSchema, ColumnType, Compression, Packer, Transform};
+use crate::storage::{BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Transform};
 use std::io;
 use std::num::NonZeroU32;
 
-/// Each number type, by its code: its place here.
-const NUMBER_TYPES: [DataType; 10] = [
-    DataType::I8,
-    DataType::I16,
-    DataType::I32,
-    DataType::I64,
-    DataType::U8,
-    DataType::U16,
-    DataType::U32,
-    DataType::U64,
-    DataType::F32,
-    DataType::F64,
-];
-
-/// Each `TIME`'s unit, by its code: its place here.
-const TIME_UNITS: [TimeUnit; 7] = [
-    TimeUnit::Days,
-    TimeUnit::Hours,
-    TimeUnit::Minutes,
-    TimeUnit::Seconds,
-    TimeUnit::Milliseconds,
-    TimeUnit::Microseconds,
-    TimeUnit::Nanoseconds,
-];
-
-// The codes of the other types, after the number types'. A `TIME`'s is followed by its unit's. A
-// column's `TEXT(n) INLINE`, `TEXT(n)`, `BLOB(n) INLINE` or `BLOB(n)` is followed by its `n`.
+// The codes of the types. A `TIME`'s is followed by its unit's. A column's `TEXT(n) INLINE`,
+// `TEXT(n)`, `BLOB(n) INLINE` or `BLOB(n)` is followed by its `n`.
+const I8: u8 = 0;
+const I16: u8 = 1;
+const I32: u8 = 2;
+const I64: u8 = 3;
+const U8: u8 = 4;
+const U16: u8 = 5;
+const U32: u8 = 6;
+const U64: u8 = 7;
+const F32: u8 = 8;
+const F64: u8 = 9;
 const BOOL: u8 = 10;
 const TIME: u8 = 11;
 const TEXT: u8 = 12;
@@ -44,6 +29,15 @@ const INLINE_BLOB: u8 = 16;
 const LIMITED_BLOB: u8 = 17;
 const UUID: u8 = 18;
 const DURATION: u8 = 19;
+
+// The codes of a `TIME`'s units.
+const DAYS: u8 = 0;
+const HOURS: u8 = 1;
+const MINUTES: u8 = 2;
+const SECONDS: u8 = 3;
+const MILLISECONDS: u8 = 4;
+const MICROSECONDS: u8 = 5;
+const NANOSECONDS: u8 = 6;
 
 // The codes of the codecs: the transforms', then the packers'.
 const DELTA: u8 = 0;
@@ -58,12 +52,6 @@ const DICTIONARY: u8 = 6;
 const UNCOMPRESSED: u8 = 0;
 const LZ4: u8 = 1;
 const ZSTD: u8 = 2;
-
-/// The code of `of`: its place in `codes`.
-fn code<T: PartialEq + Copy>(codes: &[T], of: T) -> u8 {
-    let place = codes.iter().position(|code| *code == of).expect("each one has a code");
-    u8::try_from(place).expect("fewer than 256 codes")
-}
 
 /// The bytes of a file being written.
 #[derive(Default)]
@@ -132,31 +120,58 @@ impl Writer {
         }
     }
 
+    fn column_type(&mut self, column_type: ColumnType) {
+        match column_type {
+            ColumnType::Normal(data_type) => self.data_type(data_type),
+            ColumnType::Limited { bytes, limit, inline } => {
+                self.u8(match (bytes, inline) {
+                    (BytesType::Text, true) => INLINE_TEXT,
+                    (BytesType::Text, false) => LIMITED_TEXT,
+                    (BytesType::Blob, true) => INLINE_BLOB,
+                    (BytesType::Blob, false) => LIMITED_BLOB,
+                });
+                self.u32(limit.get());
+            }
+        }
+    }
+
+    fn data_type(&mut self, data_type: DataType) {
+        self.u8(match data_type {
+            DataType::I8 => I8,
+            DataType::I16 => I16,
+            DataType::I32 => I32,
+            DataType::I64 => I64,
+            DataType::U8 => U8,
+            DataType::U16 => U16,
+            DataType::U32 => U32,
+            DataType::U64 => U64,
+            DataType::F32 => F32,
+            DataType::F64 => F64,
+            DataType::Bool => BOOL,
+            DataType::Time(_) => TIME,
+            DataType::Duration => DURATION,
+            DataType::Uuid => UUID,
+            DataType::Text => TEXT,
+            DataType::Blob => BLOB,
+        });
+        if let DataType::Time(unit) = data_type {
+            self.u8(match unit {
+                TimeUnit::Days => DAYS,
+                TimeUnit::Hours => HOURS,
+                TimeUnit::Minutes => MINUTES,
+                TimeUnit::Seconds => SECONDS,
+                TimeUnit::Milliseconds => MILLISECONDS,
+                TimeUnit::Microseconds => MICROSECONDS,
+                TimeUnit::Nanoseconds => NANOSECONDS,
+            });
+        }
+    }
+
     /// `column`'s name, type, whether it's nullable, its codecs, and its own compression, if it has
     /// one.
     pub fn column(&mut self, column: &ColumnSchema) {
         self.string(&column.name);
-        match column.column_type {
-            ColumnType::Limited { data_type, limit, inline } => {
-                self.u8(match (data_type, inline) {
-                    (DataType::Blob, true) => INLINE_BLOB,
-                    (DataType::Blob, false) => LIMITED_BLOB,
-                    (_, true) => INLINE_TEXT,
-                    (_, false) => LIMITED_TEXT,
-                });
-                self.u32(limit.get());
-            }
-            ColumnType::Normal(DataType::Bool) => self.u8(BOOL),
-            ColumnType::Normal(DataType::Time(unit)) => {
-                self.u8(TIME);
-                self.u8(code(&TIME_UNITS, unit));
-            }
-            ColumnType::Normal(DataType::Uuid) => self.u8(UUID),
-            ColumnType::Normal(DataType::Duration) => self.u8(DURATION),
-            ColumnType::Normal(DataType::Text) => self.u8(TEXT),
-            ColumnType::Normal(DataType::Blob) => self.u8(BLOB),
-            ColumnType::Normal(number_type) => self.u8(code(&NUMBER_TYPES, number_type)),
-        }
+        self.column_type(column.column_type);
         self.u8(u8::from(column.nullable));
         self.codecs(&column.codecs);
         self.u8(u8::from(column.compression.is_some()));
@@ -270,35 +285,56 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn column_type(&mut self) -> io::Result<ColumnType> {
+        Ok(ColumnType::Normal(match self.u8()? {
+            I8 => DataType::I8,
+            I16 => DataType::I16,
+            I32 => DataType::I32,
+            I64 => DataType::I64,
+            U8 => DataType::U8,
+            U16 => DataType::U16,
+            U32 => DataType::U32,
+            U64 => DataType::U64,
+            F32 => DataType::F32,
+            F64 => DataType::F64,
+            BOOL => DataType::Bool,
+            TIME => DataType::Time(self.time_unit()?),
+            DURATION => DataType::Duration,
+            UUID => DataType::Uuid,
+            TEXT => DataType::Text,
+            BLOB => DataType::Blob,
+            INLINE_TEXT => return self.limited(BytesType::Text, true),
+            LIMITED_TEXT => return self.limited(BytesType::Text, false),
+            INLINE_BLOB => return self.limited(BytesType::Blob, true),
+            LIMITED_BLOB => return self.limited(BytesType::Blob, false),
+            code => return Err(self.corrupt(&format!("no type is {code}"))),
+        }))
+    }
+
+    /// The type of a limited column, whose limit comes next.
+    fn limited(&mut self, bytes: BytesType, inline: bool) -> io::Result<ColumnType> {
+        let limit =
+            NonZeroU32::new(self.u32()?).ok_or_else(|| self.corrupt("a limit is 0 bytes"))?;
+        Ok(ColumnType::Limited { bytes, limit, inline })
+    }
+
+    fn time_unit(&mut self) -> io::Result<TimeUnit> {
+        Ok(match self.u8()? {
+            DAYS => TimeUnit::Days,
+            HOURS => TimeUnit::Hours,
+            MINUTES => TimeUnit::Minutes,
+            SECONDS => TimeUnit::Seconds,
+            MILLISECONDS => TimeUnit::Milliseconds,
+            MICROSECONDS => TimeUnit::Microseconds,
+            NANOSECONDS => TimeUnit::Nanoseconds,
+            code => return Err(self.corrupt(&format!("no unit is {code}"))),
+        })
+    }
+
     /// A column, as `Writer::column` wrote it.
     pub fn column(&mut self) -> io::Result<ColumnSchema> {
         let name = self.string()?;
-        let column_type = match self.u8()? {
-            code @ ..BOOL => ColumnType::Normal(NUMBER_TYPES[code as usize]),
-            BOOL => ColumnType::Normal(DataType::Bool),
-            TIME => {
-                let code = self.u8()?;
-                let unit = TIME_UNITS.get(code as usize);
-                let unit = *unit.ok_or_else(|| self.corrupt(&format!("no unit is {code}")))?;
-                ColumnType::Normal(DataType::Time(unit))
-            }
-            UUID => ColumnType::Normal(DataType::Uuid),
-            DURATION => ColumnType::Normal(DataType::Duration),
-            TEXT => ColumnType::Normal(DataType::Text),
-            BLOB => ColumnType::Normal(DataType::Blob),
-            code @ (INLINE_TEXT | LIMITED_TEXT | INLINE_BLOB | LIMITED_BLOB) => {
-                let limit = NonZeroU32::new(self.u32()?)
-                    .ok_or_else(|| self.corrupt("a limit is 0 bytes"))?;
-                let blob = matches!(code, INLINE_BLOB | LIMITED_BLOB);
-                let data_type = if blob { DataType::Blob } else { DataType::Text };
-                ColumnType::Limited {
-                    data_type,
-                    limit,
-                    inline: matches!(code, INLINE_TEXT | INLINE_BLOB),
-                }
-            }
-            code => return Err(self.corrupt(&format!("no type is {code}"))),
-        };
+        let column_type = self.column_type()?;
         let nullable = self.u8()? != 0;
         let codecs = self.codecs()?;
         let compression = if self.u8()? == 0 { None } else { Some(self.compression()?) };

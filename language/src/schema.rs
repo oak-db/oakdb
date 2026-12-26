@@ -252,16 +252,34 @@ impl ColumnSchema {
 pub enum ColumnType {
     /// A `DataType` as is, as `i64`, `time(ms)` or `text`.
     Normal(DataType),
-    /// A `TEXT` or a `BLOB`, `data_type`, of at most `limit` bytes. An inline one is kept in the
-    /// row, `limit` bytes wide; otherwise the row points to it.
-    Limited { data_type: DataType, limit: NonZeroU32, inline: bool },
+    /// A `TEXT` or a `BLOB` of at most `limit` bytes. An inline one is kept in the row, `limit`
+    /// bytes wide; otherwise the row points to it.
+    Limited { bytes: BytesType, limit: NonZeroU32, inline: bool },
+}
+
+/// A type whose values have a length of their own, which a column can limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BytesType {
+    Text,
+    Blob,
+}
+
+impl BytesType {
+    #[must_use]
+    pub fn data_type(self) -> DataType {
+        match self {
+            BytesType::Text => DataType::Text,
+            BytesType::Blob => DataType::Blob,
+        }
+    }
 }
 
 impl ColumnType {
     #[must_use]
     pub fn data_type(self) -> DataType {
         match self {
-            ColumnType::Normal(data_type) | ColumnType::Limited { data_type, .. } => data_type,
+            ColumnType::Normal(data_type) => data_type,
+            ColumnType::Limited { bytes, .. } => bytes.data_type(),
         }
     }
 }
@@ -271,11 +289,9 @@ impl fmt::Display for ColumnType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ColumnType::Normal(data_type) => write!(f, "{data_type}"),
-            ColumnType::Limited { data_type, limit, inline: false } => {
-                write!(f, "{data_type}({limit})")
-            }
-            ColumnType::Limited { data_type, limit, inline: true } => {
-                write!(f, "{data_type}({limit}) inline")
+            ColumnType::Limited { bytes, limit, inline } => {
+                write!(f, "{}({limit})", bytes.data_type())?;
+                if *inline { f.write_str(" inline") } else { Ok(()) }
             }
         }
     }

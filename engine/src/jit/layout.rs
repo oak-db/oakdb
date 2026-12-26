@@ -74,9 +74,10 @@ impl Field {
 #[must_use]
 pub fn fields(schema: &TableSchema) -> Vec<Field> {
     let field = |column: &ColumnSchema| match column.column_type {
-        ColumnType::Limited { data_type, limit, inline: true } => {
-            Field { data_type, place: Place::Inline(row::INLINE_LEN + limit.get() as usize) }
-        }
+        ColumnType::Limited { bytes, limit, inline: true } => Field {
+            data_type: bytes.data_type(),
+            place: Place::Inline(row::INLINE_LEN + limit.get() as usize),
+        },
         column_type => Field::of(column_type.data_type()),
     };
     let flags = schema.columns().iter().filter(|column| column.nullable);
@@ -226,7 +227,7 @@ pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
     match field.place {
         // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
         Place::Inline(n) => unsafe { row::read_inline(field.data_type, &bytes[..n]) },
-        // Only a `TEXT` or a `BLOB` is referenced. Its bytes are all its value, `\0`s included.
+        // Its bytes are all its value, `\0`s included.
         Place::Referenced => {
             let pointer = usize::from_le_bytes(word(REFERENCE_POINTER)) as *const u8;
             let len = usize::from_le_bytes(word(REFERENCE_LEN));
@@ -235,7 +236,8 @@ pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
             match field.data_type {
                 DataType::Blob => ValueRef::Blob(value),
                 // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
-                _ => ValueRef::Text(unsafe { std::str::from_utf8_unchecked(value) }),
+                DataType::Text => ValueRef::Text(unsafe { std::str::from_utf8_unchecked(value) }),
+                fixed => unreachable!("a {fixed} is never referenced"),
             }
         }
     }
