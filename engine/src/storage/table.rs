@@ -10,7 +10,7 @@ use super::min_max;
 use super::rows;
 use super::scan::{MergedScan, Reads};
 use super::{Codecs, Compression, Entry, Memtable, ObjectStore, Ranges, Storage, TableSchema};
-use crate::jit::{self, layout::Layout};
+use crate::jit::layout::{self, Layout};
 use crate::row::Value;
 use futures_util::future::try_join_all;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -47,7 +47,7 @@ impl TableStore {
     ) -> io::Result<Self> {
         let store = TableStore {
             objects,
-            layout: row_layout(&schema)?,
+            layout: Layout::of(&layout::fields(&schema)),
             schema,
             cache,
             sstables: Mutex::new(Some(Vec::new())),
@@ -68,7 +68,7 @@ impl TableStore {
         let (schema, sstables) = manifest::read(&bytes)?;
         Ok(TableStore {
             objects,
-            layout: row_layout(&schema)?,
+            layout: Layout::of(&layout::fields(&schema)),
             schema,
             cache,
             sstables: Mutex::new(Some(sstables)),
@@ -415,8 +415,4 @@ fn store(
         checksum: checksum(&stored),
     };
     Ok((stored, section))
-}
-
-fn row_layout(schema: &TableSchema) -> io::Result<Layout> {
-    jit::layout::row_layout(&jit::layout::fields(schema)).map_err(io::Error::other)
 }

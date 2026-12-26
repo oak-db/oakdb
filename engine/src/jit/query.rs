@@ -54,10 +54,11 @@ use super::expr::{Emit, emit_store, value_types};
 use super::expr::{Emitted, Errors, RowAccess, RowContext};
 use super::groups;
 use super::ir::Ir;
-use super::layout::{self, Field, Layout, RowFields};
+use super::layout::{Field, Layout, RowFields};
 use super::machine::TargetMachine;
 use super::machine::take_message;
 use super::rolling;
+use super::structs;
 use super::{Expr, Output, Query, Slot, Source};
 use crate::row::DataType;
 use llvm_sys::LLVMIntPredicate;
@@ -113,16 +114,16 @@ pub(super) unsafe fn build(
         machine.configure(module);
         let ir = Ir::new(context, module);
         let source = &query.source;
-        let row_type = layout::struct_type(&ir, source.fields.all.iter().copied());
+        let row_type = structs::struct_type(&ir, source.fields.all.iter().copied());
         // The loop reads rows where `source.input` says they are.
-        if source.input.is_some_and(|input| Layout::of(module, row_type) != *input) {
+        if source.input.is_some_and(|input| structs::layout_of(module, row_type) != *input) {
             return Err("the rows are laid out unlike the compiled query reads them".to_string());
         }
         let layouts = match query.output {
             Output::Rows(values) => {
                 let out_type = values_type(&ir, source, values);
                 emit_loop(&ir, source, row_type, &Target::Rows { values, out_type });
-                Layouts { output: Layout::of(module, out_type), key: None, merges: false }
+                Layouts { output: structs::layout_of(module, out_type), key: None, merges: false }
             }
             Output::Aggregates { keys, slots } => {
                 let state_type = aggregate::state_type(&ir, slots, source.fields);
@@ -133,8 +134,8 @@ pub(super) unsafe fn build(
                 };
                 emit_loop(&ir, source, row_type, &target);
                 Layouts {
-                    output: Layout::of(module, state_type),
-                    key: key_type.map(|key_type| Layout::of(module, key_type)),
+                    output: structs::layout_of(module, state_type),
+                    key: key_type.map(|key_type| structs::layout_of(module, key_type)),
                     merges: aggregate::emit_merge(&ir, source, slots, state_type),
                 }
             }
@@ -142,7 +143,7 @@ pub(super) unsafe fn build(
                 let state_type = aggregate::state_type(&ir, slots, source.fields);
                 rolling::emit(&ir, source, slots, values, state_type);
                 Layouts {
-                    output: Layout::of(module, state_type),
+                    output: structs::layout_of(module, state_type),
                     key: None,
                     merges: aggregate::emit_merge(&ir, source, slots, state_type),
                 }
@@ -351,5 +352,5 @@ unsafe fn add_incoming(phi: LLVMValueRef, incoming: [(LLVMValueRef, LLVMBasicBlo
 unsafe fn values_type(ir: &Ir, source: &Source, values: &[Expr]) -> LLVMTypeRef {
     let flags = source.output_flags(values).into_iter().flatten().map(|_| DataType::Bool);
     let types = value_types(values, source.fields).into_iter().chain(flags);
-    unsafe { layout::struct_type(ir, types.map(Field::of)) }
+    unsafe { structs::struct_type(ir, types.map(Field::of)) }
 }
