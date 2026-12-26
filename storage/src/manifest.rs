@@ -19,7 +19,7 @@ use crate::format::{Reader, Writer};
 use crate::key::Bound;
 use crate::min_max::{self, MinMax};
 use crate::sstable::Format;
-use language::schema::{Codecs, Compression, TableSchema};
+use language::schema::{Codecs, ColumnSchema, Compression, TableSchema};
 use std::io;
 
 /// The version `write` writes, and the only one `read` reads.
@@ -178,8 +178,12 @@ fn read_sstable(reader: &mut Reader, schema: &TableSchema) -> io::Result<SSTable
         min_max.push(min_max::read(reader, data_type)?);
     }
     let mut codecs = Vec::with_capacity(types.len());
-    for _ in &types {
-        codecs.push(reader.codecs()?);
+    for column in schema.columns() {
+        let stored = ColumnSchema { codecs: reader.codecs()?, compression: None, ..column.clone() };
+        if let Err(e) = stored.check_storage(format.storage()) {
+            return Err(reader.corrupt(&format!("an sstable's codecs are invalid: {e}")));
+        }
+        codecs.push(stored.codecs);
     }
     let mut sections = Vec::new();
     for _ in 0..reader.len()? {

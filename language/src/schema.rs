@@ -157,7 +157,7 @@ impl ColumnSchema {
     /// # Errors
     /// If a codec doesn't take its type, a packer is in a row table, or the column has a
     /// compression of its own but is stored by row.
-    fn check_storage(&self, storage: Storage) -> Result<(), String> {
+    pub fn check_storage(&self, storage: Storage) -> Result<(), String> {
         let name = &self.name;
         let data_type = self.data_type();
         let fixed = data_type.is_number() || data_type.is_time() || data_type == DataType::Duration;
