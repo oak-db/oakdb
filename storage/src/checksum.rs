@@ -1,7 +1,7 @@
-//! The checksum of what's written: an sstable's sections, a manifest, a catalog.
+//! The checksum of everything written: each section of an sstable, a manifest, the catalog.
 
 use crc_fast::CrcAlgorithm;
 
-pub(super) fn of(bytes: &[u8]) -> u64 {
+pub(crate) fn of(bytes: &[u8]) -> u64 {
     crc_fast::checksum(CrcAlgorithm::Crc64Nvme, bytes)
 }
