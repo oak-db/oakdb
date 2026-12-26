@@ -1,5 +1,5 @@
-//! Calls with an `OVER`: `lag`, the values of earlier rows, and aggregates of them (see `rolling`), for
-//! each row a part's filter lets through.
+//! Calls with an `OVER`: `lag`, the values of earlier rows, and aggregates of them (see `rolling`),
+//! for each row a part's filter lets through. `plan` works out what to gather for them.
 //!
 //! A part first runs its filter and gathers what's needed of the rows that pass as columns, one
 //! after the other. A `lag` by 2 is then the same column read 2 rows earlier, so it's not copied:
@@ -10,10 +10,11 @@
 //! memory once however many read them, and a batch ends where a `lag` goes on to the next part's.
 //! Parts gather at once, and one with enough rows hands them on before it waits for earlier ones.
 
+mod plan;
 mod rolling;
 
+use super::parts::SCAN_BATCH_ROWS;
 use super::profile::Ran;
-use super::select::SCAN_BATCH_ROWS;
 use crate::error::EvaluationError;
 use crate::jit::layout::{self, Field, Place};
 use crate::jit::{Batch, RowQuery, Rows};
@@ -22,8 +23,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-use rolling::Total;
-pub(super) use rolling::{Frame, Rolling};
+pub(super) use plan::{Gather, GatherBuilder};
+use rolling::{Rolling, Total};
 
 /// The most rows a `lag` or a frame can go back: they're all in memory.
 pub const MAX_ROWS: usize = 1_000_000;

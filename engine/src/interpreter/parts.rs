@@ -4,7 +4,6 @@
 use super::order::Sorter;
 use super::output::{Batch, Batches, ResultColumn};
 use super::profile::{Profile, Ran};
-use super::select::SCAN_BATCH_ROWS;
 use super::window::{Earlier, Link, Window, Windowed};
 use crate::error::{EvaluationError, ExecuteError};
 use crate::jit::{self, AggregateQuery, Aggregates, RowQuery, Rows};
@@ -17,6 +16,9 @@ use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+/// Rows a part merges, and the compiled loop runs over, at a time.
+pub(super) const SCAN_BATCH_ROWS: usize = 10_000;
 
 /// What to run over each part.
 pub(super) enum Query {

@@ -185,7 +185,7 @@ pub(crate) fn native_of(name: &str, signature: &Signature) -> &'static dyn Funct
 
 /// The bodies of the functions with one that a statement calls, each computed once for it (see
 /// `eval::bodies`). A call of none of them is a native's.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Bodies(Vec<(String, Signature, Expr)>);
 
 impl Bodies {

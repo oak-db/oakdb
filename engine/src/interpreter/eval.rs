@@ -8,6 +8,7 @@ use crate::functions::{self, Bodies};
 use crate::jit::Expr;
 use crate::jit::Input;
 use crate::row::Value;
+use api::engine::v1::ErrorCode;
 use language::functions::{Body, Function, Functions};
 
 /// What `evaluate` reads: a group's keys and slots, or a function body's parameters.
@@ -130,4 +131,33 @@ pub(super) fn add_bodies(
         }
     }
     Ok(())
+}
+
+/// Each of `exprs`, folded (see `fold`).
+pub(super) fn fold_all(
+    exprs: &[Expr],
+    written: &str,
+    bodies: &Bodies,
+) -> Result<Vec<Expr>, ExecuteError> {
+    exprs.iter().map(|expr| fold(expr, written, bodies)).collect()
+}
+
+/// The number of rows `rows`, a `U64` constant, written as `written`, comes to. `what` it's of, for
+/// an error.
+///
+/// # Errors
+/// If computing it fails, or it's `NULL`.
+pub(super) fn row_count(
+    rows: &Expr,
+    written: &str,
+    what: &str,
+    bodies: &Bodies,
+) -> Result<usize, ExecuteError> {
+    match constant(rows, written, bodies)? {
+        Some(Value::U64(rows)) => Ok(usize::try_from(rows).unwrap_or(usize::MAX)),
+        Some(_) => unreachable!("it's typed as a U64"),
+        None => {
+            Err(ExecuteError::new(ErrorCode::Invalid, format!("{written}: {what} can't be NULL")))
+        }
+    }
 }
