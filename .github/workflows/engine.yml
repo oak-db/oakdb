@@ -1,13 +1,13 @@
-# The engine, which needs LLVM 19: format, lint and test it. It builds on `api` and `language`,
-# so a change to either runs it too. Also checks the API for breaking changes.
+# The engine, which needs LLVM 19: format, lint and test it. It builds on `api`, `language` and
+# `storage`, so a change to any runs it too. Also checks the API for breaking changes.
 name: Engine
 
 on:
   push:
     branches: [master]
-    paths: [engine/**, api/**, language/**, .github/workflows/engine.yml]
+    paths: [engine/**, api/**, language/**, storage/**, .github/workflows/engine.yml]
   pull_request:
-    paths: [engine/**, api/**, language/**, .github/workflows/engine.yml]
+    paths: [engine/**, api/**, language/**, storage/**, .github/workflows/engine.yml]
 
 jobs:
   check:

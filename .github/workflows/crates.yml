@@ -4,9 +4,9 @@ name: Crates
 on:
   push:
     branches: [master]
-    paths: [language/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
+    paths: [language/**, storage/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
   pull_request:
-    paths: [language/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
+    paths: [language/**, storage/**, api/**, cli/**, lsp/**, .github/workflows/crates.yml]
 
 jobs:
   check:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [language, api, cli, lsp]
+        crate: [language, storage, api, cli, lsp]
     defaults:
       run:
         working-directory: ${{ matrix.crate }}
