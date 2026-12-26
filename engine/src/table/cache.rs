@@ -12,6 +12,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+use storage::sstable::Decoded;
 use tokio::sync::watch;
 
 /// The engine's cache.
@@ -57,17 +58,17 @@ enum Slot {
     /// it's done or has given up.
     Loading(watch::Receiver<String>),
     Loaded {
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<Decoded>,
         users: usize,
         /// Its key in `Contents::idle`, while it has no users.
         idle_since: u64,
     },
 }
 
-/// A cached section in use, until it's dropped. Its bytes never move: its strings point into it.
+/// A cached section in use, until it's dropped.
 pub(super) struct Section {
     key: Key,
-    bytes: Arc<Vec<u8>>,
+    bytes: Arc<Decoded>,
     cache: Arc<Cache>,
 }
 
@@ -119,7 +120,7 @@ struct Claim {
 
 impl Claim {
     /// Adds the sections claimed to the cache, as `loaded`, in order, and to `found`.
-    fn fill(mut self, loaded: Vec<Vec<u8>>, found: &mut BTreeMap<usize, Section>) {
+    fn fill(mut self, loaded: Vec<Decoded>, found: &mut BTreeMap<usize, Section>) {
         debug_assert_eq!(self.keys.len(), loaded.len(), "every section claimed is loaded");
         let mut contents = self.cache.contents();
         for ((key, size), bytes) in self.keys.drain(..).zip(loaded) {
@@ -219,7 +220,7 @@ impl TableCache {
         load: impl Fn(Vec<usize>) -> L,
     ) -> io::Result<BTreeMap<usize, Section>>
     where
-        L: Future<Output = io::Result<(Vec<Vec<u8>>, Reads)>>,
+        L: Future<Output = io::Result<(Vec<Decoded>, Reads)>>,
     {
         reads.sections += sections.len();
         let mut found = BTreeMap::new();
