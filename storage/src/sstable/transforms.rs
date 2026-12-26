@@ -1,139 +1,113 @@
-//! The transforms: the codecs that rewrite each value in its field, to compress better, in the
-//! column's order when writing and backwards when reading. A columnar section's packer comes after
-//! them (see `packers`).
+//! The transforms: codecs that replace each value in its field with one that compresses better,
+//! such as its difference from the previous row's. A column's transforms are applied in order when
+//! writing, and undone from last to first when reading.
+//!
+//! Where a referenced value's bytes start only grows, so it's also written as a difference, unless
+//! the column has a packer.
 
-use crate::layout::{self, Field, Place};
-use language::schema::{Codecs, Packer, TableSchema, Transform};
-use std::iter::repeat;
+use super::fields::StoredColumn;
+use super::numbers::{self, mask, signed};
+use crate::layout::Place;
+use language::schema::Transform;
 use std::mem::size_of;
 
-/// Where rows on disk, structs of some size, hold a column. A columnar sstable's section is rows of
-/// a single column.
-#[derive(Clone)]
-pub(super) struct StoredColumn {
-    /// Where in the row its field starts.
-    pub offset: usize,
-    pub field: Field,
-    pub codecs: Codecs,
-}
-
-/// Each field of a table of `schema`, stored at `offset(field)` in its rows: a column's with its
-/// `codecs`, and a flag's bit-packed, where it has a section of its own.
-pub(super) fn stored_columns(
-    schema: &TableSchema,
-    codecs: &[Codecs],
-    offset: impl Fn(usize) -> usize,
-) -> Vec<StoredColumn> {
-    let of_flags = Codecs { transforms: Vec::new(), packer: Some(Packer::Bitpack) };
-    let codecs = codecs.iter().cloned().chain(repeat(of_flags));
-    let fields = layout::fields(schema).into_iter().zip(codecs).enumerate();
-    fields.map(|(f, (field, codecs))| StoredColumn { offset: offset(f), field, codecs }).collect()
-}
-
-/// Encodes the values of `columns` in `rows` (structs of `size` bytes) with their transforms, and
-/// where each referenced value's bytes start as its difference from the previous row's.
-pub(super) fn encode_values(rows: &mut [u8], size: usize, columns: &[StoredColumn]) {
-    let numbers = transformed(columns);
-    each_number(rows, size, &numbers, |number, value, previous| {
-        number.transforms.iter().zip(previous).fold(value, |value, (&transform, previous)| {
-            apply(transform, value, previous, number.bits)
-        })
-    });
+/// Encodes in place the values of `columns` in `rows`, of `row_size` bytes each.
+pub(super) fn encode_values(rows: &mut [u8], row_size: usize, columns: &[StoredColumn]) {
+    let mut numbers = transformed(columns);
+    if numbers.is_empty() {
+        return;
+    }
+    for row in rows.chunks_exact_mut(row_size) {
+        for number in &mut numbers {
+            let field = &mut row[number.offset..number.offset + number.width];
+            let mut value = numbers::read(field);
+            for step in &mut number.steps {
+                value = apply(step, value, number.bits);
+            }
+            numbers::write(value, field);
+        }
+    }
 }
 
 /// Undoes `encode_values`.
-pub(super) fn decode_values(rows: &mut [u8], size: usize, columns: &[StoredColumn]) {
-    let numbers = transformed(columns);
-    each_number(rows, size, &numbers, |number, value, previous| {
-        let steps = number.transforms.iter().zip(previous).rev();
-        steps.fold(value, |value, (&transform, previous)| {
-            undo(transform, value, previous, number.bits)
-        })
-    });
+pub(super) fn decode_values(rows: &mut [u8], row_size: usize, columns: &[StoredColumn]) {
+    let mut numbers = transformed(columns);
+    if numbers.is_empty() {
+        return;
+    }
+    for row in rows.chunks_exact_mut(row_size) {
+        for number in &mut numbers {
+            let field = &mut row[number.offset..number.offset + number.width];
+            let mut value = numbers::read(field);
+            for step in number.steps.iter_mut().rev() {
+                value = undo(step, value, number.bits);
+            }
+            numbers::write(value, field);
+        }
+    }
 }
 
-/// A number in each row that transforms rewrite.
+/// A number in each row that transforms replace.
 struct Number {
+    /// Where in the row it starts.
     offset: usize,
-    /// Its width, in bytes, at most 16.
+    /// In bytes, at most 16.
     width: usize,
     bits: u32,
-    transforms: Vec<Transform>,
+    /// At least one.
+    steps: Vec<Step>,
 }
 
-/// The numbers of `columns` that transforms rewrite: the values of columns with any, and where each
-/// referenced value's bytes start, as differences.
+struct Step {
+    transform: Transform,
+    /// What the transform was applied to in the previous row; 0 in the first.
+    previous: u128,
+}
+
+/// The numbers of `columns` to transform: the values of those with transforms, and where each
+/// referenced value starts.
 fn transformed(columns: &[StoredColumn]) -> Vec<Number> {
-    columns
-        .iter()
-        .filter_map(|column| {
-            let (width, transforms) = match column.field.place {
-                // A packer needs the starts as they are, to read the values.
-                Place::Referenced if column.codecs.packer.is_some() => return None,
-                Place::Referenced => (size_of::<u64>(), vec![Transform::Delta]),
-                Place::Inline(width) => (width, column.codecs.transforms.clone()),
-            };
-            #[allow(clippy::cast_possible_truncation)] // at most 16 bytes
-            let bits = (width * 8) as u32;
-            let number = Number { offset: column.offset, width, bits, transforms };
-            (!number.transforms.is_empty()).then_some(number)
-        })
-        .collect()
+    let mut numbers = Vec::new();
+    for column in columns {
+        let (width, transforms) = match column.field.place {
+            Place::Inline(width) => (width, column.codecs.transforms.as_slice()),
+            // The packer runs next, and needs to know where the values are.
+            Place::Referenced if column.codecs.packer.is_some() => continue,
+            Place::Referenced => (size_of::<u64>(), [Transform::Delta].as_slice()),
+        };
+        if transforms.is_empty() {
+            continue;
+        }
+        let bits = u32::try_from(width * 8).expect("at most 128 bits");
+        let steps = transforms.iter().map(|&transform| Step { transform, previous: 0 }).collect();
+        numbers.push(Number { offset: column.offset, width, bits, steps });
+    }
+    numbers
 }
 
-/// Applies `transform` to `value`, of `bits` bits, and keeps it in `previous` for the next row.
-fn apply(transform: Transform, value: u128, previous: &mut u128, bits: u32) -> u128 {
-    let encoded = match transform {
-        Transform::Delta => value.wrapping_sub(*previous),
-        Transform::Xor => value ^ *previous,
+/// Applies `step` to `value`, of `bits` bits.
+fn apply(step: &mut Step, value: u128, bits: u32) -> u128 {
+    let encoded = match step.transform {
+        Transform::Delta => value.wrapping_sub(step.previous),
+        Transform::Xor => value ^ step.previous,
+        // 0, -1, 1, -2, 2… become 0, 1, 2, 3, 4…
         Transform::Zigzag => {
-            // Sign-extended from its width, so the sign bit is the top one.
-            let signed = (value.cast_signed() << (128 - bits)) >> (128 - bits);
-            ((signed << 1) ^ (signed >> 127)).cast_unsigned()
+            let value = signed(value, bits);
+            ((value << 1) ^ (value >> 127)).cast_unsigned()
         }
     };
-    *previous = value;
+    step.previous = value;
     encoded & mask(bits)
 }
 
 /// Undoes `apply`.
-fn undo(transform: Transform, encoded: u128, previous: &mut u128, bits: u32) -> u128 {
-    let value = match transform {
-        Transform::Delta => encoded.wrapping_add(*previous),
-        Transform::Xor => encoded ^ *previous,
+fn undo(step: &mut Step, encoded: u128, bits: u32) -> u128 {
+    let value = match step.transform {
+        Transform::Delta => encoded.wrapping_add(step.previous),
+        Transform::Xor => encoded ^ step.previous,
         Transform::Zigzag => (encoded >> 1) ^ 0u128.wrapping_sub(encoded & 1),
-    } & mask(bits);
-    *previous = value;
+    };
+    let value = value & mask(bits);
+    step.previous = value;
     value
-}
-
-/// The bits of a number of `bits` bits.
-fn mask(bits: u32) -> u128 {
-    u128::MAX >> (128 - bits)
-}
-
-/// For each of `numbers` in every row of `rows` (structs of `size` bytes), replaces its value with
-/// `replace(number, value, previous)`, where `previous` are the values its transforms were given at
-/// the previous row, from 0 at the first row. Numbers are unsigned little-endian. One pass over all
-/// rows, for the cache.
-fn each_number(
-    rows: &mut [u8],
-    size: usize,
-    numbers: &[Number],
-    replace: impl Fn(&Number, u128, &mut [u128]) -> u128,
-) {
-    if numbers.is_empty() {
-        return;
-    }
-    let mut previous: Vec<Vec<u128>> =
-        numbers.iter().map(|number| vec![0; number.transforms.len()]).collect();
-    for row in rows.chunks_exact_mut(size) {
-        for (number, previous) in numbers.iter().zip(&mut previous) {
-            let field = &mut row[number.offset..number.offset + number.width];
-            let mut bytes = [0; 16];
-            bytes[..number.width].copy_from_slice(field);
-            let value = replace(number, u128::from_le_bytes(bytes), previous);
-            field.copy_from_slice(&value.to_le_bytes()[..number.width]);
-        }
-    }
 }

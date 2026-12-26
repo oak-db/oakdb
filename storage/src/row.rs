@@ -1,4 +1,15 @@
-//! A table's rows, and how values are written as bytes: in a field of a row, or one after another.
+//! A table's rows, and how a value is written as bytes, in one of two ways:
+//!
+//! ```text
+//!                     in its field of a row          after other values
+//!                     (`write_inline`)               (`append`)
+//! a number            little-endian                  the same
+//! a BOOL              a byte, 0 or 1                 the same
+//! a TIME              its count, a `u64`             the same
+//! a DURATION          its nanoseconds, an `i64`      the same
+//! a UUID              a `u128`                       the same
+//! a TEXT or a BLOB    [length: u32][bytes][`\0`s]    [length: u64][bytes]
+//! ```
 
 use language::types::DataType;
 use language::value::{Value, ValueRef};
@@ -7,58 +18,48 @@ use language::value::{Value, ValueRef};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row(pub Box<[Option<Value>]>);
 
-impl Row {
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-/// An inline `TEXT`'s or `BLOB`'s field starts with its length, a little-endian `u32`, this many
-/// bytes, before its bytes. Either can hold `\0`s, so they can't mark where it ends.
+/// How many bytes the length of an inline `TEXT` or `BLOB` takes, at the start of its field. The
+/// value may have `\0`s of its own, so the padding can't tell where it ends.
 pub const INLINE_LEN: usize = size_of::<u32>();
 
-/// Runs `$body` for a fixed-size `$value`, with `$x` bound to its primitive: the number, a `BOOL`
-/// as a `u8`, a `TIME`'s count, a `DURATION`'s nanoseconds, or a `UUID`'s `u128`. For a `TEXT` or a
-/// `BLOB`, runs `$string` with its bytes matched by `$bytes`.
-macro_rules! with_primitive {
-    ($value:expr, $x:ident => $body:expr, $bytes:pat => $string:expr) => {
+/// A `match` on `$value` with two arms. In the first, for a value of a fixed size, `$x` is its
+/// number, of the Rust type it has. In the second, for a `TEXT` or `BLOB`, `$bytes` is its bytes.
+macro_rules! match_value {
+    ($value:expr, $x:ident => $fixed:expr, $bytes:ident => $text:expr) => {
         match $value {
-            ValueRef::I8($x) => $body,
-            ValueRef::I16($x) => $body,
-            ValueRef::I32($x) => $body,
-            ValueRef::I64($x) => $body,
-            ValueRef::U8($x) => $body,
-            ValueRef::U16($x) => $body,
-            ValueRef::U32($x) => $body,
-            ValueRef::U64($x) => $body,
-            ValueRef::F32($x) => $body,
-            ValueRef::F64($x) => $body,
+            ValueRef::I8($x) => $fixed,
+            ValueRef::I16($x) => $fixed,
+            ValueRef::I32($x) => $fixed,
+            ValueRef::I64($x) => $fixed,
+            ValueRef::U8($x) => $fixed,
+            ValueRef::U16($x) => $fixed,
+            ValueRef::U32($x) => $fixed,
+            ValueRef::U64($x) => $fixed,
+            ValueRef::F32($x) => $fixed,
+            ValueRef::F64($x) => $fixed,
             ValueRef::Bool($x) => {
                 let $x = u8::from($x);
-                $body
+                $fixed
             }
-            ValueRef::Time { time: $x, .. } => $body,
-            ValueRef::Duration($x) => $body,
-            ValueRef::Uuid($x) => $body,
+            ValueRef::Time { time: $x, .. } => $fixed,
+            ValueRef::Duration($x) => $fixed,
+            ValueRef::Uuid($x) => $fixed,
             ValueRef::Text(text) => {
                 let $bytes = text.as_bytes();
-                $string
+                $text
             }
-            ValueRef::Blob($bytes) => $string,
+            ValueRef::Blob($bytes) => $text,
         }
     };
 }
 
-/// Writes `value`'s bytes into `field`, which it fills: a number little-endian, a `BOOL` as 0 or 1,
-/// a `TIME` as its count, and a `TEXT` or `BLOB` as its length (see `INLINE_LEN`), its bytes, then
-/// `\0`s.
+/// Writes `value` into `field`, a whole field of a row.
 ///
 /// # Panics
 /// If `field` is shorter than `value`.
 #[inline]
 pub fn write_inline(value: ValueRef, field: &mut [u8]) {
-    with_primitive!(value, x => {
+    match_value!(value, x => {
         let bytes = x.to_le_bytes();
         field[..bytes.len()].copy_from_slice(&bytes);
     }, bytes => {
@@ -70,11 +71,10 @@ pub fn write_inline(value: ValueRef, field: &mut [u8]) {
     });
 }
 
-/// The value of `data_type` in `field`, as `write_inline` wrote it. Any byte but 0 is `true`, and a
-/// `TEXT` or `BLOB` is as long as it says.
+/// The value of `data_type` that `write_inline` wrote into `field`. A `BOOL` is true unless it's 0.
 ///
 /// # Panics
-/// If `field` is shorter than a value of `data_type`, or a `TEXT` or `BLOB` says it's longer.
+/// If `field` is shorter than a value of `data_type`, or than a `TEXT` or `BLOB` says it is.
 ///
 /// # Safety
 /// A `TEXT`'s bytes must be UTF-8.
@@ -113,7 +113,7 @@ pub(crate) unsafe fn read_inline(data_type: DataType, field: &[u8]) -> ValueRef<
     }
 }
 
-/// An inline `TEXT`'s or `BLOB`'s bytes in `field`, as long as its length says (see `INLINE_LEN`).
+/// The bytes of the inline `TEXT` or `BLOB` in `field`, without its length and padding.
 ///
 /// # Panics
 /// If the length is past the field's end.
@@ -124,36 +124,30 @@ pub(crate) fn inline_bytes(field: &[u8]) -> &[u8] {
     &field[INLINE_LEN..INLINE_LEN + len as usize]
 }
 
-/// Appends `value` to `bytes`, so that values read back one after another: a number, `BOOL` or
-/// `TIME` as `write_inline` writes it, and a `TEXT` or `BLOB` as its length in bytes, a `u64`, then
-/// its bytes.
+/// Appends `value` to `bytes`, for `read` to read back.
 #[inline]
 pub fn append(value: ValueRef, bytes: &mut Vec<u8>) {
-    with_primitive!(value, x => bytes.extend_from_slice(&x.to_le_bytes()), value => {
-        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(value);
+    match_value!(value, x => bytes.extend_from_slice(&x.to_le_bytes()), text => {
+        bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(text);
     });
 }
 
-/// Reads a value of `data_type` from the start of `bytes`, as `append` wrote it, and moves `bytes`
+/// Reads the value of `data_type` that `append` wrote at the start of `bytes`, and moves `bytes`
 /// past it. `None` if `bytes` ends early, a `BOOL` isn't 0 or 1, or a `TEXT` isn't UTF-8.
 #[inline]
 pub fn read<'a>(data_type: DataType, bytes: &mut &'a [u8]) -> Option<ValueRef<'a>> {
-    let mut take = |len: usize| {
-        let (taken, rest) = bytes.split_at_checked(len)?;
-        *bytes = rest;
-        Some(taken)
-    };
     let Some(bits) = data_type.bits() else {
-        let len = u64::from_le_bytes(take(size_of::<u64>())?.try_into().ok()?);
-        let value = take(usize::try_from(len).ok()?)?;
+        let len = bytes.split_off(..size_of::<u64>())?;
+        let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
+        let value = bytes.split_off(..len)?;
         return Some(match data_type {
             DataType::Blob => ValueRef::Blob(value),
             DataType::Text => ValueRef::Text(std::str::from_utf8(value).ok()?),
             fixed => unreachable!("a {fixed} has a width"),
         });
     };
-    let field = take(bits as usize / 8)?;
+    let field = bytes.split_off(..bits as usize / 8)?;
     if data_type == DataType::Bool && field[0] > 1 {
         return None;
     }

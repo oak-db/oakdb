@@ -1,8 +1,8 @@
-//! How an sstable is written and read as bytes: a table's entries in, a file out, and back.
+//! An sstable: a file with some of a table's rows, in key order. A `TABULAR` table's are written by
+//! row (see `rows`), and a `COLUMNAR` one's by column (see `columns`).
 //!
-//! A file is one or more sections, each encoded, compressed and checked apart from the others, so
-//! they can be written and read at once. A row sstable is a single section (see `rows`); a columnar
-//! one has a section per field, and one of its deleted flags (see `columns`).
+//! The file is made of sections, each encoded, compressed and checked apart from the others, so
+//! they can be written and read in parallel, and only the ones needed are read.
 //!
 //! To write one, `lay_out` its entries, `store` each section, and `assemble` the file. To read one,
 //! `locate` the sections to read, then `decompress` and `decode` each.
@@ -11,6 +11,7 @@ mod columns;
 mod compression;
 mod decoded;
 mod fields;
+mod numbers;
 mod packers;
 mod rows;
 mod transforms;
@@ -19,18 +20,13 @@ pub use columns::in_memory as columns_in_memory;
 pub use decoded::Decoded;
 pub use rows::{Rows, in_memory as rows_in_memory};
 
-use super::manifest::{SSTableEntry, SectionEntry};
+use crate::manifest::{SSTableEntry, SectionEntry};
 use crate::{Entry, checksum, layout};
 use compression::{compress, decompress};
+use fields::StoredColumn;
 use language::schema::{Codecs, Compression, Storage, TableSchema};
 use std::io;
 use std::ops::Range;
-use transforms::StoredColumn;
-
-// The formats' numbers on disk, which never change meaning: a new version of either format takes a
-// fresh one. 0 and 1 were the first version of each.
-const ROWS: u32 = 2;
-const COLUMNS: u32 = 3;
 
 /// The format an sstable is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +35,13 @@ pub enum Format {
     Columns,
 }
 
+// The formats' numbers in the manifest. A new version of a format takes a new number, and none is
+// used again: 0 and 1 were the first versions.
+const ROWS: u32 = 2;
+const COLUMNS: u32 = 3;
+
 impl Format {
-    /// The one that new sstables of a table with `storage` are written in.
+    /// The one for new sstables of a table with `storage`.
     #[must_use]
     pub fn of(storage: Storage) -> Format {
         match storage {
@@ -49,14 +50,14 @@ impl Format {
         }
     }
 
-    pub(super) fn number(self) -> u32 {
+    pub(crate) fn number(self) -> u32 {
         match self {
             Format::Rows => ROWS,
             Format::Columns => COLUMNS,
         }
     }
 
-    pub(super) fn from_number(number: u32) -> Option<Format> {
+    pub(crate) fn from_number(number: u32) -> Option<Format> {
         match number {
             ROWS => Some(Format::Rows),
             COLUMNS => Some(Format::Columns),
@@ -65,17 +66,17 @@ impl Format {
     }
 
     /// How many sections an sstable of a table of `schema` has.
-    pub(super) fn section_count(self, schema: &TableSchema) -> usize {
+    pub(crate) fn section_count(self, schema: &TableSchema) -> usize {
         match self {
             Format::Rows => 1,
             Format::Columns => layout::fields(schema).len() + 1, // the deleted one
         }
     }
 
-    /// What each section holds, in the file's order, its columns encoded with `codecs`.
+    /// What each section holds, in the file's order, when the columns have `codecs`.
     fn contents(self, schema: &TableSchema, codecs: &[Codecs]) -> Vec<Contents> {
         match self {
-            Format::Rows => rows::contents(schema, codecs).into(),
+            Format::Rows => vec![rows::contents(schema, codecs)],
             Format::Columns => columns::contents(schema, codecs),
         }
     }
@@ -83,7 +84,7 @@ impl Format {
 
 /// What a section holds.
 enum Contents {
-    /// Whole rows, structs of `row_size` bytes, and their deleted flags.
+    /// Whole rows, of `row_size` bytes each, and their deleted flags.
     Rows { columns: Vec<StoredColumn>, row_size: usize },
     /// A column's values, or a nullable one's flags.
     Column(StoredColumn),
@@ -96,14 +97,14 @@ pub struct Section {
     /// How many rows the sstable has.
     rows: usize,
     values: Vec<u8>,
-    /// The bytes its referenced values are in.
+    /// The bytes of its referenced values.
     text: Vec<u8>,
     contents: Contents,
     compression: Compression,
 }
 
-/// `entries` (in key order) as the sections of an sstable of a table of `schema`, in the file's
-/// order, each column with its `codecs`.
+/// Lays out `entries`, in key order, as the sections of an sstable of a table of `schema`, in the
+/// file's order. `codecs` are each column's.
 ///
 /// # Errors
 /// If a row doesn't have one value per column.
@@ -115,22 +116,22 @@ pub fn lay_out(
 ) -> io::Result<Vec<Section>> {
     fields::check_row_widths(entries, schema.columns().len())?;
     Ok(match format {
-        Format::Rows => rows::sections(entries, schema, codecs),
+        Format::Rows => vec![rows::section(entries, schema, codecs)],
         Format::Columns => columns::sections(entries, schema, codecs),
     })
 }
 
 impl Section {
-    /// Its bytes as the file holds them, and what the manifest says of them. Slow: it encodes and
-    /// compresses them.
+    /// Its bytes for the file, encoded and compressed, which is slow, and what the manifest says of
+    /// them.
     ///
     /// # Errors
     /// If they can't be compressed.
     pub fn store(self) -> io::Result<(Vec<u8>, SectionEntry)> {
         let compression = self.compression;
-        let (bytes, size) = self.encode();
-        let packed = bytes.len();
-        let stored = compress(bytes, compression)?;
+        let (encoded, size) = self.encode();
+        let packed = encoded.len();
+        let stored = compress(encoded, compression)?;
         let entry = SectionEntry {
             stored: stored.len() as u64,
             packed,
@@ -148,7 +149,7 @@ impl Section {
             Contents::Rows { columns, row_size } => {
                 rows::encode(values, &text, &columns, row_size, rows)
             }
-            Contents::Column(column) => columns::encode(values, &text, column),
+            Contents::Column(column) => columns::encode(values, &text, &column),
             Contents::Deleted => {
                 let size = values.len();
                 (values, size)
@@ -157,7 +158,7 @@ impl Section {
     }
 }
 
-/// The file of an sstable of `rows` rows, of its `sections`, as `Section::store` returned them.
+/// The file of an sstable of `rows` rows, made of the bytes of its `sections`, in order.
 #[must_use]
 pub fn assemble(format: Format, rows: usize, sections: Vec<Vec<u8>>) -> Vec<u8> {
     match format {
@@ -176,8 +177,8 @@ pub struct StoredSection {
     entry: SectionEntry,
 }
 
-/// The `wanted` sections, by their place in the file, of the sstable that `entry` lists, of a table
-/// of `schema`. They're in the file's order.
+/// The `wanted` sections, given by their place in the file, of the sstable that `entry` describes,
+/// of a table of `schema`. They're returned in the file's order.
 #[must_use]
 pub fn locate(entry: &SSTableEntry, schema: &TableSchema, wanted: &[usize]) -> Vec<StoredSection> {
     let mut start = match entry.format {
@@ -202,20 +203,20 @@ pub fn locate(entry: &SSTableEntry, schema: &TableSchema, wanted: &[usize]) -> V
 }
 
 impl StoredSection {
-    /// Checks `stored`, its bytes in the file, and decompresses them, to `decode`.
+    /// Checks and decompresses `stored`, its bytes in the file.
     ///
     /// # Errors
     /// If they aren't the ones that were written.
     pub fn decompress(&self, stored: &[u8]) -> io::Result<Vec<u8>> {
-        // Stands in for checking every value: `decode` only checks strings.
+        // `decode` only checks strings, and trusts this for the other values.
         if checksum::of(stored) != self.entry.checksum {
             return Err(corrupt("its checksum doesn't match"));
         }
         decompress(stored, self.entry.compression, self.entry.packed)
     }
 
-    /// Decodes `bytes`, decompressed, into what `rows_in_memory` or `columns_in_memory` lays out,
-    /// but with its text.
+    /// Decodes `bytes`, which `decompress` returned. The result is laid out as `rows_in_memory` or
+    /// `columns_in_memory` does it, followed by its text.
     ///
     /// # Errors
     /// If they don't hold what the manifest says, or a string is out of bounds or not UTF-8.
@@ -223,7 +224,7 @@ impl StoredSection {
         let (rows, size) = (self.rows, self.entry.size);
         let decoded = match self.contents {
             Contents::Rows { columns, row_size } => rows::decode(bytes, &columns, row_size, rows)?,
-            Contents::Column(column) => columns::decode(bytes, column, rows, size)?,
+            Contents::Column(column) => columns::decode(bytes, &column, rows, size)?,
             Contents::Deleted => {
                 if bytes.len() != rows {
                     return Err(corrupt("the deleted section isn't a flag per row"));
@@ -238,7 +239,7 @@ impl StoredSection {
     }
 }
 
-/// Why a file can't be read as an sstable: `what` is wrong with it.
+/// The error of a damaged sstable: `what` is wrong with it.
 fn corrupt(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("corrupt sstable: {what}"))
 }

@@ -1,16 +1,15 @@
-//! How columns, types, codecs and compressions are written: each by a code below. Part of the
-//! format, so a code never changes meaning.
+//! Writes and reads the parts of a schema: its columns, their types and codecs, its compression and
+//! its storage. Each choice is written as a one-byte code, whose meaning must never change.
 
 use super::{Reader, Writer};
 use language::schema::{
-    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Transform,
+    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform,
 };
 use language::types::{DataType, TimeUnit};
 use std::io;
 use std::num::NonZeroU32;
 
-// The codes of the types. A `TIME`'s is followed by its unit's. A column's `TEXT(n) INLINE`,
-// `TEXT(n)`, `BLOB(n) INLINE` or `BLOB(n)` is followed by its `n`.
+// The types. `TIME` is followed by its unit, and an inline or limited type by its limit, a `u32`.
 const I8: u8 = 0;
 const I16: u8 = 1;
 const I32: u8 = 2;
@@ -32,7 +31,7 @@ const LIMITED_BLOB: u8 = 17;
 const UUID: u8 = 18;
 const DURATION: u8 = 19;
 
-// The codes of a `TIME`'s units.
+// The units of a `TIME`.
 const DAYS: u8 = 0;
 const HOURS: u8 = 1;
 const MINUTES: u8 = 2;
@@ -41,7 +40,7 @@ const MILLISECONDS: u8 = 4;
 const MICROSECONDS: u8 = 5;
 const NANOSECONDS: u8 = 6;
 
-// The codes of the codecs: the transforms', then the packers'.
+// The codecs: the transforms, then the packers.
 const DELTA: u8 = 0;
 const ZIGZAG: u8 = 1;
 const XOR: u8 = 2;
@@ -50,43 +49,25 @@ const RLE: u8 = 4;
 const BITPACK: u8 = 5;
 const DICTIONARY: u8 = 6;
 
-// The codes of the compressions. LZ4's and zstd's are followed by their level.
+// The compressions. LZ4 and zstd are followed by their level, a `u8`.
 const UNCOMPRESSED: u8 = 0;
 const LZ4: u8 = 1;
 const ZSTD: u8 = 2;
 
-impl Writer {
-    /// How many codecs there are, then each one's code, the packer's last.
-    pub(crate) fn codecs(&mut self, codecs: &Codecs) {
-        self.len(codecs.transforms.len() + usize::from(codecs.packer.is_some()));
-        for transform in &codecs.transforms {
-            self.u8(match transform {
-                Transform::Delta => DELTA,
-                Transform::Zigzag => ZIGZAG,
-                Transform::Xor => XOR,
-            });
-        }
-        if let Some(packer) = codecs.packer {
-            self.u8(match packer {
-                Packer::ByteSplit => BYTE_SPLIT,
-                Packer::Rle => RLE,
-                Packer::Bitpack => BITPACK,
-                Packer::Dictionary => DICTIONARY,
-            });
-        }
-    }
+// The storages.
+const TABULAR: u8 = 0;
+const COLUMNAR: u8 = 1;
 
-    pub(crate) fn compression(&mut self, compression: Compression) {
-        match compression {
-            Compression::None => self.u8(UNCOMPRESSED),
-            Compression::Lz4(level) => {
-                self.u8(LZ4);
-                self.u8(level);
-            }
-            Compression::Zstd(level) => {
-                self.u8(ZSTD);
-                self.u8(level);
-            }
+impl Writer {
+    /// Its name, type, whether it's nullable, its codecs, and its own compression, if it has one.
+    pub(crate) fn column(&mut self, column: &ColumnSchema) {
+        self.string(&column.name);
+        self.column_type(column.column_type);
+        self.u8(u8::from(column.nullable));
+        self.codecs(&column.codecs);
+        self.u8(u8::from(column.compression.is_some()));
+        if let Some(compression) = column.compression {
+            self.compression(compression);
         }
     }
 
@@ -125,33 +106,124 @@ impl Writer {
             DataType::Blob => BLOB,
         });
         if let DataType::Time(unit) = data_type {
-            self.u8(match unit {
-                TimeUnit::Days => DAYS,
-                TimeUnit::Hours => HOURS,
-                TimeUnit::Minutes => MINUTES,
-                TimeUnit::Seconds => SECONDS,
-                TimeUnit::Milliseconds => MILLISECONDS,
-                TimeUnit::Microseconds => MICROSECONDS,
-                TimeUnit::Nanoseconds => NANOSECONDS,
+            self.time_unit(unit);
+        }
+    }
+
+    fn time_unit(&mut self, unit: TimeUnit) {
+        self.u8(match unit {
+            TimeUnit::Days => DAYS,
+            TimeUnit::Hours => HOURS,
+            TimeUnit::Minutes => MINUTES,
+            TimeUnit::Seconds => SECONDS,
+            TimeUnit::Milliseconds => MILLISECONDS,
+            TimeUnit::Microseconds => MICROSECONDS,
+            TimeUnit::Nanoseconds => NANOSECONDS,
+        });
+    }
+
+    /// How many codecs there are, then each one, the packer last.
+    pub(crate) fn codecs(&mut self, codecs: &Codecs) {
+        self.len(codecs.transforms.len() + usize::from(codecs.packer.is_some()));
+        for transform in &codecs.transforms {
+            self.u8(match transform {
+                Transform::Delta => DELTA,
+                Transform::Zigzag => ZIGZAG,
+                Transform::Xor => XOR,
+            });
+        }
+        if let Some(packer) = codecs.packer {
+            self.u8(match packer {
+                Packer::ByteSplit => BYTE_SPLIT,
+                Packer::Rle => RLE,
+                Packer::Bitpack => BITPACK,
+                Packer::Dictionary => DICTIONARY,
             });
         }
     }
 
-    /// `column`'s name, type, whether it's nullable, its codecs, and its own compression, if it has
-    /// one.
-    pub(crate) fn column(&mut self, column: &ColumnSchema) {
-        self.string(&column.name);
-        self.column_type(column.column_type);
-        self.u8(u8::from(column.nullable));
-        self.codecs(&column.codecs);
-        self.u8(u8::from(column.compression.is_some()));
-        if let Some(compression) = column.compression {
-            self.compression(compression);
+    pub(crate) fn compression(&mut self, compression: Compression) {
+        match compression {
+            Compression::None => self.u8(UNCOMPRESSED),
+            Compression::Lz4(level) => {
+                self.u8(LZ4);
+                self.u8(level);
+            }
+            Compression::Zstd(level) => {
+                self.u8(ZSTD);
+                self.u8(level);
+            }
         }
+    }
+
+    pub(crate) fn storage(&mut self, storage: Storage) {
+        self.u8(match storage {
+            Storage::Tabular => TABULAR,
+            Storage::Columnar => COLUMNAR,
+        });
     }
 }
 
 impl Reader<'_> {
+    pub(crate) fn column(&mut self) -> io::Result<ColumnSchema> {
+        let name = self.string()?;
+        let column_type = self.column_type()?;
+        let nullable = self.u8()? != 0;
+        let codecs = self.codecs()?;
+        let compression = if self.u8()? == 0 { None } else { Some(self.compression()?) };
+        Ok(ColumnSchema { name, column_type, nullable, codecs, compression })
+    }
+
+    fn column_type(&mut self) -> io::Result<ColumnType> {
+        let code = self.u8()?;
+        let (bytes, inline) = match code {
+            INLINE_TEXT => (BytesType::Text, true),
+            LIMITED_TEXT => (BytesType::Text, false),
+            INLINE_BLOB => (BytesType::Blob, true),
+            LIMITED_BLOB => (BytesType::Blob, false),
+            _ => return Ok(ColumnType::Normal(self.data_type(code)?)),
+        };
+        let limit =
+            NonZeroU32::new(self.u32()?).ok_or_else(|| self.corrupt("a limit is 0 bytes"))?;
+        Ok(ColumnType::Limited { bytes, limit, inline })
+    }
+
+    /// The type of `code`, which was already read.
+    fn data_type(&mut self, code: u8) -> io::Result<DataType> {
+        Ok(match code {
+            I8 => DataType::I8,
+            I16 => DataType::I16,
+            I32 => DataType::I32,
+            I64 => DataType::I64,
+            U8 => DataType::U8,
+            U16 => DataType::U16,
+            U32 => DataType::U32,
+            U64 => DataType::U64,
+            F32 => DataType::F32,
+            F64 => DataType::F64,
+            BOOL => DataType::Bool,
+            TIME => DataType::Time(self.time_unit()?),
+            DURATION => DataType::Duration,
+            UUID => DataType::Uuid,
+            TEXT => DataType::Text,
+            BLOB => DataType::Blob,
+            code => return Err(self.corrupt(&format!("no type is {code}"))),
+        })
+    }
+
+    fn time_unit(&mut self) -> io::Result<TimeUnit> {
+        Ok(match self.u8()? {
+            DAYS => TimeUnit::Days,
+            HOURS => TimeUnit::Hours,
+            MINUTES => TimeUnit::Minutes,
+            SECONDS => TimeUnit::Seconds,
+            MILLISECONDS => TimeUnit::Milliseconds,
+            MICROSECONDS => TimeUnit::Microseconds,
+            NANOSECONDS => TimeUnit::Nanoseconds,
+            code => return Err(self.corrupt(&format!("no unit is {code}"))),
+        })
+    }
+
     pub(crate) fn codecs(&mut self) -> io::Result<Codecs> {
         let mut codecs = Codecs::default();
         for _ in 0..self.len()? {
@@ -181,59 +253,11 @@ impl Reader<'_> {
         })
     }
 
-    fn column_type(&mut self) -> io::Result<ColumnType> {
-        Ok(ColumnType::Normal(match self.u8()? {
-            I8 => DataType::I8,
-            I16 => DataType::I16,
-            I32 => DataType::I32,
-            I64 => DataType::I64,
-            U8 => DataType::U8,
-            U16 => DataType::U16,
-            U32 => DataType::U32,
-            U64 => DataType::U64,
-            F32 => DataType::F32,
-            F64 => DataType::F64,
-            BOOL => DataType::Bool,
-            TIME => DataType::Time(self.time_unit()?),
-            DURATION => DataType::Duration,
-            UUID => DataType::Uuid,
-            TEXT => DataType::Text,
-            BLOB => DataType::Blob,
-            INLINE_TEXT => return self.limited(BytesType::Text, true),
-            LIMITED_TEXT => return self.limited(BytesType::Text, false),
-            INLINE_BLOB => return self.limited(BytesType::Blob, true),
-            LIMITED_BLOB => return self.limited(BytesType::Blob, false),
-            code => return Err(self.corrupt(&format!("no type is {code}"))),
-        }))
-    }
-
-    /// The type of a limited column, whose limit comes next.
-    fn limited(&mut self, bytes: BytesType, inline: bool) -> io::Result<ColumnType> {
-        let limit =
-            NonZeroU32::new(self.u32()?).ok_or_else(|| self.corrupt("a limit is 0 bytes"))?;
-        Ok(ColumnType::Limited { bytes, limit, inline })
-    }
-
-    fn time_unit(&mut self) -> io::Result<TimeUnit> {
+    pub(crate) fn storage(&mut self) -> io::Result<Storage> {
         Ok(match self.u8()? {
-            DAYS => TimeUnit::Days,
-            HOURS => TimeUnit::Hours,
-            MINUTES => TimeUnit::Minutes,
-            SECONDS => TimeUnit::Seconds,
-            MILLISECONDS => TimeUnit::Milliseconds,
-            MICROSECONDS => TimeUnit::Microseconds,
-            NANOSECONDS => TimeUnit::Nanoseconds,
-            code => return Err(self.corrupt(&format!("no unit is {code}"))),
+            TABULAR => Storage::Tabular,
+            COLUMNAR => Storage::Columnar,
+            code => return Err(self.corrupt(&format!("no storage is {code}"))),
         })
-    }
-
-    /// A column, as `Writer::column` wrote it.
-    pub(crate) fn column(&mut self) -> io::Result<ColumnSchema> {
-        let name = self.string()?;
-        let column_type = self.column_type()?;
-        let nullable = self.u8()? != 0;
-        let codecs = self.codecs()?;
-        let compression = if self.u8()? == 0 { None } else { Some(self.compression()?) };
-        Ok(ColumnSchema { name, column_type, nullable, codecs, compression })
     }
 }

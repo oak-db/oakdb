@@ -1,33 +1,23 @@
-//! How rows are laid out, in memory and in an sstable: as arrays of C structs, one field per
-//! column, then a `BOOL` per nullable column, its flag, true if the column is `NULL`. Then the
-//! column's own field holds any value of its type.
+//! How a row is laid out, in memory and in an sstable: as a C struct with a field per column, then
+//! a `BOOL` per nullable column, its flag, which is true if the column is `NULL`. The column's own
+//! field then holds any value of its type.
 //!
-//! | Type                   | Field                                   |
-//! |------------------------|-----------------------------------------|
-//! | `I8`…`I64`, `U8`…`U64` | an integer of its width                 |
-//! | `F32`, `F64`           | `float`, `double`                       |
-//! | `TIME`, `DURATION`     | `i64`                                   |
-//! | `BOOL`                 | `i8`, 0 or 1                            |
-//! | `UUID`                 | `i128`                                  |
-//! | `TEXT`                 | `{ ptr, i64 }`: its UTF-8, and length   |
-//! | `TEXT(n) INLINE`       | `[4 + n x i8]`: its length, a `u32`,    |
-//! |                        | its UTF-8, then `\0`s (see `INLINE_LEN`)|
-//! | `BLOB`                 | `{ ptr, i64 }`: its bytes, and length   |
-//! | `BLOB(n) INLINE`       | as `TEXT(n) INLINE`, with its bytes     |
+//! | Type                             | Field                                              |
+//! |----------------------------------|----------------------------------------------------|
+//! | a number, `BOOL`, `TIME`,        | the value, as `row::write_inline` writes it        |
+//! | `DURATION`, `UUID`               |                                                    |
+//! | `TEXT(n) INLINE`                 | the same: a `u32` with its length, then `n` bytes  |
+//! | `BLOB(n) INLINE`                 |                                                    |
+//! | any other `TEXT` or `BLOB`       | a pointer to its bytes, then a `u64` with how many |
+//! |                                  | they are; on disk, another `u64` replaces the      |
+//! |                                  | pointer (see `sstable::fields`)                    |
 //!
-//! `Layout` places the fields as C does: each at the next multiple of its alignment. A `TEXT` or
-//! `BLOB` field points into its source bytes, so it's only valid while they are.
+//! `Layout` places the fields as C does, each at the next multiple of its alignment.
 
 use crate::row;
-use language::schema::{ColumnSchema, ColumnType, TableSchema};
+use language::schema::{ColumnType, TableSchema};
 use language::types::DataType;
 use language::value::{Value, ValueRef};
-
-/// The offsets inside a referenced field, `{ ptr, i64 }`.
-const REFERENCE_POINTER: usize = 0;
-const REFERENCE_LEN: usize = size_of::<usize>();
-/// The size of a referenced field.
-const REFERENCE_SIZE: usize = REFERENCE_LEN + size_of::<u64>();
 
 /// A row's field: a value of `data_type`, kept in the row or pointed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,17 +29,15 @@ pub struct Field {
 /// Where a field's value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// In the row, this many bytes. A `TEXT` or `BLOB` starts with its length (see
-    /// `row::INLINE_LEN`) and is padded with `\0`s.
+    /// In the row, in this many bytes.
     Inline(usize),
-    /// Elsewhere: the row holds `{ ptr, len }`, where the value's bytes start and how many they
-    /// are.
+    /// Elsewhere: the row holds a pointer to its bytes, and how many they are.
     Referenced,
 }
 
 impl Field {
-    /// A field of `data_type` in its default place: a `TEXT` or `BLOB` is referenced, any other
-    /// type inline.
+    /// A field of `data_type` in its default place: a `TEXT` or `BLOB` is referenced, and any other
+    /// type is inline.
     #[must_use]
     #[inline]
     pub fn of(data_type: DataType) -> Self {
@@ -60,7 +48,7 @@ impl Field {
         Field { data_type, place }
     }
 
-    /// Whether it's an inline `TEXT` or `BLOB`, which is read in place rather than loaded.
+    /// Whether it's an inline `TEXT` or `BLOB`.
     #[must_use]
     #[inline]
     pub fn is_inline_bytes(self) -> bool {
@@ -71,29 +59,45 @@ impl Field {
 /// The fields of a row of `schema`'s table: its columns', then the flags of the nullable ones.
 #[must_use]
 pub fn fields(schema: &TableSchema) -> Vec<Field> {
-    let field = |column: &ColumnSchema| match column.column_type {
-        ColumnType::Limited { bytes, limit, inline: true } => Field {
-            data_type: bytes.data_type(),
-            place: Place::Inline(row::INLINE_LEN + limit.get() as usize),
-        },
-        column_type => Field::of(column_type.data_type()),
-    };
-    let flags = schema.columns().iter().filter(|column| column.nullable);
-    let flags = flags.map(|_| Field::of(DataType::Bool));
-    schema.columns().iter().map(field).chain(flags).collect()
+    let mut fields = Vec::new();
+    for column in schema.columns() {
+        fields.push(match column.column_type {
+            ColumnType::Limited { bytes, limit, inline: true } => Field {
+                data_type: bytes.data_type(),
+                place: Place::Inline(row::INLINE_LEN + limit.get() as usize),
+            },
+            column_type => Field::of(column_type.data_type()),
+        });
+    }
+    for column in schema.columns() {
+        if column.nullable {
+            fields.push(Field::of(DataType::Bool));
+        }
+    }
+    fields
 }
 
-/// Which field is the flag of each value of a row, where `nullable` says whether each has one, and
-/// they come after the values' own.
+/// Which field of a row is each value's flag, if the value is `nullable`. The flags come after all
+/// the values.
 #[must_use]
 pub fn flags_after(nullable: impl ExactSizeIterator<Item = bool>) -> Vec<Option<usize>> {
-    let mut flags = nullable.len()..;
-    nullable.map(|nullable| if nullable { flags.next() } else { None }).collect()
+    let mut next_flag = nullable.len();
+    let mut flags = Vec::with_capacity(nullable.len());
+    for nullable in nullable {
+        if nullable {
+            flags.push(Some(next_flag));
+            next_flag += 1;
+        } else {
+            flags.push(None);
+        }
+    }
+    flags
 }
 
-/// The fields of a row: its columns', then the flags of those that can be `NULL`.
-#[derive(Debug, Clone, Default)]
+/// The fields of a row, and which of them are flags.
+#[derive(Debug, Clone)]
 pub struct RowFields {
+    /// The columns', then the flags.
     pub all: Vec<Field>,
     /// Which of `all` is each column's flag; `None` for one that can't be `NULL`.
     pub null_flags: Vec<Option<usize>>,
@@ -124,7 +128,7 @@ impl RowFields {
     }
 }
 
-/// Where each field of a row's struct starts, and the struct's size, in bytes.
+/// Where each field of a row starts, and the row's size, in bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layout {
     pub offsets: Vec<usize>,
@@ -160,7 +164,7 @@ pub fn field_size(field: Field) -> usize {
     }
 }
 
-/// What `field`'s offset is a multiple of: its size, unless it's made of smaller parts.
+/// What `field`'s offset must be a multiple of: its size, unless it's made of smaller parts.
 fn field_align(field: Field) -> usize {
     match field.place {
         Place::Inline(_) if field.is_inline_bytes() => align_of::<u8>(),
@@ -169,9 +173,14 @@ fn field_align(field: Field) -> usize {
     }
 }
 
-/// Writes `value` into `bytes`, the start of its `field` in a row.
+// The parts of a referenced field, by where they start, and its size.
+const REFERENCE_POINTER: usize = 0;
+const REFERENCE_LEN: usize = size_of::<usize>();
+const REFERENCE_SIZE: usize = REFERENCE_LEN + size_of::<u64>();
+
+/// Writes `value` at the start of `bytes`, as its `field`. A referenced one points at `value`.
 #[inline]
-pub fn write(value: &Value, field: Field, bytes: &mut [u8]) {
+pub(crate) fn write(value: &Value, field: Field, bytes: &mut [u8]) {
     match (field.place, value) {
         (Place::Inline(n), _) => row::write_inline(value.as_ref(), &mut bytes[..n]),
         (Place::Referenced, Value::Text(text)) => write_reference(text.as_bytes(), bytes),
@@ -180,7 +189,33 @@ pub fn write(value: &Value, field: Field, bytes: &mut [u8]) {
     }
 }
 
-/// Writes a referenced field into `bytes`, pointing at `value`.
+/// The value of `field` at the start of `bytes`, as `write` wrote it.
+///
+/// # Panics
+/// If `bytes` is shorter than `field`.
+///
+/// # Safety
+/// A referenced field must point at bytes that outlive `bytes`. A `TEXT`'s bytes must be UTF-8.
+#[must_use]
+#[inline]
+pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
+    match field.place {
+        // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
+        Place::Inline(n) => unsafe { row::read_inline(field.data_type, &bytes[..n]) },
+        Place::Referenced => {
+            // SAFETY: the caller promises the bytes outlive `bytes`.
+            let value = unsafe { read_reference(bytes) };
+            match field.data_type {
+                DataType::Blob => ValueRef::Blob(value),
+                // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
+                DataType::Text => ValueRef::Text(unsafe { std::str::from_utf8_unchecked(value) }),
+                fixed => unreachable!("a {fixed} is never referenced"),
+            }
+        }
+    }
+}
+
+/// Writes a referenced field that points at `value`.
 #[inline]
 fn write_reference(value: &[u8], bytes: &mut [u8]) {
     let pointer = (value.as_ptr() as usize).to_le_bytes();
@@ -188,7 +223,25 @@ fn write_reference(value: &[u8], bytes: &mut [u8]) {
     bytes[REFERENCE_LEN..REFERENCE_SIZE].copy_from_slice(&value.len().to_le_bytes());
 }
 
-/// What `field` holds where it has no value: zeroes, or an empty string.
+/// The bytes that a referenced field points at.
+///
+/// # Safety
+/// They must outlive `bytes`.
+#[inline]
+unsafe fn read_reference(bytes: &[u8]) -> &[u8] {
+    let pointer = word(bytes, REFERENCE_POINTER) as *const u8;
+    let len = word(bytes, REFERENCE_LEN);
+    // SAFETY: the caller promises they're alive.
+    unsafe { std::slice::from_raw_parts(pointer, len) }
+}
+
+/// The `usize` at `at` in `bytes`.
+#[inline]
+fn word(bytes: &[u8], at: usize) -> usize {
+    usize::from_le_bytes(bytes[at..at + size_of::<usize>()].try_into().expect("a word"))
+}
+
+/// A `field` without a value: zeroes, or an empty `TEXT` or `BLOB`.
 #[must_use]
 #[inline]
 pub fn no_value(field: Field) -> Vec<u8> {
@@ -199,70 +252,28 @@ pub fn no_value(field: Field) -> Vec<u8> {
     bytes
 }
 
-/// Copies the text that `fields`, an array of referenced fields, point to, and points them at the
-/// copy, which it returns.
+/// Copies the bytes that `fields`, an array of referenced fields, point at, and points the fields
+/// at the copy, which it returns.
 ///
 /// # Safety
-/// They must point at bytes that are still alive.
+/// The bytes must still be alive. A null pointer is fine: it counts as no bytes.
 #[must_use]
 pub unsafe fn copy_strings(fields: &mut [u8]) -> Box<[u8]> {
-    /// The bytes that `field` points to.
-    unsafe fn text(field: &[u8]) -> &[u8] {
-        // A `NULL`'s may point nowhere.
-        if field[REFERENCE_POINTER..REFERENCE_LEN] == [0; REFERENCE_LEN] {
-            return &[];
-        }
-        // SAFETY: the caller vouches for them.
-        match unsafe { read_ref(Field::of(DataType::Blob), field) } {
-            ValueRef::Blob(bytes) => bytes,
-            _ => unreachable!("read as a BLOB"),
-        }
-    }
     let mut copy = Vec::new();
     for field in fields.chunks(REFERENCE_SIZE) {
-        // SAFETY: the caller vouches for the bytes.
-        copy.extend_from_slice(unsafe { text(field) });
-    }
-    let copy = copy.into_boxed_slice();
-    let mut rest = &*copy;
-    for field in fields.chunks_mut(REFERENCE_SIZE) {
-        // SAFETY: as above.
-        let (copied, after) = rest.split_at(unsafe { text(field) }.len());
-        write_reference(copied, field);
-        rest = after;
-    }
-    copy
-}
-
-/// The value of `field` at the start of `bytes`, as `write` put it there, borrowing a string's
-/// text rather than copying it.
-///
-/// # Panics
-/// If `bytes` is shorter than `field`.
-///
-/// # Safety
-/// A referenced field must point at bytes that outlive `bytes`. A `TEXT`'s bytes must be UTF-8.
-#[must_use]
-#[inline]
-pub unsafe fn read_ref(field: Field, bytes: &[u8]) -> ValueRef<'_> {
-    let word = |at: usize| -> [u8; size_of::<usize>()] {
-        bytes[at..at + size_of::<usize>()].try_into().expect("a word")
-    };
-    match field.place {
-        // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
-        Place::Inline(n) => unsafe { row::read_inline(field.data_type, &bytes[..n]) },
-        // Its bytes are all its value, `\0`s included.
-        Place::Referenced => {
-            let pointer = usize::from_le_bytes(word(REFERENCE_POINTER)) as *const u8;
-            let len = usize::from_le_bytes(word(REFERENCE_LEN));
-            // SAFETY: the caller promises the bytes outlive `bytes`.
-            let value = unsafe { std::slice::from_raw_parts(pointer, len) };
-            match field.data_type {
-                DataType::Blob => ValueRef::Blob(value),
-                // SAFETY: the caller promises a `TEXT`'s bytes are UTF-8.
-                DataType::Text => ValueRef::Text(unsafe { std::str::from_utf8_unchecked(value) }),
-                fixed => unreachable!("a {fixed} is never referenced"),
-            }
+        if word(field, REFERENCE_POINTER) != 0 {
+            // SAFETY: the caller promises the bytes are alive.
+            copy.extend_from_slice(unsafe { read_reference(field) });
         }
     }
+    // The copy doesn't move from here on, so the fields can point at it.
+    let copy = copy.into_boxed_slice();
+    let mut start = 0;
+    for field in fields.chunks_mut(REFERENCE_SIZE) {
+        let is_null = word(field, REFERENCE_POINTER) == 0;
+        let len = if is_null { 0 } else { word(field, REFERENCE_LEN) };
+        write_reference(&copy[start..start + len], field);
+        start += len;
+    }
+    copy
 }
