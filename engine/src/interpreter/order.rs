@@ -3,8 +3,8 @@
 //! A scan returns rows in key order, so sorting any other way means holding them all. They're held
 //! in a `Batch`, column by column, with their sort keys beside them.
 
-use super::output::Batch;
 use super::output::ResultColumn;
+use super::output::{Batch, Batches};
 use crate::row::{Value, ValueRef};
 use std::cmp::Ordering;
 
@@ -64,9 +64,17 @@ impl Sorter {
     }
 
     /// The result's rows, sorted, up to the limit.
-    pub fn into_sorted(mut self) -> Batch {
+    fn into_sorted(mut self) -> Batch {
         self.keep_first();
         self.rows
+    }
+
+    /// Adds the rows to `batches`, sorted, up to the limit.
+    pub fn push_into(self, batches: &mut Batches) {
+        let rows = self.into_sorted();
+        for row in 0..rows.len() {
+            batches.push_row_of(&rows, row);
+        }
     }
 
     /// The result's rows, sorted, up to the limit: each the index in `rows` of one. Rows that tie

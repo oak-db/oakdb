@@ -11,6 +11,9 @@
 //! body reads: `avg(x)`'s `count()` counts only the rows with an `x`. So a slot also has the values
 //! that must be present in a row for it to count, and `count()` has a slot for each choice of them.
 
+use super::eval;
+use crate::error::ExecuteError;
+use crate::functions::Bodies;
 use crate::jit::{self, Input, Kept, Slot};
 use language::functions::{Body, Function, Functions};
 use language::syntax::Side;
@@ -169,4 +172,40 @@ fn nullable_of<'e>(
 fn version<'f>(functions: &'f Functions, aggregate: &Aggregate) -> &'f Function {
     let version = functions.version(&aggregate.function, &aggregate.signature);
     version.expect("a version of a function typing found")
+}
+
+/// Every value `slot` computes.
+pub(super) fn slot_values(slot: &Slot) -> impl Iterator<Item = &jit::Expr> {
+    let kept = slot.kept.iter().flat_map(|kept| {
+        [&kept.start, &kept.step].into_iter().chain(&kept.merge).chain(&kept.empty)
+    });
+    slot.aggregate.arguments.iter().chain(&slot.present).chain(kept)
+}
+
+/// `slot` with the constant parts of every value it computes worked out.
+///
+/// # Errors
+/// If computing one fails, naming the aggregate.
+pub(super) fn fold_slot(slot: &Slot, bodies: &Bodies) -> Result<Slot, ExecuteError> {
+    let name = &slot.aggregate.function;
+    let mut aggregate = slot.aggregate.clone();
+    for argument in &mut aggregate.arguments {
+        *argument = eval::fold(argument, name, bodies)?;
+    }
+    let present = eval::fold_all(&slot.present, name, bodies)?;
+    let Some(kept) = &slot.kept else {
+        return Ok(Slot { aggregate, present, kept: None });
+    };
+    let empty = match &kept.empty {
+        Some(empty) => Some(eval::fold(empty, name, bodies)?),
+        None => None,
+    };
+    let merge = kept.merge.as_ref().map(|merge| eval::fold(merge, name, bodies)).transpose()?;
+    let kept = Kept {
+        start: eval::fold(&kept.start, name, bodies)?,
+        step: eval::fold(&kept.step, name, bodies)?,
+        merge,
+        empty,
+    };
+    Ok(Slot { aggregate, present, kept: Some(kept) })
 }
