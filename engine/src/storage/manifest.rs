@@ -4,30 +4,22 @@
 use super::format::{Reader, Writer};
 use super::key::Bound;
 use super::min_max::{self, MinMax};
+use super::sstable::Format;
 use super::{Codecs, Compression, Storage, TableSchema};
 use std::io;
 
 /// The manifest version this engine writes, and the only one it reads.
 const CURRENT_MANIFEST_VERSION: u32 = 10;
 
-// The formats an sstable can be in, recorded as its entry's `format_version`. Both formats share
-// this one number space, and a number never changes meaning: a new version of either takes a fresh
-// one. 0 and 1 were the first version of each.
-
-/// Rows (see `block`).
-pub(super) const ROWS_V1: u32 = 2;
-/// Columns (see `columns`).
-pub(super) const COLUMNS_V1: u32 = 3;
-
 /// The manifest's record of one sstable.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SSTableEntry {
     /// Its object's key, relative to the table's own prefix (e.g. `0.sst`).
     pub object_key: String,
-    /// The format it was written in: `ROWS_V1` or `COLUMNS_V1`.
-    pub format_version: u32,
+    /// The format it was written in, whatever the table's storage is now.
+    pub format: Format,
     /// How many rows it holds, tombstones included.
-    pub entry_count: u64,
+    pub entry_count: usize,
     /// Its first and last keys, cut short (see `key::Bound`).
     pub first_key: Bound,
     pub last_key: Bound,
@@ -37,7 +29,7 @@ pub(super) struct SSTableEntry {
     pub created_at_unix_ms: u128,
     /// Each column's codecs: the table's when it was flushed.
     pub codecs: Vec<Codecs>,
-    /// Its sections, in the file's order; a row sstable is a single one.
+    /// Its sections, in the file's order: as many as its format has.
     pub sections: Vec<SectionEntry>,
 }
 
@@ -46,7 +38,7 @@ pub(super) struct SSTableEntry {
 pub(super) struct SectionEntry {
     /// How many bytes it takes in the file, to fetch only the sections a scan needs.
     pub stored: u64,
-    /// How many bytes it takes decompressed, still packed (see `packing`).
+    /// How many bytes it takes decompressed, still packed (see `packers`).
     pub packed: usize,
     /// How many bytes it takes in memory: unpacked, if it was packed.
     pub size: usize,
@@ -61,7 +53,12 @@ impl SSTableEntry {
     /// read whole.
     pub(super) fn sections_for(&self, needed: &[bool]) -> Vec<(usize, usize)> {
         let sections = self.sections.iter().map(|section| section.size).enumerate();
-        sections.filter(|&(i, _)| needed.get(i).is_none_or(|&needed| needed)).collect()
+        match self.format {
+            Format::Rows => sections.collect(),
+            Format::Columns => {
+                sections.filter(|&(i, _)| needed.get(i).is_none_or(|&needed| needed)).collect()
+            }
+        }
     }
 
     /// How many bytes reading it for the fields `needed` marks takes, decompressed.
@@ -92,8 +89,8 @@ pub(super) fn write(schema: &TableSchema, sstables: &[SSTableEntry]) -> Vec<u8> 
     writer.len(sstables.len());
     for sstable in sstables {
         writer.string(&sstable.object_key);
-        writer.u32(sstable.format_version);
-        writer.u64(sstable.entry_count);
+        writer.u32(sstable.format.number());
+        writer.u64(sstable.entry_count as u64);
         sstable.first_key.write(&mut writer);
         sstable.last_key.write(&mut writer);
         for min_max in &sstable.min_max {
@@ -143,10 +140,14 @@ pub(super) fn read(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)>
     let key_types: Vec<_> = schema.key().iter().map(|&c| types[c]).collect();
     let sstables = (0..reader.len()?)
         .map(|_| {
-            Ok(SSTableEntry {
-                object_key: reader.string()?,
-                format_version: reader.u32()?,
-                entry_count: reader.u64()?,
+            let object_key = reader.string()?;
+            let number = reader.u32()?;
+            let format = Format::from_number(number)
+                .ok_or_else(|| reader.corrupt(&format!("no sstable format is {number}")))?;
+            let entry = SSTableEntry {
+                object_key,
+                format,
+                entry_count: usize::try_from(reader.u64()?).map_err(io::Error::other)?,
                 first_key: Bound::read(&mut reader, &key_types)?,
                 last_key: Bound::read(&mut reader, &key_types)?,
                 min_max: types
@@ -166,7 +167,11 @@ pub(super) fn read(bytes: &[u8]) -> io::Result<(TableSchema, Vec<SSTableEntry>)>
                         })
                     })
                     .collect::<io::Result<_>>()?,
-            })
+            };
+            if entry.sections.len() != format.section_count(&schema) {
+                return Err(reader.corrupt("an sstable doesn't have the sections of its format"));
+            }
+            Ok(entry)
         })
         .collect::<io::Result<Vec<_>>>()?;
     reader.finish()?;

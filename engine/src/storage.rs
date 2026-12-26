@@ -1,20 +1,16 @@
 mod block;
 mod cache;
 mod catalog;
-mod codecs;
-mod columns;
-mod compression;
-mod encoding;
+mod fetch;
 mod format;
 mod key;
 mod manifest;
 mod min_max;
 mod object_store;
-mod packing;
 mod ranges;
-mod rows;
 mod scan;
 mod skiplist;
+mod sstable;
 mod table;
 
 use crate::row::{Row, Value};

@@ -1,6 +1,6 @@
 //! A block: rows laid out the way compiled code reads them, so a scan passes it pointers directly.
-//! It comes from a tabular sstable (read in place, see `rows`), a columnar sstable (see `columns`),
-//! or a memtable.
+//! It comes from a tabular sstable (read in place), a columnar sstable (see `sstable`), or a
+//! memtable.
 //!
 //! It holds its rows in one of two shapes, as its table's storage says. For a table of columns
 //! `ts TIME(ms)` and `price F64`, with two rows:
@@ -24,8 +24,7 @@
 //! and a scan of columns only blocks of columns.
 
 use super::cache::{Reservation, Section};
-use super::columns;
-use super::rows::{self, HEADER_LEN};
+use super::sstable::{self, ROWS_HEADER_LEN};
 use super::{Entry, Storage, TableSchema};
 use crate::jit::layout::{self, Field, Layout};
 use crate::row::{Value, ValueRef};
@@ -92,22 +91,23 @@ impl Deref for Bytes {
 }
 
 impl Block {
-    /// A block over a row sstable's section, of `len` rows of a table of `schema`, laid out as
-    /// `layout` and decoded (see `rows::decode`).
+    /// A block over a row sstable's only section, of `len` rows of a table of `schema`, laid out as
+    /// `layout` and decoded (see `StoredSection::decode`).
     pub(super) fn from_rows(
-        section: Section,
+        mut sections: BTreeMap<usize, Section>,
         len: usize,
         layout: &Layout,
         schema: &TableSchema,
     ) -> Block {
-        let deleted_at = HEADER_LEN + len * layout.size;
+        let section = sections.remove(&0).expect("a row sstable is read whole");
+        let deleted_at = ROWS_HEADER_LEN + len * layout.size;
         let data = Data::Rows { bytes: Bytes::Cached(section), deleted_at, layout: layout.clone() };
         Block::new(layout::fields(schema), schema.key().to_vec(), data, Vec::new(), len)
     }
 
     /// A block over a columnar sstable's sections, of `len` rows of a table of `schema`, by their
-    /// place in it and decoded (see `columns::decode`). The key's and the deleted one must be among
-    /// them; the other columns can't be read if they aren't.
+    /// place in it and decoded (see `StoredSection::decode`). The key's and the deleted one must be
+    /// among them; the other columns can't be read if they aren't.
     pub(super) fn from_columns(
         mut sections: BTreeMap<usize, Section>,
         len: usize,
@@ -132,7 +132,7 @@ impl Block {
         let data = match schema.storage() {
             Storage::Columnar => {
                 let (sections, deleted) =
-                    columns::lay_out_columns(&entries, schema, |c, value, bytes| {
+                    sstable::lay_out_columns(&entries, schema, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
                 let sections = sections.into_iter().map(|section| Some(Bytes::Own(section)));
@@ -140,7 +140,7 @@ impl Block {
             }
             Storage::Tabular => {
                 let (bytes, deleted_at) =
-                    rows::lay_out_rows(&entries, layout, schema, |c, value, bytes| {
+                    sstable::lay_out_rows(&entries, layout, schema, |c, value, bytes| {
                         layout::write(value, fields[c], bytes);
                     });
                 Data::Rows { bytes: Bytes::Own(bytes), deleted_at, layout: layout.clone() }
@@ -174,7 +174,7 @@ impl Block {
         let size = layout::field_size(self.fields[f]);
         match &self.data {
             Data::Rows { bytes, layout, .. } => {
-                let at = HEADER_LEN + i * layout.size + layout.offsets[f];
+                let at = ROWS_HEADER_LEN + i * layout.size + layout.offsets[f];
                 Some(&bytes[at..at + size])
             }
             Data::Columns { sections, .. } => {
@@ -192,7 +192,7 @@ impl Block {
         let deleted = &self.deleted()[range.clone()];
         for (i, &flag) in range.zip(deleted) {
             if flag == 0 {
-                rows.push(bytes[HEADER_LEN + i * layout.size..].as_ptr());
+                rows.push(bytes[ROWS_HEADER_LEN + i * layout.size..].as_ptr());
             }
         }
     }
@@ -270,9 +270,9 @@ impl Block {
     /// Row `i`'s value of column `c`, which was read.
     fn value(&self, i: usize, c: usize) -> ValueRef<'_> {
         let field = self.field(i, c).expect("the key is always read");
-        // SAFETY: a TEXT field points at UTF-8 that `rows::decode` or `columns::decode` checked, or
-        // into `_memtable_entries`, and either lives as long as `self`. They checked an inline TEXT
-        // in place, and `from_memtable` wrote one from a `String`.
+        // SAFETY: a TEXT field points at UTF-8 that `StoredSection::decode` checked, or into
+        // `_memtable_entries`, and either lives as long as `self`. It checked an inline TEXT in
+        // place, and `from_memtable` wrote one from a `String`.
         unsafe { layout::read_ref(self.fields[c], field) }
     }
 }
