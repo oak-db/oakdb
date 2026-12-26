@@ -1,19 +1,19 @@
 //! The engine's live tables and functions.
 
 use crate::error::ExecuteError;
-use crate::jit::layout::Layout;
-use crate::row::{Row, Value};
-use crate::storage::{
-    AsofJoin, CatalogStore, Key, Memtable, MergedScan, Ranges, Record, SkipList, Storage,
-    TableSchema, TableStore,
-};
+use crate::table::{AsofJoin, CatalogStore, Memtable, MergedScan, Ranges, SkipList, TableStore};
 use api::engine::v1::ErrorCode;
 use futures_util::future::join_all;
 use language::functions::{Functions, Overloads};
+use language::schema::{Storage, TableSchema};
 use language::typed;
+use language::value::Value;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
+use storage::layout::Layout;
+use storage::row::Row;
+use storage::{Key, Record};
 
 /// The engine's mutable state: its tables, the catalog, and its functions.
 pub struct EngineState {

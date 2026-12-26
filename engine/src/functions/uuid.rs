@@ -3,8 +3,8 @@
 use super::Function;
 use crate::error::EvaluationError;
 use crate::jit::expr::{Argument, RowContext};
-use crate::row::Value;
 use language::functions::Signature;
+use language::value::Value;
 use llvm_sys::prelude::LLVMValueRef;
 
 /// `uuid` of a text.

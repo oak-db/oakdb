@@ -5,7 +5,7 @@
 
 use super::output::ResultColumn;
 use super::output::{Batch, Batches};
-use crate::row::{Value, ValueRef};
+use language::value::{Value, ValueRef};
 use std::cmp::Ordering;
 
 /// With a small `LIMIT`, how many rows to hold before dropping those past it.

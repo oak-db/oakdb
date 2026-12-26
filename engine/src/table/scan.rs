@@ -9,19 +9,19 @@ pub use asof::{AsofJoin, JoinedScan};
 
 use super::block::{Block, KeyRef};
 use super::cache::Reservation;
-use super::key::Bound;
-use super::manifest::SSTableEntry;
-use super::min_max;
-use super::table::TableStore;
-use super::{KeyRange, Memtable, Ranges, Storage};
+use super::store::TableStore;
+use super::{ColumnRange, KeyRange, Memtable, Ranges};
 use crate::jit::Batch;
-use crate::row::Value;
 use asof::Matches;
+use language::schema::Storage;
+use language::value::Value;
 use std::cmp::Ordering;
 use std::io;
 use std::ops::{AddAssign, Range};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use storage::key::Bound;
+use storage::manifest::SSTableEntry;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 /// One source of a scan: an sstable or a memtable.
 struct Source {
     recency: usize,
-    /// Its first key, as the manifest stores it (see `key::Bound`).
+    /// Its first key, as the manifest stores it (see `storage::key`).
     first_key: Bound,
     reading: Reading,
 }
@@ -572,10 +572,11 @@ impl Part {
 /// oldest first, come after every sstable.
 ///
 /// An sstable is skipped if its keys miss the key range, or its min and max miss a key column's
-/// range. If they miss only another column's range, it's skipped only when no older sstable that's
-/// read may share a key with it: it may hold a row's newer version or tombstone, and skipping it
-/// would bring the old row back (see `min_max`). Memtables are newer than every sstable, so this
-/// never concerns them.
+/// range. That's always safe: a row that one of its rows or tombstones hides has the same key, and
+/// misses the range too. If they miss only another column's range, it's skipped only when no older
+/// sstable that's read may share a key with it: it may hold a row's newer version or tombstone, and
+/// skipping it would bring the old row back. Memtables are newer than every sstable, so this never
+/// concerns them.
 fn sources(
     store: &TableStore,
     sstables: Vec<SSTableEntry>,
@@ -604,7 +605,14 @@ fn sources(
     let mut read: Vec<(Bound, Bound)> = Vec::new();
     for (recency, entry) in sstables.into_iter().enumerate() {
         let (first, last) = (&entry.first_key, &entry.last_key);
-        let misses = |c: usize| min_max::misses(entry.min_max[c].as_ref(), &ranges.columns[c]);
+        let misses = |c: usize| {
+            let range @ ColumnRange { low, high } = &ranges.columns[c];
+            match &entry.min_max[c] {
+                Some(min_max) => min_max.misses(low.as_ref(), high.as_ref()),
+                // It holds no value of the column, so none in any range.
+                None => range.is_bounded(),
+            }
+        };
         let misses_key = (0..is_key.len()).any(|c| is_key[c] && misses(c));
         let misses_other = (0..is_key.len()).any(|c| !is_key[c] && misses(c));
         // Neither ends before the other starts.

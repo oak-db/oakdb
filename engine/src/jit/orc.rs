@@ -3,7 +3,6 @@
 use super::Query;
 use super::arena::Arena;
 use super::expr::passed;
-use super::layout::Layout;
 use super::machine::{TargetMachine, check};
 use super::query::{Layouts, MERGE_SYMBOL, MergeFn, QUERY_SYMBOL, QueryFn, build};
 use crate::error::EvaluationError;
@@ -19,6 +18,7 @@ use llvm_sys::orc2::{
 };
 use std::ffi::CStr;
 use std::ptr;
+use storage::layout::Layout;
 
 /// A batch of rows for a compiled query to run over.
 #[derive(Clone, Copy)]

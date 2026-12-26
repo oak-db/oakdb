@@ -1,7 +1,7 @@
 //! Compiles a `SELECT` into native code with LLVM: a loop over a batch of rows that filters them,
 //! then outputs or aggregates those that pass.
 //!
-//! - `layout`: how rows sit in memory; `structs`: their LLVM types.
+//! - `structs`: the LLVM types of rows, which `storage::layout` lays out.
 //! - `query`: emits the loop; `ir` has the IR helpers, and `expr` emits the values.
 //! - `rows`, `aggregate`, `groups`, `rolling`: each kind of output, and reading it back.
 //! - `arena`: memory for the strings the loop computes.
@@ -14,7 +14,6 @@ pub(crate) mod arena;
 pub(crate) mod expr;
 mod groups;
 pub(crate) mod ir;
-pub mod layout;
 mod machine;
 mod orc;
 mod query;
@@ -29,14 +28,14 @@ pub use rolling::{RollingQuery, Split};
 pub use rows::{RowQuery, Rows};
 
 use crate::functions::Bodies;
-use crate::row::DataType;
 use ir::Module;
 use language::functions::{Functions, Signature};
-use layout::{Layout, RowFields};
+use language::types::DataType;
 use llvm_sys::support::LLVMParseCommandLineOptions;
 use llvm_sys::target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget};
 use machine::TargetMachine;
 use std::sync::Once;
+use storage::layout::{self, Layout, RowFields};
 
 /// A value the engine computes or compiles, of a row or of a group (see `interpreter::group`).
 pub type Expr = language::typed::Expr<Input>;

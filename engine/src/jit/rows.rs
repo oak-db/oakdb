@@ -2,12 +2,14 @@
 
 use super::arena::Arena;
 use super::expr::value_types;
-use super::layout::{self, Field, Layout};
 use super::orc::{Batch, Compiled};
 use crate::error::EvaluationError;
 use crate::jit::{Expr, Output, Query, Source};
-use crate::row::{self, DataType, ValueRef};
+use language::types::DataType;
+use language::value::ValueRef;
 use std::sync::Arc;
+use storage::layout::{self, Field, Layout};
+use storage::row;
 
 /// A query compiled to write out a row of values for each row that passes. Tasks may share it, each
 /// with `Rows` of its own.

@@ -5,9 +5,8 @@ mod error;
 mod functions;
 mod interpreter;
 mod jit;
-mod row;
 mod service;
-mod storage;
+mod table;
 
 use api::engine::v1::engine_service_server::EngineServiceServer;
 use bytesize::ByteSize;
@@ -18,7 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use storage::{Cache, CatalogStore, ObjectStore};
+use table::{Cache, CatalogStore, ObjectStore};
 use tonic::transport::Server;
 
 #[derive(Parser)]

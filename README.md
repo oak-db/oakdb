@@ -167,6 +167,6 @@ let response = client.execute_statement(request).await?.into_inner();
 
 ## Build from source
 
-Each crate is its own Cargo project: `language`, `api`, `cli`, `lsp` and `engine`. Build one with `cargo build` in its folder. They need Rust 1.96 or later. The engine also needs LLVM 19, for example `llvm-19-dev` and `libpolly-19-dev` on Debian or Ubuntu.
+Each crate is its own Cargo project: `language`, `storage`, `api`, `cli`, `lsp` and `engine`. Build one with `cargo build` in its folder. They need Rust 1.96 or later. The engine also needs LLVM 19, for example `llvm-19-dev` and `libpolly-19-dev` on Debian or Ubuntu.
 
 To build the engine's image instead, run `docker build -f engine/Dockerfile .` from the repository root.

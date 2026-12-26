@@ -2,11 +2,11 @@
 //! fields.
 
 use super::ir::Ir;
-use super::layout::{Field, Layout, Place};
-use crate::row::DataType;
+use language::types::DataType;
 use llvm_sys::core::{LLVMArrayType2, LLVMCountStructElementTypes};
 use llvm_sys::prelude::{LLVMModuleRef, LLVMTypeRef};
 use llvm_sys::target::{LLVMABISizeOfType, LLVMGetModuleDataLayout, LLVMOffsetOfElement};
+use storage::layout::{Field, Layout, Place};
 
 /// The struct of a row of `fields`, in order.
 pub(super) unsafe fn struct_type(ir: &Ir, fields: impl IntoIterator<Item = Field>) -> LLVMTypeRef {

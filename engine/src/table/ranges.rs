@@ -1,7 +1,7 @@
 //! What a scan has to return, so it can skip the sstables and rows that hold none of it: a range
 //! of keys, and a range of values for each column.
 
-use crate::row::Value;
+use language::value::Value;
 use std::cmp::Ordering;
 
 /// What a scan returns. Rows outside it may be skipped, but rows inside it may not be: the filter

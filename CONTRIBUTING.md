@@ -2,7 +2,7 @@
 
 ## Build and check
 
-Each crate is its own Cargo project: `language`, `api`, `cli`, `lsp` and `engine`. In the folder of each crate you change, run:
+Each crate is its own Cargo project: `language`, `storage`, `api`, `cli`, `lsp` and `engine`. In the folder of each crate you change, run:
 
 ```sh
 cargo fmt

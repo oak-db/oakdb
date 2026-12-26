@@ -9,13 +9,15 @@ use super::{Function, values};
 use crate::error::EvaluationError;
 use crate::jit::expr::{Argument, RowContext};
 use crate::jit::ir::Ir;
-use crate::jit::layout::Place;
 use crate::jit::{Expr, Input};
-use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::Signature;
+use language::types::DataType;
+use language::value::Value;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::LLVMOpcode;
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
+use storage::layout::Place;
+use storage::row::INLINE_LEN;
 
 /// How two values compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

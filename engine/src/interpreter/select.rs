@@ -13,12 +13,13 @@ use super::tables::Tables;
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
 use crate::jit;
-use crate::storage::{Key, Scan};
+use crate::table::Scan;
 use api::engine::v1 as proto;
 use language::typed;
 use plan::{Output, Plan};
 use proto::StatementResult;
 use std::time::Instant;
+use storage::Key;
 use summary::{Sink, Summary};
 use tokio::sync::mpsc;
 

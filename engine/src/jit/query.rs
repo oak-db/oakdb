@@ -54,13 +54,12 @@ use super::expr::{Emit, emit_store, value_types};
 use super::expr::{Emitted, Errors, RowAccess, RowContext};
 use super::groups;
 use super::ir::Ir;
-use super::layout::{Field, Layout, RowFields};
 use super::machine::TargetMachine;
 use super::machine::take_message;
 use super::rolling;
 use super::structs;
 use super::{Expr, Output, Query, Slot, Source};
-use crate::row::DataType;
+use language::types::DataType;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 use llvm_sys::core::{
@@ -72,6 +71,7 @@ use llvm_sys::prelude::{
 };
 use std::ffi::CStr;
 use std::ptr;
+use storage::layout::{Field, Layout, RowFields};
 
 /// The compiled loop, as `build` emits it: over `input`, which is what `Batch` lists for the query's
 /// kind of batch.

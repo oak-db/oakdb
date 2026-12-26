@@ -4,7 +4,7 @@
 //! between the two nearest its `q`, as Postgres's `percentile_cont`.
 
 use crate::jit::{Aggregate, Expr};
-use crate::row::Value;
+use language::value::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AggregateFunction {

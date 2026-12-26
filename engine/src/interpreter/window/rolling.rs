@@ -9,12 +9,12 @@
 use super::{Column, Gathering, MAX_ROWS, Window};
 use crate::error::EvaluationError;
 use crate::jit::arena::Arena;
-use crate::jit::layout::{self, Field, Place};
 use crate::jit::{RollingQuery, Split};
-use crate::row::ValueRef;
+use language::value::ValueRef;
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
+use storage::layout::{self, Field, Place};
 
 /// Aggregates of the same frames.
 pub(in crate::interpreter) struct Rolling {

@@ -7,9 +7,9 @@ use crate::error::ExecuteError;
 use crate::functions::{self, Bodies};
 use crate::jit::Expr;
 use crate::jit::Input;
-use crate::row::Value;
 use api::engine::v1::ErrorCode;
 use language::functions::{Body, Function, Functions};
+use language::value::Value;
 
 /// What `evaluate` reads: a group's keys and slots, or a function body's parameters.
 #[derive(Default, Clone, Copy)]

@@ -3,6 +3,7 @@
 *
 !api/
 !language/
+!storage/
 !engine/
 
 **/target/

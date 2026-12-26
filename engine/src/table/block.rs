@@ -1,6 +1,6 @@
 //! A block: rows laid out the way compiled code reads them, so a scan passes it pointers directly.
-//! It comes from a tabular sstable (read in place), a columnar sstable (see `sstable`), or a
-//! memtable.
+//! It comes from a tabular sstable (read in place), a columnar sstable (see `storage::sstable`), or
+//! a memtable.
 //!
 //! It holds its rows in one of two shapes, as its table's storage says. For a table of columns
 //! `ts TIME(ms)` and `price F64`, with two rows:
@@ -24,13 +24,14 @@
 //! and a scan of columns only blocks of columns.
 
 use super::cache::{Reservation, Section};
-use super::sstable::{self, ROWS_HEADER_LEN};
-use super::{Entry, Storage, TableSchema};
-use crate::jit::layout::{self, Field, Layout};
-use crate::row::{Value, ValueRef};
+use language::schema::{Storage, TableSchema};
+use language::value::{Value, ValueRef};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::{Deref, Range};
+use storage::Entry;
+use storage::layout::{self, Field, Layout};
+use storage::sstable::{self, ROWS_HEADER_LEN};
 
 // Fields are little-endian in memory and on disk. Compiled code reads blocks in place, so the
 // engine needs a little-endian CPU.

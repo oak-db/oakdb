@@ -2,10 +2,12 @@
 
 use super::output::{self, column};
 use super::state::{EngineState, TableState};
-use crate::row::{DataType, Row, Value, ValueRef};
-use crate::storage::Storage;
 use api::engine::v1 as proto;
 use language::functions::Overloads;
+use language::schema::Storage;
+use language::types::DataType;
+use language::value::{Value, ValueRef};
+use storage::row::Row;
 
 /// `SHOW TABLES`: one row per table, with how it's stored.
 pub(super) async fn show_tables(state: &EngineState) -> proto::RowSet {

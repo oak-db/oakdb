@@ -2,8 +2,8 @@
 //! column's order when writing and backwards when reading. A columnar section's packer comes after
 //! them (see `packers`).
 
-use crate::jit::layout::{self, Field, Place};
-use crate::storage::{Codecs, Packer, TableSchema, Transform};
+use crate::layout::{self, Field, Place};
+use language::schema::{Codecs, Packer, TableSchema, Transform};
 use std::iter::repeat;
 use std::mem::size_of;
 

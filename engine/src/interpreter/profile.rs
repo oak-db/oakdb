@@ -1,6 +1,6 @@
 //! Where a `SELECT`'s time went, for `EXPLAIN ANALYZE`.
 
-use crate::storage::Reads;
+use crate::table::Reads;
 use std::fmt::Write;
 use std::ops::AddAssign;
 use std::time::Duration;

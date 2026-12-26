@@ -3,9 +3,10 @@
 
 use super::corrupt;
 use super::transforms::{StoredColumn, decode_values};
-use crate::jit::layout::{self, Field, Place};
-use crate::row::{self, DataType, Value};
-use crate::storage::{Entry, Record};
+use crate::layout::{self, Field, Place};
+use crate::{Entry, Record, row};
+use language::types::DataType;
+use language::value::Value;
 use std::io;
 use std::mem::size_of;
 
@@ -60,7 +61,7 @@ fn needs_check(field: Field) -> bool {
 
 /// Checks a field read from disk, at the start of `bytes`, if `needs_check`. A referenced field is
 /// two `u64`s: the offset of its bytes in `referenced`, and how many they are. It's pointed at its
-/// bytes instead (see `jit::layout`). An inline `TEXT` or `BLOB` must be no longer than its field,
+/// bytes instead (see `layout`). An inline `TEXT` or `BLOB` must be no longer than its field,
 /// and a `TEXT`'s bytes must be UTF-8.
 fn check_field(bytes: &mut [u8], field: Field, referenced: &[u8]) -> io::Result<()> {
     let is_text = field.data_type == DataType::Text;
