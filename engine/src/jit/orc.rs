@@ -18,7 +18,7 @@ use llvm_sys::orc2::{
 };
 use std::ffi::CStr;
 use std::ptr;
-use storage::layout::Layout;
+use storage::row::Layout;
 
 /// A batch of rows for a compiled query to run over.
 #[derive(Clone, Copy)]
@@ -26,7 +26,7 @@ pub enum Batch<'a> {
     /// A pointer to each row, laid out as the query's input.
     Rows(&'a [*const u8]),
     /// `len` rows stored as columns. `pointers[0]` is the deleted flags (one byte per row, nonzero
-    /// to skip it); `pointers[1..]` is each field's array (see `layout::fields`). Those
+    /// to skip it); `pointers[1..]` is each field's array (see `RowFields`). Those
     /// not read may dangle.
     Columns { pointers: &'a [*const u8], len: usize },
 }

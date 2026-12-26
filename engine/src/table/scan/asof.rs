@@ -21,10 +21,11 @@ use std::cmp::Ordering;
 use std::io;
 use std::slice;
 use std::sync::Arc;
-use storage::layout::{self, Field, Layout, RowFields};
+use storage::row::field::{self, Field};
+use storage::row::{Layout, RowFields};
 
 /// Which rows a join matches, and the fields of a joined row: both tables' columns, the left's
-/// first, then both's flags (see `layout::fields`), then `unmatched`.
+/// first, then both's flags (see `RowFields`), then `unmatched`.
 pub struct AsofJoin {
     pub fields: RowFields,
     /// Which of `fields` is each of the left table's own.
@@ -61,7 +62,7 @@ impl AsofJoin {
         let mut fields =
             [l.columns(), r.columns(), &l.all[l_columns..], &r.all[r_columns..]].concat();
         let unmatched = keeps_unmatched.then_some(fields.len());
-        fields.extend(unmatched.map(|_| Field::of(DataType::Bool)));
+        fields.extend(unmatched.map(|_| Field::from(DataType::Bool)));
 
         let l_flags = l.null_flags.iter().map(|f| f.map(of_left));
         let r_flags = r.null_flags.iter().map(|f| f.map(of_right).or(unmatched));
@@ -288,7 +289,7 @@ impl Matches {
         let Matches { join, needed, latest, found, columns, deleted, pointers } = self;
         // Field `f` of the left's row `i`.
         let field = |f: usize, i: usize| {
-            let size = layout::field_size(join.fields.all[join.left[f]]);
+            let size = join.fields.all[join.left[f]].size();
             // SAFETY: a batch's pointers are to its rows, or to each field's array and the deleted
             // flags, and stay valid until the next.
             unsafe {
@@ -311,7 +312,7 @@ impl Matches {
                 let key = join
                     .compared
                     .iter()
-                    .map(|&c| unsafe { layout::read_ref(join.fields.all[c], field(c, i)) });
+                    .map(|&c| unsafe { field::read_ref(join.fields.all[c], field(c, i)) });
                 latest.find(key, join.strict)
             };
             let left_out = is_deleted || row.is_none() && join.unmatched.is_none();
@@ -328,7 +329,7 @@ impl Matches {
         for (f, &c) in join.right.iter().enumerate().filter(|&(_, &c)| needed[c]) {
             // A flag, after the columns, is true for no match.
             let is_flag = c >= join.fields.columns().len();
-            let none = if is_flag { vec![1] } else { layout::no_value(join.fields.all[c]) };
+            let none = if is_flag { vec![1] } else { vec![0; join.fields.all[c].size()] };
             for row in &*found {
                 let value = row.map(|(r, row)| latest.runs[r].block.field(row, f));
                 let value = value.map(|value| value.expect("the fields needed are read"));

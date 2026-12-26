@@ -2,9 +2,7 @@
 //! its storage. Each choice is written as a one-byte code, whose meaning must never change.
 
 use super::{Reader, Writer};
-use language::schema::{
-    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform,
-};
+use language::schema::{Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform};
 use language::types::{DataType, TimeUnit};
 use std::io;
 use std::num::NonZeroU32;
@@ -74,12 +72,13 @@ impl Writer {
     fn column_type(&mut self, column_type: ColumnType) {
         match column_type {
             ColumnType::Normal(data_type) => self.data_type(data_type),
-            ColumnType::Limited { bytes, limit, inline } => {
-                self.u8(match (bytes, inline) {
-                    (BytesType::Text, true) => INLINE_TEXT,
-                    (BytesType::Text, false) => LIMITED_TEXT,
-                    (BytesType::Blob, true) => INLINE_BLOB,
-                    (BytesType::Blob, false) => LIMITED_BLOB,
+            ColumnType::Limited { data_type, limit, inline } => {
+                self.u8(match (data_type, inline) {
+                    (DataType::Text, true) => INLINE_TEXT,
+                    (DataType::Text, false) => LIMITED_TEXT,
+                    (DataType::Blob, true) => INLINE_BLOB,
+                    (DataType::Blob, false) => LIMITED_BLOB,
+                    _ => unreachable!("only a TEXT or a BLOB has a limit"),
                 });
                 self.u32(limit.get());
             }
@@ -176,16 +175,16 @@ impl Reader<'_> {
 
     fn column_type(&mut self) -> io::Result<ColumnType> {
         let code = self.u8()?;
-        let (bytes, inline) = match code {
-            INLINE_TEXT => (BytesType::Text, true),
-            LIMITED_TEXT => (BytesType::Text, false),
-            INLINE_BLOB => (BytesType::Blob, true),
-            LIMITED_BLOB => (BytesType::Blob, false),
+        let (data_type, inline) = match code {
+            INLINE_TEXT => (DataType::Text, true),
+            LIMITED_TEXT => (DataType::Text, false),
+            INLINE_BLOB => (DataType::Blob, true),
+            LIMITED_BLOB => (DataType::Blob, false),
             _ => return Ok(ColumnType::Normal(self.data_type(code)?)),
         };
         let limit =
             NonZeroU32::new(self.u32()?).ok_or_else(|| self.corrupt("a limit is 0 bytes"))?;
-        Ok(ColumnType::Limited { bytes, limit, inline })
+        Ok(ColumnType::Limited { data_type, limit, inline })
     }
 
     /// The type of `code`, which was already read.

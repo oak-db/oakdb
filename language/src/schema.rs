@@ -8,6 +8,9 @@ use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU32;
 
+/// The longest `TEXT`, in bytes, that an error about its length repeats.
+const MAX_WRITTEN: usize = 60;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     columns: Vec<ColumnSchema>,
@@ -227,13 +230,20 @@ impl ColumnSchema {
                 format!("column '{}' has a NULL, but isn't nullable", self.name),
             ));
         };
-        let ColumnType::Limited { limit, .. } = self.column_type else { return Ok(()) };
-        let (len, written) = match value {
-            Value::Text(text) => (text.len(), format!("'{text}'")),
-            Value::Blob(bytes) => (bytes.len(), "the BLOB".to_string()),
+        let len = match value {
+            Value::Text(text) => text.len(),
+            Value::Blob(bytes) => bytes.len(),
             _ => return Ok(()),
         };
-        if len > limit.get() as usize {
+        let limit = match self.column_type {
+            ColumnType::Limited { limit, .. } => limit.get(),
+            ColumnType::Normal(_) => u32::MAX,
+        };
+        if len > limit as usize {
+            let written = match value {
+                Value::Text(text) if len <= MAX_WRITTEN => format!("'{text}'"),
+                _ => format!("the {}", self.data_type().to_string().to_uppercase()),
+            };
             return Err(Error::new(
                 ErrorKind::OutOfRange,
                 at,
@@ -250,36 +260,19 @@ impl ColumnSchema {
 /// A column's type: its `DataType`, and how the column stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
-    /// A `DataType` as is, as `i64`, `time(ms)` or `text`.
+    /// A `DataType` as is, as `i64`, `time(ms)` or `text`. A `TEXT` or a `BLOB` has at most
+    /// `u32::MAX` bytes, the greatest limit there is.
     Normal(DataType),
     /// A `TEXT` or a `BLOB` of at most `limit` bytes. An inline one is kept in the row, `limit`
     /// bytes wide; otherwise the row points to it.
-    Limited { bytes: BytesType, limit: NonZeroU32, inline: bool },
-}
-
-/// A type whose values have a length of their own, which a column can limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BytesType {
-    Text,
-    Blob,
-}
-
-impl BytesType {
-    #[must_use]
-    pub fn data_type(self) -> DataType {
-        match self {
-            BytesType::Text => DataType::Text,
-            BytesType::Blob => DataType::Blob,
-        }
-    }
+    Limited { data_type: DataType, limit: NonZeroU32, inline: bool },
 }
 
 impl ColumnType {
     #[must_use]
     pub fn data_type(self) -> DataType {
         match self {
-            ColumnType::Normal(data_type) => data_type,
-            ColumnType::Limited { bytes, .. } => bytes.data_type(),
+            ColumnType::Normal(data_type) | ColumnType::Limited { data_type, .. } => data_type,
         }
     }
 }
@@ -289,8 +282,8 @@ impl fmt::Display for ColumnType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ColumnType::Normal(data_type) => write!(f, "{data_type}"),
-            ColumnType::Limited { bytes, limit, inline } => {
-                write!(f, "{}({limit})", bytes.data_type())?;
+            ColumnType::Limited { data_type, limit, inline } => {
+                write!(f, "{data_type}({limit})")?;
                 if *inline { f.write_str(" inline") } else { Ok(()) }
             }
         }

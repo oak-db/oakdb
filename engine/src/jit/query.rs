@@ -50,7 +50,7 @@
 
 use super::aggregate;
 use super::arena::Arena;
-use super::expr::{Emit, emit_store, value_types};
+use super::expr::{Emit, emit_store};
 use super::expr::{Emitted, Errors, RowAccess, RowContext};
 use super::groups;
 use super::ir::Ir;
@@ -59,7 +59,6 @@ use super::machine::take_message;
 use super::rolling;
 use super::structs;
 use super::{Expr, Output, Query, Slot, Source};
-use language::types::DataType;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 use llvm_sys::core::{
@@ -71,7 +70,7 @@ use llvm_sys::prelude::{
 };
 use std::ffi::CStr;
 use std::ptr;
-use storage::layout::{Field, Layout, RowFields};
+use storage::row::{Layout, RowFields};
 
 /// The compiled loop, as `build` emits it: over `input`, which is what `Batch` lists for the query's
 /// kind of batch.
@@ -238,13 +237,13 @@ unsafe fn emit_loop(ir: &Ir, source: &Source, row_type: LLVMTypeRef, target: &Ta
         LLVMPositionBuilderAtEnd(ir.builder, pass);
         match target {
             Target::Rows { values, out_type } => {
-                let flags = source.output_flags(values);
+                let flags = source.output_fields(values).null_flags;
                 emit_store(&row, values, &flags, |f| ir.field(*out_type, out, k, f));
             }
             Target::OneGroup { slots, .. } => aggregate::emit_update(&row, slots, &locals),
             Target::Groups { keys, key_type, slots, state_type } => {
                 let key = key.expect("the entry block has one for groups");
-                let flags = source.output_flags(keys);
+                let flags = source.output_fields(keys).null_flags;
                 emit_store(&row, keys, &flags, |f| ir.struct_field(*key_type, key, f));
                 groups::emit_update(&row, out, key, *state_type, slots);
             }
@@ -350,7 +349,5 @@ unsafe fn add_incoming(phi: LLVMValueRef, incoming: [(LLVMValueRef, LLVMBasicBlo
 /// The struct `values`, of `source`'s rows, are written in: a field for each, then a flag for each
 /// that can be `NULL`.
 unsafe fn values_type(ir: &Ir, source: &Source, values: &[Expr]) -> LLVMTypeRef {
-    let flags = source.output_flags(values).into_iter().flatten().map(|_| DataType::Bool);
-    let types = value_types(values, source.fields).into_iter().chain(flags);
-    unsafe { structs::struct_type(ir, types.map(Field::of)) }
+    unsafe { structs::struct_type(ir, source.output_fields(values).all) }
 }

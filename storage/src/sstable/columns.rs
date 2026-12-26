@@ -6,7 +6,7 @@
 //! [rows: u64][sections, without the deleted one: u64]
 //! [each section's length in the file: u64]
 //! [a section per column, compressed as the column is]
-//!     [values: rows * field size]     -- see `layout` and `fields`
+//!     [values: rows * field size]     -- see `row` and `fields`
 //!     [text]                          -- the bytes of a referenced column's values
 //! [a section per nullable column, bit-packed, and compressed as the table is]
 //!     [flags: rows * u8]              -- 1 for a NULL
@@ -21,24 +21,26 @@
 use super::fields::{StoredColumn, encode_field, stored_columns, write_entries};
 use super::packers::{self, Values};
 use super::transforms::encode_values;
-use super::{Contents, Decoded, Section, corrupt};
+use super::{Decoded, Section, SectionFormat, corrupt};
 use crate::Entry;
-use crate::layout::{self, Place, RowFields};
+use crate::row::field::{self, Field};
+use crate::row::{Layout, RowFields};
 use language::schema::{Codecs, TableSchema};
+use language::types::DataType;
 use language::value::Value;
 use std::io;
 use std::mem::{size_of, take};
 use std::slice;
 
-/// `entries`, of a table of `schema`, as the values of each field of `layout::fields`, and the
+/// `entries`, of a table of `schema`, as the values of each field of `RowFields`, and the
 /// deleted flags. Referenced fields point into `entries`.
 ///
 /// # Panics
 /// If a row has a `NULL` in a column that isn't nullable.
 #[must_use]
 pub fn in_memory(entries: &[Entry], schema: &TableSchema) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let fields = layout::fields(schema);
-    lay_out(entries, schema, |c, value, bytes| layout::write(value, fields[c], bytes))
+    let fields = RowFields::of(schema).all;
+    lay_out(entries, schema, |c, value, bytes| field::write(value.as_ref(), fields[c], bytes))
 }
 
 /// Lays out what `in_memory` returns, but `write(column, value, bytes)` writes each value, at the
@@ -49,7 +51,7 @@ fn lay_out(
     mut write: impl FnMut(usize, &Value, &mut [u8]),
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
     let fields = RowFields::of(schema);
-    let sizes: Vec<usize> = fields.all.iter().map(|&field| layout::field_size(field)).collect();
+    let sizes: Vec<usize> = fields.all.iter().map(|&field| field.size()).collect();
     let mut sections: Vec<Vec<u8>> =
         sizes.iter().map(|size| vec![0; entries.len() * size]).collect();
     let mut deleted = vec![0; entries.len()];
@@ -69,19 +71,20 @@ fn lay_out(
     (sections, deleted)
 }
 
-/// What each section holds, in the file's order.
-pub(super) fn contents(schema: &TableSchema, codecs: &[Codecs]) -> Vec<Contents> {
-    let mut contents = Vec::new();
-    for column in stored_columns(schema, codecs, |_| 0) {
-        contents.push(Contents::Column(column));
+/// The format of each section, in the file's order.
+pub(super) fn section_formats(schema: &TableSchema, codecs: &[Codecs]) -> Vec<SectionFormat> {
+    let mut formats = Vec::new();
+    for column in stored_columns(schema, codecs) {
+        formats.push(SectionFormat::Column(column));
     }
-    contents.push(Contents::Deleted);
-    contents
+    let deleted = StoredColumn { field: Field::from(DataType::Bool), codecs: Codecs::default() };
+    formats.push(SectionFormat::Column(deleted));
+    formats
 }
 
 /// `entries` as the sections of an sstable of a table of `schema`, each column with its `codecs`.
 pub(super) fn sections(entries: &[Entry], schema: &TableSchema, codecs: &[Codecs]) -> Vec<Section> {
-    let fields = layout::fields(schema);
+    let fields = RowFields::of(schema).all;
     let mut texts = vec![Vec::new(); fields.len()];
     let (mut values, deleted) = lay_out(entries, schema, |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut texts[c]);
@@ -90,33 +93,29 @@ pub(super) fn sections(entries: &[Entry], schema: &TableSchema, codecs: &[Codecs
     texts.push(Vec::new());
 
     let mut sections = Vec::with_capacity(values.len());
-    for (i, contents) in contents(schema, codecs).into_iter().enumerate() {
+    for (i, format) in section_formats(schema, codecs).into_iter().enumerate() {
         // The flags, whose sections come after the columns', are compressed as the table is.
-        let own = schema.columns().get(i).and_then(|column| column.compression);
-        sections.push(Section {
-            rows: entries.len(),
-            values: take(&mut values[i]),
-            text: take(&mut texts[i]),
-            contents,
-            compression: own.unwrap_or(schema.compression()),
-        });
+        let compression = schema.columns().get(i).and_then(|column| column.compression);
+        let compression = compression.unwrap_or(schema.compression());
+        let mut bytes = take(&mut values[i]);
+        bytes.append(&mut texts[i]);
+        sections.push(Section { row_count: entries.len(), bytes, format, compression });
     }
     sections
 }
 
-/// Encodes the section of a `column`, made of its `values` and `text`. Also returns the section's
-/// size unpacked.
-pub(super) fn encode(mut values: Vec<u8>, text: &[u8], column: &StoredColumn) -> (Vec<u8>, usize) {
-    let width = layout::field_size(column.field);
-    encode_values(&mut values, width, slice::from_ref(column));
+/// Encodes the section of a `column`, of `rows` rows. Also returns the section's size unpacked.
+pub(super) fn encode(mut bytes: Vec<u8>, column: &StoredColumn, rows: usize) -> (Vec<u8>, usize) {
+    let width = column.field.size();
+    let (values, text) = bytes.split_at_mut(rows * width);
+    encode_values(values, &Layout::of(&[column.field]), slice::from_ref(column));
     if let Some(packer) = column.codecs.packer {
-        let referenced = column.field.place == Place::Referenced;
-        let text = referenced.then_some(text);
-        return packers::pack(packer, &Values { fields: &values, width, text });
+        let referenced = column.field.is_reference();
+        let text = referenced.then_some(&*text);
+        return packers::pack(packer, &Values { fields: values, width, text });
     }
-    values.extend_from_slice(text);
-    let size = values.len();
-    (values, size)
+    let size = bytes.len();
+    (bytes, size)
 }
 
 /// Decodes the section of a `column`, of `rows` rows and `size` bytes unpacked.
@@ -129,16 +128,17 @@ pub(super) fn decode(
     rows: usize,
     size: usize,
 ) -> io::Result<Decoded> {
-    let width = layout::field_size(column.field);
+    let width = column.field.size();
     if let Some(packer) = column.codecs.packer {
-        let referenced = column.field.place == Place::Referenced;
+        let referenced = column.field.is_reference();
         bytes = packers::unpack(packer, &bytes, rows, width, referenced, size)?;
     }
     let values_len = match rows.checked_mul(width) {
         Some(len) if len <= bytes.len() => len,
         _ => return Err(corrupt("a section is missing rows")),
     };
-    Decoded::new(bytes, 0..values_len, width, slice::from_ref(column), values_len)
+    let layout = Layout::of(&[column.field]);
+    Decoded::new(bytes, 0..values_len, &layout, slice::from_ref(column), values_len)
 }
 
 /// The file of an sstable of `rows` rows, made of its `sections`.

@@ -8,11 +8,11 @@
 //!
 //! ```text
 //! a TEXT or BLOB:       [length: u8, with `CUT` set if it was cut][its bytes]
-//! of any other type:    [the value, as `row::append` writes it]
+//! of any other type:    [the value, as `value::write` writes it]
 //! ```
 
 use crate::format::{Reader, Writer};
-use crate::row;
+use crate::row::value;
 use language::types::DataType;
 use language::value::{Value, ValueRef};
 use std::cmp::Ordering;
@@ -117,7 +117,7 @@ impl Bound {
             match value.as_ref() {
                 ValueRef::Text(text) => write_bytes(writer, text.as_bytes(), self.is_cut(i)),
                 ValueRef::Blob(blob) => write_bytes(writer, blob, self.is_cut(i)),
-                fixed => row::append(fixed, &mut writer.bytes),
+                fixed => value::write(fixed, &mut writer.bytes),
             }
         }
     }
@@ -178,11 +178,10 @@ fn read_bytes<'a>(reader: &mut Reader<'a>) -> io::Result<(&'a [u8], bool)> {
     Ok((bytes, header & CUT != 0))
 }
 
-/// Reads a value of any type but `TEXT` and `BLOB`, as `row::append` wrote it.
+/// Reads a value of any type but `TEXT` and `BLOB`, as `value::write` wrote it.
 fn read_fixed(reader: &mut Reader, data_type: DataType) -> io::Result<Value> {
     let bits = data_type.bits().expect("only a TEXT or a BLOB has no width");
-    let mut field = reader.take(bits as usize / 8)?;
-    let value = row::read(data_type, &mut field)
-        .ok_or_else(|| reader.corrupt("a bound's value is invalid"))?;
-    Ok(Value::from(value))
+    let bytes = reader.take(bits as usize / 8)?;
+    // SAFETY: it isn't a `TEXT`.
+    Ok(Value::from(unsafe { value::from_bytes(data_type, bytes) }))
 }

@@ -38,7 +38,8 @@ use llvm_sys::core::{
     LLVMGetBasicBlockParent, LLVMGetInsertBlock, LLVMGetParam, LLVMPositionBuilderAtEnd,
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
-use storage::layout::{self, Field, Layout, RowFields};
+use storage::row::field::{self, Field};
+use storage::row::{Layout, RowFields};
 
 /// A slot's accumulator, and which of the state's fields it and its set's `seen` byte are.
 pub(super) struct Accumulator {
@@ -119,7 +120,7 @@ impl Kind {
 /// `seen` byte, then each slot's accumulator.
 pub(super) unsafe fn field_types(ir: &Ir, slots: &[Slot], columns: &RowFields) -> Vec<LLVMTypeRef> {
     let accumulators = slots.iter().map(|slot| match Kind::of(slot, columns) {
-        Kind::Kept { data_type, .. } => unsafe { structs::field_type(ir, Field::of(data_type)) },
+        Kind::Kept { data_type, .. } => unsafe { structs::field_type(ir, Field::from(data_type)) },
         Kind::Quantile { .. } => ir.pointer,
     });
     sets(slots).iter().map(|_| ir.i8).chain(accumulators).collect()
@@ -463,7 +464,7 @@ fn finish_one(kind: &Kind, field: &[u8], seen: bool) -> Option<Value> {
         _ if !seen => return None,
         // SAFETY: a kept value is never a string (see `check::body`).
         Kind::Kept { data_type, .. } => {
-            Value::from(unsafe { layout::read_ref(Field::of(*data_type), field) })
+            Value::from(unsafe { field::read_ref(Field::from(*data_type), field) })
         }
         // SAFETY: once it has seen a row, it has values (see `push_value`), which it owns
         // until it's released.

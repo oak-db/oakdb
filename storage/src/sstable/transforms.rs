@@ -7,17 +7,18 @@
 
 use super::fields::StoredColumn;
 use super::numbers::{self, mask, signed};
-use crate::layout::Place;
+use crate::row::Layout;
+use crate::row::field::Field;
 use language::schema::Transform;
 use std::mem::size_of;
 
-/// Encodes in place the values of `columns` in `rows`, of `row_size` bytes each.
-pub(super) fn encode_values(rows: &mut [u8], row_size: usize, columns: &[StoredColumn]) {
-    let mut numbers = transformed(columns);
+/// Encodes in place the values of `columns` in `rows`, laid out as `layout`.
+pub(super) fn encode_values(rows: &mut [u8], layout: &Layout, columns: &[StoredColumn]) {
+    let mut numbers = transformed(columns, layout);
     if numbers.is_empty() {
         return;
     }
-    for row in rows.chunks_exact_mut(row_size) {
+    for row in rows.chunks_exact_mut(layout.size) {
         for number in &mut numbers {
             let field = &mut row[number.offset..number.offset + number.width];
             let mut value = numbers::read(field);
@@ -30,12 +31,12 @@ pub(super) fn encode_values(rows: &mut [u8], row_size: usize, columns: &[StoredC
 }
 
 /// Undoes `encode_values`.
-pub(super) fn decode_values(rows: &mut [u8], row_size: usize, columns: &[StoredColumn]) {
-    let mut numbers = transformed(columns);
+pub(super) fn decode_values(rows: &mut [u8], layout: &Layout, columns: &[StoredColumn]) {
+    let mut numbers = transformed(columns, layout);
     if numbers.is_empty() {
         return;
     }
-    for row in rows.chunks_exact_mut(row_size) {
+    for row in rows.chunks_exact_mut(layout.size) {
         for number in &mut numbers {
             let field = &mut row[number.offset..number.offset + number.width];
             let mut value = numbers::read(field);
@@ -66,21 +67,21 @@ struct Step {
 
 /// The numbers of `columns` to transform: the values of those with transforms, and where each
 /// referenced value starts.
-fn transformed(columns: &[StoredColumn]) -> Vec<Number> {
+fn transformed(columns: &[StoredColumn], layout: &Layout) -> Vec<Number> {
     let mut numbers = Vec::new();
-    for column in columns {
-        let (width, transforms) = match column.field.place {
-            Place::Inline(width) => (width, column.codecs.transforms.as_slice()),
+    for (column, &offset) in columns.iter().zip(&layout.offsets) {
+        let (width, transforms) = match column.field {
             // The packer runs next, and needs to know where the values are.
-            Place::Referenced if column.codecs.packer.is_some() => continue,
-            Place::Referenced => (size_of::<u64>(), [Transform::Delta].as_slice()),
+            Field::Reference(_) if column.codecs.packer.is_some() => continue,
+            Field::Reference(_) => (size_of::<u64>(), [Transform::Delta].as_slice()),
+            Field::Inline(_, size) => (size, column.codecs.transforms.as_slice()),
         };
         if transforms.is_empty() {
             continue;
         }
         let bits = u32::try_from(width * 8).expect("at most 128 bits");
         let steps = transforms.iter().map(|&transform| Step { transform, previous: 0 }).collect();
-        numbers.push(Number { offset: column.offset, width, bits, steps });
+        numbers.push(Number { offset, width, bits, steps });
     }
     numbers
 }

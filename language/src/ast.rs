@@ -6,9 +6,7 @@ mod expr;
 
 use crate::error::{Error, ErrorKind};
 use crate::parser::SyntaxTree;
-use crate::schema::{
-    BytesType, Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform,
-};
+use crate::schema::{Codecs, ColumnSchema, ColumnType, Compression, Packer, Storage, Transform};
 use crate::symbols::{NonTerminal, Token};
 use crate::syntax::{
     self, Declaration, Frame, FrameStart, FrameUnit, Join, Name, Projection, Query, SelectItem,
@@ -341,13 +339,13 @@ fn build_column_def<'t>(node: &SyntaxTree<'t>) -> Result<ColumnSchema, Error<'t>
     let column_type = match children(column_type, NonTerminal::ColumnType) {
         [data_type] => ColumnType::Normal(build_data_type(data_type)),
         [SyntaxTree::Leaf(keyword), _lparen, SyntaxTree::Leaf(limit), _rparen, inline @ ..] => {
-            let bytes = match keyword.token {
-                Token::TypeText => BytesType::Text,
-                Token::TypeBlob => BytesType::Blob,
+            let data_type = match keyword.token {
+                Token::TypeText => DataType::Text,
+                Token::TypeBlob => DataType::Blob,
                 _ => malformed(NonTerminal::ColumnType),
             };
-            let limit = limit_of(bytes.data_type(), limit)?;
-            ColumnType::Limited { bytes, limit, inline: !inline.is_empty() }
+            let limit = limit_of(data_type, limit)?;
+            ColumnType::Limited { data_type, limit, inline: !inline.is_empty() }
         }
         _ => malformed(NonTerminal::ColumnType),
     };

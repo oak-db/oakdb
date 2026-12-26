@@ -1,17 +1,23 @@
-//! Everything the database writes on disk, as bytes: rows in, bytes out, and back. The caller
-//! decides where the bytes go.
+//! OakDB's on-disk format: how rows, sstables, manifests and the catalog are written and read.
 //!
-//! - [`row`]: a row, and its values as bytes. [`layout`]: where each value sits in a row.
-//! - [`sstable`]: a file of a table's rows, in key order.
-//! - [`manifest`]: a table's schema, and what's known of each of its sstables, which includes its
-//!   first and last keys ([`key`]) and each column's range of values ([`min_max`]).
-//! - [`catalog`]: the names of the tables.
+//! It only turns them into bytes and back. The engine stores the bytes, on a disk or in S3.
+//!
+//! There are three kinds of files:
+//! - [`sstable`]: some of a table's rows, in key order.
+//! - [`manifest`]: a table's schema, and the list of its sstables.
+//! - [`catalog`]: the names of all the tables.
+//!
+//! Inside an sstable:
+//! - [`row`]: a table's row: its fields, where each goes, and how values are written.
+//!
+//! The manifest says what each sstable holds, so that a query can skip some without reading them:
+//! - [`key`]: its first and last keys.
+//! - [`min_max`]: the least and greatest value of each column.
 
 pub mod catalog;
 mod checksum;
 mod format;
 pub mod key;
-pub mod layout;
 pub mod manifest;
 pub mod min_max;
 pub mod row;

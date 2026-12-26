@@ -1,42 +1,40 @@
 //! What both formats, `rows` and `columns`, share to write the fields of their rows.
 //!
-//! A field is written as `layout` lays it out in memory, except a referenced one. Its bytes go to
+//! A field is written as `row` lays it out in memory, except a referenced one. Its bytes go to
 //! the end of the section, its text, and the field says where they are:
 //!
 //! ```text
-//! [where its bytes start in the text: u64][how many they are: u64]
+//! [where its bytes start in the text: u64][how many they are: u32]
 //! ```
 
-use crate::layout::{self, Field, Place};
+use crate::row::RowFields;
+use crate::row::field::{self, Field};
+use crate::row::value;
 use crate::{Entry, Record};
 use language::schema::{Codecs, Packer, TableSchema};
 use language::value::Value;
 use std::io;
 use std::mem::size_of;
 
+/// How many bytes a referenced field takes.
+pub(super) const REFERENCE_SIZE: usize = size_of::<u64>() + size_of::<u32>();
+
 /// A column, or a nullable one's flags, as a section holds it.
 #[derive(Clone)]
 pub(super) struct StoredColumn {
-    /// Where its field starts in each of the section's rows.
-    pub offset: usize,
     pub field: Field,
     pub codecs: Codecs,
 }
 
-/// Every field of a table of `schema`, whose columns have `codecs`, each at `offset(field)` in the
-/// rows of its section.
-pub(super) fn stored_columns(
-    schema: &TableSchema,
-    codecs: &[Codecs],
-    offset: impl Fn(usize) -> usize,
-) -> Vec<StoredColumn> {
+/// Every field of a table of `schema`, whose columns have `codecs`.
+pub(super) fn stored_columns(schema: &TableSchema, codecs: &[Codecs]) -> Vec<StoredColumn> {
     // The packer is for flags with a section of their own; among rows, it does nothing.
     let of_flags = Codecs { transforms: Vec::new(), packer: Some(Packer::Bitpack) };
     let mut columns = Vec::new();
-    for (f, field) in layout::fields(schema).into_iter().enumerate() {
+    for (f, field) in RowFields::of(schema).all.into_iter().enumerate() {
         // The flags come after the columns, so they're the fields past the end of `codecs`.
         let codecs = codecs.get(f).unwrap_or(&of_flags).clone();
-        columns.push(StoredColumn { offset: offset(f), field, codecs });
+        columns.push(StoredColumn { field, codecs });
     }
     columns
 }
@@ -68,29 +66,29 @@ pub(super) fn write_entries(
 
 /// Writes `value` at the start of `bytes`, as its `field`. A referenced one's bytes go to `text`.
 pub(super) fn encode_field(value: &Value, field: Field, bytes: &mut [u8], text: &mut Vec<u8>) {
-    let referenced = match (value, field.place) {
-        (Value::Text(value), Place::Referenced) => value.as_bytes(),
-        (Value::Blob(value), Place::Referenced) => value,
-        _ => return layout::write(value, field, bytes),
-    };
-    write_reference(text.len(), referenced.len(), bytes);
-    text.extend_from_slice(referenced);
+    if !field.is_reference() {
+        return field::write(value.as_ref(), field, bytes);
+    }
+    let start = text.len();
+    value::write(value.as_ref(), text);
+    write_reference(start, text.len() - start, bytes);
 }
 
 /// Writes a referenced field whose `len` bytes start at `start` in the text.
 #[inline]
 pub(super) fn write_reference(start: usize, len: usize, bytes: &mut [u8]) {
-    let (first, second) = bytes[..2 * size_of::<u64>()].split_at_mut(size_of::<u64>());
+    let len = u32::try_from(len).expect("a TEXT or BLOB has at most u32::MAX bytes");
+    let (first, second) = bytes[..REFERENCE_SIZE].split_at_mut(size_of::<u64>());
     first.copy_from_slice(&(start as u64).to_le_bytes());
-    second.copy_from_slice(&(len as u64).to_le_bytes());
+    second.copy_from_slice(&len.to_le_bytes());
 }
 
 /// Where a referenced field's bytes start in the text, and how many they are.
 #[inline]
-pub(super) fn read_reference(bytes: &[u8]) -> (u64, u64) {
-    let (first, second) = bytes[..2 * size_of::<u64>()].split_at(size_of::<u64>());
+pub(super) fn read_reference(bytes: &[u8]) -> (u64, u32) {
+    let (first, second) = bytes[..REFERENCE_SIZE].split_at(size_of::<u64>());
     let start = u64::from_le_bytes(first.try_into().expect("8 bytes"));
-    let len = u64::from_le_bytes(second.try_into().expect("8 bytes"));
+    let len = u32::from_le_bytes(second.try_into().expect("4 bytes"));
     (start, len)
 }
 

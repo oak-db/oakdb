@@ -1,7 +1,7 @@
 //! Compiles a `SELECT` into native code with LLVM: a loop over a batch of rows that filters them,
 //! then outputs or aggregates those that pass.
 //!
-//! - `structs`: the LLVM types of rows, which `storage::layout` lays out.
+//! - `structs`: the LLVM types of rows, which `storage::row` lays out.
 //! - `query`: emits the loop; `ir` has the IR helpers, and `expr` emits the values.
 //! - `rows`, `aggregate`, `groups`, `rolling`: each kind of output, and reading it back.
 //! - `arena`: memory for the strings the loop computes.
@@ -35,7 +35,8 @@ use llvm_sys::support::LLVMParseCommandLineOptions;
 use llvm_sys::target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget};
 use machine::TargetMachine;
 use std::sync::Once;
-use storage::layout::{self, Layout, RowFields};
+use storage::row::field::Field;
+use storage::row::{Layout, RowFields};
 
 /// A value the engine computes or compiles, of a row or of a group (see `interpreter::group`).
 pub type Expr = language::typed::Expr<Input>;
@@ -110,14 +111,16 @@ pub struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Which field is the flag of each of `values` that can be `NULL`, in the struct the loop writes
-    /// them in: an output row, or a group's key.
-    fn output_flags(&self, values: &[Expr]) -> Vec<Option<usize>> {
+    /// The fields of the struct the loop writes `values` in: an output row, or a group's key.
+    fn output_fields(&self, values: &[Expr]) -> RowFields {
         let nullable = |input: &Input| match input {
             Input::Column(c) => self.fields.is_nullable(*c),
             _ => false,
         };
-        layout::flags_after(values.iter().map(|value| value.can_be_null(self.functions, &nullable)))
+        RowFields::new(values.iter().map(|value| {
+            let field = Field::from(value_type(value, self.fields));
+            (field, value.can_be_null(self.functions, &nullable))
+        }))
     }
 }
 

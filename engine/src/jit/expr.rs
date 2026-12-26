@@ -16,10 +16,10 @@ use llvm_sys::core::{
     LLVMGetNamedFunction, LLVMGetParam, LLVMGetUndef, LLVMPositionBuilderAtEnd, LLVMSetLinkage,
 };
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
-use llvm_sys::{LLVMIntPredicate, LLVMLinkage};
+use llvm_sys::{LLVMIntPredicate, LLVMLinkage, LLVMOpcode};
 use std::ffi::CString;
-use storage::layout::RowFields;
-use storage::row::INLINE_LEN;
+use storage::row::RowFields;
+use storage::row::field::INLINE_LEN;
 
 /// The row the loop is on, and what emitting its values needs.
 pub(crate) struct RowContext<'a> {
@@ -103,7 +103,7 @@ impl<'a> RowContext<'a> {
 /// A value, emitted for the row the loop is on.
 #[derive(Clone, Copy)]
 pub(crate) struct Emitted {
-    /// As the `structs::field_type` of its type's `Field::of`. If it's `NULL`, some value of its
+    /// As the `structs::field_type` of its type's `Field::from`. If it's `NULL`, some value of its
     /// type, which is computed with all the same.
     pub value: LLVMValueRef,
     /// Whether it's `NULL`, an `i1`; `None` if it can't be.
@@ -135,9 +135,12 @@ pub(crate) struct Argument<'a> {
 }
 
 impl Argument<'_> {
-    /// Where a `TEXT` or `BLOB` one's bytes start, and how many they are.
+    /// Where a `TEXT` or `BLOB` one's bytes start, and how many they are, as an `i64`.
     pub unsafe fn string(&self, ir: &Ir) -> (LLVMValueRef, LLVMValueRef) {
-        unsafe { (ir.extract_value(self.value, 0), ir.extract_value(self.value, 1)) }
+        unsafe {
+            let len = ir.extract_value(self.value, 1);
+            (ir.extract_value(self.value, 0), ir.extend(len, ir.i64, false))
+        }
     }
 }
 
@@ -154,11 +157,11 @@ impl Emit for Expr {
             Emitted::present(match self {
                 Expr::Input(Input::Column(c)) => {
                     let value = if row.fields.all[*c].is_inline_bytes() {
-                        // It starts with its length, a `u32` (see `row::INLINE_LEN`).
+                        // It starts with its length, a `u32` (see `field::INLINE_LEN`).
                         let len = ir.load(ir.i32, row.address(*c));
                         let at = ir.const_i64(INLINE_LEN as u64);
                         let bytes = ir.gep(ir.i8, row.address(*c), at);
-                        ir.string(bytes, ir.extend(len, ir.i64, false))
+                        ir.string(bytes, len)
                     } else {
                         row.load(*c)
                     };
@@ -218,7 +221,7 @@ pub(super) unsafe fn emit_store(
 
 /// Emits a constant `TEXT` or `BLOB` of `bytes`.
 unsafe fn emit_constant_bytes(ir: &Ir, bytes: &[u8]) -> LLVMValueRef {
-    unsafe { ir.string(ir.constant_bytes(bytes), ir.const_i64(bytes.len() as u64)) }
+    unsafe { ir.string(ir.constant_bytes(bytes), ir.const_int(ir.i32, bytes.len() as u64)) }
 }
 
 /// Emits a computed TEXT or BLOB of at most `max` bytes: `write(dest)` emits the bytes and returns
@@ -262,7 +265,8 @@ pub(crate) unsafe fn emit_computed(
         let len = LLVMBuildPhi(ir.builder, ir.i64, c"".as_ptr());
         let mut lens = [ir.const_i64(0), written];
         LLVMAddIncoming(len, lens.as_mut_ptr(), from.as_mut_ptr(), 2);
-        ir.string(pointer, len)
+        // It fits, as `arena_reserve` gives less than that.
+        ir.string(pointer, ir.cast(LLVMOpcode::LLVMTrunc, len, ir.i32))
     }
 }
 

@@ -1,8 +1,11 @@
-//! An sstable: a file with some of a table's rows, in key order. A `TABULAR` table's are written by
-//! row (see `rows`), and a `COLUMNAR` one's by column (see `columns`).
+//! An sstable: a file with some of a table's rows, in key order.
 //!
-//! The file is made of sections, each encoded, compressed and checked apart from the others, so
-//! they can be written and read in parallel, and only the ones needed are read.
+//! The file is split into sections. Each is encoded, compressed and checked apart from the others,
+//! so they can be written and read in parallel, and a query only reads the ones it needs:
+//!
+//! - A `TABULAR` table's file has a single section, with whole rows (see `rows`).
+//! - A `COLUMNAR` one's has a section for each column, one for the flags of each nullable column,
+//!   and one that says which rows are deleted (see `columns`).
 //!
 //! To write one, `lay_out` its entries, `store` each section, and `assemble` the file. To read one,
 //! `locate` the sections to read, then `decompress` and `decode` each.
@@ -21,7 +24,8 @@ pub use decoded::Decoded;
 pub use rows::{Rows, in_memory as rows_in_memory};
 
 use crate::manifest::{SSTableEntry, SectionEntry};
-use crate::{Entry, checksum, layout};
+use crate::row::{Layout, RowFields};
+use crate::{Entry, checksum};
 use compression::{compress, decompress};
 use fields::StoredColumn;
 use language::schema::{Codecs, Compression, Storage, TableSchema};
@@ -77,42 +81,43 @@ impl Format {
     pub(crate) fn section_count(self, schema: &TableSchema) -> usize {
         match self {
             Format::Rows => 1,
-            Format::Columns => layout::fields(schema).len() + 1, // the deleted one
+            Format::Columns => RowFields::of(schema).all.len() + 1, // the deleted one
         }
     }
 
-    /// What each section holds, in the file's order, when the columns have `codecs`.
-    fn contents(self, schema: &TableSchema, codecs: &[Codecs]) -> Vec<Contents> {
+    /// The format of each section, in the file's order, when the columns have `codecs`.
+    fn sections(self, schema: &TableSchema, codecs: &[Codecs]) -> Vec<SectionFormat> {
         match self {
-            Format::Rows => vec![rows::contents(schema, codecs)],
-            Format::Columns => columns::contents(schema, codecs),
+            Format::Rows => vec![rows::section_format(schema, codecs)],
+            Format::Columns => columns::section_formats(schema, codecs),
         }
     }
 }
 
-/// What a section holds.
-enum Contents {
-    /// Whole rows, of `row_size` bytes each, and their deleted flags.
-    Rows { columns: Vec<StoredColumn>, row_size: usize },
-    /// A column's values, or a nullable one's flags.
+/// How to read a section's bytes, once decompressed. The manifest and the table's schema tell it.
+enum SectionFormat {
+    /// Whole rows, with a field for each of `columns`, then a flag for each row, 1 if it's deleted.
+    Rows { columns: Vec<StoredColumn>, layout: Layout },
+    /// A column's values, one after the other. The flags of a nullable column, and those of the
+    /// deleted rows, are stored as a `BOOL` column.
     Column(StoredColumn),
-    /// The deleted flags of a columnar sstable.
-    Deleted,
 }
 
 /// A section to write, laid out but not encoded.
 pub struct Section {
-    /// How many rows the sstable has.
-    rows: usize,
-    values: Vec<u8>,
-    /// The bytes of its referenced values.
-    text: Vec<u8>,
-    contents: Contents,
+    /// How many rows it covers.
+    row_count: usize,
+    /// Its rows or values, as `format` says, then the bytes of the referenced ones.
+    bytes: Vec<u8>,
+    format: SectionFormat,
     compression: Compression,
 }
 
-/// Lays out `entries`, in key order, as the sections of an sstable of a table of `schema`, in the
-/// file's order. `codecs` are each column's.
+/// The sections of a new sstable, in the order they go in the file.
+///
+/// - `entries`: the rows to write, sorted by key.
+/// - `schema`: their table's.
+/// - `codecs`: those of each column, in the table's order.
 ///
 /// # Errors
 /// If a row doesn't have one value per column.
@@ -152,16 +157,12 @@ impl Section {
 
     /// Its bytes to compress, and how many they are unpacked.
     fn encode(self) -> (Vec<u8>, usize) {
-        let Section { rows, values, text, contents, .. } = self;
-        match contents {
-            Contents::Rows { columns, row_size } => {
-                rows::encode(values, &text, &columns, row_size, rows)
+        let Section { row_count, bytes, format, .. } = self;
+        match format {
+            SectionFormat::Rows { columns, layout } => {
+                rows::encode(bytes, &columns, &layout, row_count)
             }
-            Contents::Column(column) => columns::encode(values, &text, &column),
-            Contents::Deleted => {
-                let size = values.len();
-                (values, size)
-            }
+            SectionFormat::Column(column) => columns::encode(bytes, &column, row_count),
         }
     }
 }
@@ -179,9 +180,9 @@ pub fn assemble(format: Format, rows: usize, sections: Vec<Vec<u8>>) -> Vec<u8> 
 pub struct StoredSection {
     /// Where it is in the file.
     pub range: Range<u64>,
-    /// How many rows the sstable has.
-    rows: usize,
-    contents: Contents,
+    /// How many rows it covers.
+    row_count: usize,
+    format: SectionFormat,
     entry: SectionEntry,
 }
 
@@ -193,16 +194,16 @@ pub fn locate(entry: &SSTableEntry, schema: &TableSchema, wanted: &[usize]) -> V
         Format::Rows => 0,
         Format::Columns => columns::header_len(entry.sections.len()) as u64,
     };
-    let contents = entry.format.contents(schema, &entry.codecs);
+    let formats = entry.format.sections(schema, &entry.codecs);
     let mut located = Vec::with_capacity(wanted.len());
-    for (i, (&section, contents)) in entry.sections.iter().zip(contents).enumerate() {
+    for (i, (&section, format)) in entry.sections.iter().zip(formats).enumerate() {
         let range = start..start + section.stored;
         start = range.end;
         if wanted.contains(&i) {
             located.push(StoredSection {
                 range,
-                rows: entry.entry_count,
-                contents,
+                row_count: entry.entry_count,
+                format,
                 entry: section,
             });
         }
@@ -229,16 +230,12 @@ impl StoredSection {
     /// # Errors
     /// If they don't hold what the manifest says, or a string is out of bounds or not UTF-8.
     pub fn decode(self, bytes: Vec<u8>) -> io::Result<Decoded> {
-        let (rows, size) = (self.rows, self.entry.size);
-        let decoded = match self.contents {
-            Contents::Rows { columns, row_size } => rows::decode(bytes, &columns, row_size, rows)?,
-            Contents::Column(column) => columns::decode(bytes, &column, rows, size)?,
-            Contents::Deleted => {
-                if bytes.len() != rows {
-                    return Err(corrupt("the deleted section isn't a flag per row"));
-                }
-                Decoded::of_flags(bytes)
+        let (row_count, size) = (self.row_count, self.entry.size);
+        let decoded = match self.format {
+            SectionFormat::Rows { columns, layout } => {
+                rows::decode(bytes, &columns, &layout, row_count)?
             }
+            SectionFormat::Column(column) => columns::decode(bytes, &column, row_count, size)?,
         };
         if decoded.len() != size {
             return Err(corrupt("it doesn't have the size the manifest says"));

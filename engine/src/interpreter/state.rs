@@ -11,8 +11,7 @@ use language::value::Value;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
-use storage::layout::Layout;
-use storage::row::Row;
+use storage::row::{Layout, Row};
 use storage::{Key, Record};
 
 /// The engine's mutable state: its tables, the catalog, and its functions.

@@ -8,8 +8,8 @@ use crate::jit::{Expr, Output, Query, Source};
 use language::types::DataType;
 use language::value::ValueRef;
 use std::sync::Arc;
-use storage::layout::{self, Field, Layout};
-use storage::row;
+use storage::row::Layout;
+use storage::row::field::{self, Field};
 
 /// A query compiled to write out a row of values for each row that passes. Tasks may share it, each
 /// with `Rows` of its own.
@@ -31,7 +31,7 @@ impl RowQuery {
         Ok(RowQuery {
             compiled,
             output_types: value_types(values, source.fields),
-            null_flags: source.output_flags(values),
+            null_flags: source.output_fields(values).null_flags,
         })
     }
 }
@@ -99,22 +99,24 @@ impl Rows {
             self.out.chunks(output.size).take(self.passed).map(|row| &row[output.offsets[i]..]);
         if field.is_inline_bytes() {
             // A row holds it as a reference.
-            let size = layout::field_size(field);
+            let size = field.size();
             for value in values {
                 let start = column.len();
                 column.resize(start + size, 0);
                 // SAFETY: the caller vouches for the strings.
-                let value = unsafe { layout::read_ref(Field::of(field.data_type), value) };
-                row::write_inline(value, &mut column[start..]);
+                let value = unsafe { field::read_ref(Field::from(field.data_type()), value) };
+                field::write(value, field, &mut column[start..]);
             }
             return;
         }
-        match layout::field_size(field) {
+        match field.size() {
             1 => append::<1>(values, column),
             2 => append::<2>(values, column),
             4 => append::<4>(values, column),
             8 => append::<8>(values, column),
-            _ => append::<16>(values, column),
+            12 => append::<12>(values, column), // a reference
+            16 => append::<16>(values, column),
+            size => unreachable!("no field takes {size} bytes"),
         }
     }
 
@@ -158,7 +160,7 @@ impl<'a> OutRow<'a> {
                 return None;
             }
             // SAFETY: the caller vouches for the strings.
-            Some(unsafe { layout::read_ref(Field::of(column_type), &bytes[offset..]) })
+            Some(unsafe { field::read_ref(Field::from(column_type), &bytes[offset..]) })
         })
     }
 }
