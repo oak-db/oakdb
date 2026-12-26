@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! [rows: u64]
-//! [row structs: rows * layout.size]   -- laid out by `jit::layout::row_layout`
+//! [row structs: rows * layout.size]   -- laid out by `jit::layout::Layout`
 //! [deleted: rows * u8]                -- 1 for a tombstone, whose key is all it holds
 //! [strings]                           -- every TEXT's contents, back to back
 //! ```

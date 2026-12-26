@@ -2,7 +2,8 @@
 
 use super::arena::{self, Arena};
 use super::ir::Ir;
-use super::layout::{self, RowFields};
+use super::layout::RowFields;
+use super::structs;
 use crate::error::EvaluationError;
 use crate::functions::{self, Bodies};
 use crate::jit::{Expr, Input, Source};
@@ -74,7 +75,7 @@ impl<'a> RowContext<'a> {
             match &self.access {
                 RowAccess::Struct { row_type, row } => self.ir.struct_field(*row_type, *row, f),
                 RowAccess::Columns { bases, i } => {
-                    self.ir.gep(layout::field_type(self.ir, self.fields.all[f]), bases[f], *i)
+                    self.ir.gep(structs::field_type(self.ir, self.fields.all[f]), bases[f], *i)
                 }
             }
         }
@@ -87,7 +88,7 @@ impl<'a> RowContext<'a> {
             !self.fields.all[f].is_inline_bytes(),
             "an inline TEXT or BLOB is read in place"
         );
-        unsafe { self.ir.load(layout::field_type(self.ir, self.fields.all[f]), self.address(f)) }
+        unsafe { self.ir.load(structs::field_type(self.ir, self.fields.all[f]), self.address(f)) }
     }
 
     /// Emits whether column `c` is `NULL`, an `i1`; `None` if it isn't nullable.
@@ -100,7 +101,7 @@ impl<'a> RowContext<'a> {
 /// A value, emitted for the row the loop is on.
 #[derive(Clone, Copy)]
 pub(crate) struct Emitted {
-    /// As the `layout::field_type` of its type's `Field::of`. If it's `NULL`, some value of its
+    /// As the `structs::field_type` of its type's `Field::of`. If it's `NULL`, some value of its
     /// type, which is computed with all the same.
     pub value: LLVMValueRef,
     /// Whether it's `NULL`, an `i1`; `None` if it can't be.

@@ -19,9 +19,10 @@ use super::aggregate;
 use super::arena::Arena;
 use super::expr::{Emit, Emitted, Errors, RowAccess, RowContext, passed};
 use super::ir::Ir;
-use super::layout::{self, Field};
+use super::layout::Field;
 use super::orc::Jit;
 use super::query::{MERGE_SYMBOL, MergeFn, emit_pointer_at};
+use super::structs;
 use super::{Output, Query, Rolled, Slot, Source};
 use crate::error::EvaluationError;
 use llvm_sys::LLVMIntPredicate;
@@ -384,7 +385,7 @@ unsafe fn emit_roll(
                 let of_slots = aggregate::emit_values(&row, slots, &all);
                 let row = RowContext { slots: &of_slots, ..row };
                 for (value, out) in values.iter().zip(out.chunks(2)) {
-                    let ty = layout::field_type(ir, Field::of(value.data_type));
+                    let ty = structs::field_type(ir, Field::of(value.data_type));
                     emit_value(&row, value, ir.gep(ty, out[0], i), ir.gep(ir.i8, out[1], i));
                 }
                 ir.store_local(ir.add(i, ir.const_i64(1)), rows.at);
