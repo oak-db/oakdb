@@ -50,6 +50,14 @@ impl Format {
         }
     }
 
+    /// Undoes `of`.
+    pub(crate) fn storage(self) -> Storage {
+        match self {
+            Format::Rows => Storage::Tabular,
+            Format::Columns => Storage::Columnar,
+        }
+    }
+
     pub(crate) fn number(self) -> u32 {
         match self {
             Format::Rows => ROWS,
