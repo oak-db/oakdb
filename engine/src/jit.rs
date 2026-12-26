@@ -1,5 +1,5 @@
-//! Compiles a `SELECT` into native code with LLVM: one loop over a batch of rows that filters each
-//! row and copies the projected values of the rows that pass.
+//! Compiles a `SELECT` into native code with LLVM: a loop over a batch of rows that filters them,
+//! then outputs or aggregates those that pass.
 //!
 //! - `layout`: how rows sit in memory.
 //! - `query`: emits the loop; `ir` has the IR helpers, and `expr` emits the values.
@@ -21,10 +21,21 @@ mod query;
 mod rolling;
 mod rows;
 
-pub use expr::column_type;
+pub use expr::value_type;
 pub use groups::{AggregateQuery, Aggregates};
 pub use orc::Batch;
 pub use rolling::{RollingQuery, Split};
+pub use rows::{RowQuery, Rows};
+
+use crate::functions::Bodies;
+use crate::row::DataType;
+use ir::Module;
+use language::functions::{Functions, Signature};
+use layout::{Layout, RowFields};
+use llvm_sys::support::LLVMParseCommandLineOptions;
+use llvm_sys::target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget};
+use machine::TargetMachine;
+use std::sync::Once;
 
 /// A value the engine computes or compiles, of a row or of a group (see `interpreter::group`).
 pub type Expr = language::typed::Expr<Input>;
@@ -83,54 +94,64 @@ pub struct Rolled {
     pub conditions: Vec<Expr>,
     pub data_type: DataType,
 }
-pub use rows::{RowQuery, Rows};
 
-use crate::functions::Bodies;
-use crate::row::DataType;
-use expr::value_types;
-use groups::Key;
-use ir::Module;
-use language::functions::{Functions, Signature};
-use layout::Layout;
-use llvm_sys::support::LLVMParseCommandLineOptions;
-use llvm_sys::target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget};
-use machine::TargetMachine;
-use orc::Compiled;
-use std::sync::{Arc, Once};
-
-/// What to compile.
-pub struct Query<'a> {
-    /// The type of every column in the batch.
-    pub types: &'a [DataType],
-    /// How each of a row's fields holds its value (see `layout::fields`).
-    pub fields: &'a [layout::Field],
-    /// Which field is each column's flag (see `layout::null_flags`).
-    pub null_flags: &'a [Option<usize>],
+/// The rows a query reads, and what computing values from them needs.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub fields: &'a RowFields,
     /// How each row a batch points to is laid out; `None` if batches are columns rather than rows.
     pub input: Option<&'a Layout>,
     /// The rows to keep, a `BOOL` value; every row when `None`.
     pub filter: Option<&'a Expr>,
-    /// What to output for the rows that pass.
-    pub output: &'a Output,
     /// The bodies of the functions the values call that have one.
     pub bodies: &'a Bodies,
     /// The functions they call.
     pub functions: &'a Functions,
 }
 
+impl Source<'_> {
+    /// Which field is the flag of each of `values` that can be `NULL`, in the struct the loop writes
+    /// them in: an output row, or a group's key.
+    fn output_flags(&self, values: &[Expr]) -> Vec<Option<usize>> {
+        let nullable = |input: &Input| match input {
+            Input::Column(c) => self.fields.is_nullable(*c),
+            _ => false,
+        };
+        layout::flags_after(values.iter().map(|value| value.can_be_null(self.functions, &nullable)))
+    }
+}
+
+/// A query of any kind. `RowQuery`, `AggregateQuery` and `RollingQuery` each compile theirs.
+pub struct Query<'a> {
+    pub source: Source<'a>,
+    pub output: Output<'a>,
+}
+
+/// What a query outputs for the rows that pass.
+#[derive(Clone, Copy)]
+pub enum Output<'a> {
+    /// See `RowQuery::compile`.
+    Rows(&'a [Expr]),
+    /// See `AggregateQuery::compile`.
+    Aggregates { keys: &'a [Expr], slots: &'a [Slot] },
+    /// See `RollingQuery::compile`.
+    Rolling { slots: &'a [Slot], values: &'a [Rolled] },
+}
+
 impl Query<'_> {
-    /// Which of a row's fields the compiled query reads: a scan needs to provide no others.
+    /// Which of a row's fields the query reads: a scan needs to provide no others.
     #[must_use]
     pub fn reads(&self) -> Vec<bool> {
-        let mut read = vec![false; self.fields.len()];
-        let mut mark = |value| expr::mark_fields(value, self.null_flags, &mut read);
-        if let Some(filter) = self.filter {
+        let fields = self.source.fields;
+        let mut read = vec![false; fields.all.len()];
+        let mut mark = |value| expr::mark_fields(value, fields, &mut read);
+        if let Some(filter) = self.source.filter {
             mark(filter);
         }
         let (values, slots): (&[Expr], &[Slot]) = match self.output {
             Output::Rows(values) => (values, &[]),
-            Output::OneGroup(slots) | Output::Rolling { slots, .. } => (&[], slots),
-            Output::Groups { keys, slots } => (keys, slots),
+            Output::Aggregates { keys, slots } => (keys, slots),
+            Output::Rolling { slots, .. } => (&[], slots),
         };
         for value in values {
             mark(value);
@@ -144,37 +165,19 @@ impl Query<'_> {
         read
     }
 
-    /// Which field is the flag of each of `values` that can be `NULL`, in the struct the loop writes
-    /// them in: an output row, or a group's key.
-    fn output_flags(&self, values: &[Expr]) -> Vec<Option<usize>> {
-        let nullable = |input: &Input| match input {
-            Input::Column(c) => self.null_flags[*c].is_some(),
-            _ => false,
-        };
-        layout::flags_after(values.iter().map(|value| value.can_be_null(self.functions, &nullable)))
+    /// The assembly it compiles to.
+    ///
+    /// # Errors
+    /// If LLVM fails.
+    pub fn assembly(&self) -> Result<String, String> {
+        let machine = TargetMachine::host()?;
+        // SAFETY: the module is new, and dropped after the machine is done with it.
+        unsafe {
+            let module = Module::new(c"query");
+            query::build(&machine, module.context, module.module, self)?;
+            machine.assembly(module.module)
+        }
     }
-}
-
-/// What a query outputs for the rows that pass.
-pub enum Output {
-    /// Writes these values out, as one output row each.
-    Rows(Vec<Expr>),
-    /// Updates these slots' accumulators, which persist across batches: every row that passes is
-    /// of one group, as in a `SELECT` of aggregates without a `GROUP BY`.
-    OneGroup(Vec<Slot>),
-    /// Updates these slots' accumulators for the row's group: the rows for which `keys` all come
-    /// to the same.
-    Groups { keys: Vec<Expr>, slots: Vec<Slot> },
-    /// Computes `values`, of these slots, over the rows up to each row. For columns, without a
-    /// filter (see `rolling`). Each slot has a `MERGE`.
-    Rolling { slots: Vec<Slot>, values: Vec<Rolled> },
-}
-
-/// A compiled `Query`, ready to run over batches, by what it outputs.
-pub enum CompiledQuery {
-    Rows(Arc<RowQuery>),
-    Aggregates(Arc<AggregateQuery>),
-    Rolling(Arc<RollingQuery>),
 }
 
 /// Guards the initialisation of LLVM's code generator for this machine.
@@ -192,55 +195,4 @@ pub fn init() {
         let options = [c"engine".as_ptr(), c"-x86-asm-syntax=intel".as_ptr()];
         LLVMParseCommandLineOptions(2, options.as_ptr(), std::ptr::null());
     });
-}
-
-/// Compiles `query` into native code.
-///
-/// # Errors
-/// If LLVM fails.
-pub fn compile(query: &Query) -> Result<CompiledQuery, String> {
-    if let Output::Rolling { .. } = query.output {
-        return Ok(CompiledQuery::Rolling(Arc::new(RollingQuery::new(query)?)));
-    }
-    let (compiled, key_layout) = Compiled::new(query)?;
-    Ok(match query.output {
-        Output::Rows(exprs) => {
-            let null_flags = query.output_flags(exprs);
-            CompiledQuery::Rows(Arc::new(RowQuery::new(compiled, exprs, query.types, null_flags)))
-        }
-        Output::OneGroup(slots) => CompiledQuery::Aggregates(Arc::new(AggregateQuery::new(
-            compiled,
-            None,
-            slots,
-            query.types,
-        ))),
-        Output::Groups { keys, slots } => {
-            let key = Key {
-                types: value_types(keys, query.types),
-                null_flags: query.output_flags(keys),
-                layout: key_layout.expect("a query of groups has a key"),
-            };
-            CompiledQuery::Aggregates(Arc::new(AggregateQuery::new(
-                compiled,
-                Some(key),
-                slots,
-                query.types,
-            )))
-        }
-        Output::Rolling { .. } => unreachable!("compiled above"),
-    })
-}
-
-/// The assembly `compile` would generate for `query`.
-///
-/// # Errors
-/// As `compile`.
-pub fn assembly(query: &Query) -> Result<String, String> {
-    let machine = TargetMachine::host()?;
-    // SAFETY: the module is new, and dropped after the machine is done with it.
-    unsafe {
-        let module = Module::new(c"query");
-        query::build(&machine, module.context, module.module, query)?;
-        machine.assembly(module.module)
-    }
 }

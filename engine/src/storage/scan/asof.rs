@@ -12,7 +12,7 @@
 
 use super::{MergedScan, Next, PART_ROWS, Part, Pointers, Reading, Reads, Run, first_not};
 use crate::jit::Batch;
-use crate::jit::layout::{self, Field, Layout};
+use crate::jit::layout::{self, Field, Layout, RowFields};
 use crate::row::{DataType, Value, ValueRef};
 use crate::storage::block::KeyRef;
 use crate::storage::{Storage, TableStore};
@@ -24,9 +24,7 @@ use std::sync::Arc;
 /// Which rows a join matches, and the fields of a joined row: both tables' columns, the left's
 /// first, then both's flags (see `layout::fields`), then `unmatched`.
 pub struct AsofJoin {
-    pub fields: Vec<Field>,
-    /// Which of `fields` is each column's flag, true if it's `NULL`.
-    pub null_flags: Vec<Option<usize>>,
+    pub fields: RowFields,
     /// Which of `fields` is each of the left table's own.
     left: Vec<usize>,
     /// Which of `fields` is each of the right table's own.
@@ -68,10 +66,9 @@ impl AsofJoin {
         let r_flags = layout::null_flags(right.schema()).into_iter();
         let r_flags = r_flags.map(|f| f.map(of_right).or(unmatched));
         AsofJoin {
-            null_flags: l_flags.chain(r_flags).collect(),
             left: (0..l.len()).map(of_left).collect(),
             right: (0..r.len()).map(of_right).collect(),
-            fields,
+            fields: RowFields { all: fields, null_flags: l_flags.chain(r_flags).collect() },
             unmatched,
             compared: left.schema().key()[..=equal].to_vec(),
             strict,
@@ -161,7 +158,7 @@ impl JoinedScan {
             join: Arc::clone(&self.join),
             needed: Arc::clone(&self.needed),
             found: Vec::new(),
-            columns: vec![Vec::new(); self.join.fields.len()],
+            columns: vec![Vec::new(); self.join.fields.all.len()],
             deleted: Vec::new(),
             pointers: Pointers::default(),
         }));
@@ -291,7 +288,7 @@ impl Matches {
         let Matches { join, needed, latest, found, columns, deleted, pointers } = self;
         // Field `f` of the left's row `i`.
         let field = |f: usize, i: usize| {
-            let size = layout::field_size(join.fields[join.left[f]]);
+            let size = layout::field_size(join.fields.all[join.left[f]]);
             // SAFETY: a batch's pointers are to its rows, or to each field's array and the deleted
             // flags, and stay valid until the next.
             unsafe {
@@ -314,7 +311,7 @@ impl Matches {
                 let key = join
                     .compared
                     .iter()
-                    .map(|&c| unsafe { layout::read_ref(join.fields[c], field(c, i)) });
+                    .map(|&c| unsafe { layout::read_ref(join.fields.all[c], field(c, i)) });
                 latest.find(key, join.strict)
             };
             let left_out = is_deleted || row.is_none() && join.unmatched.is_none();
@@ -330,8 +327,8 @@ impl Matches {
         }
         for (f, &c) in join.right.iter().enumerate().filter(|&(_, &c)| needed[c]) {
             // A flag, after the columns, is true for no match.
-            let is_flag = c >= join.null_flags.len();
-            let none = if is_flag { vec![1] } else { layout::no_value(join.fields[c]) };
+            let is_flag = c >= join.fields.columns().len();
+            let none = if is_flag { vec![1] } else { layout::no_value(join.fields.all[c]) };
             for row in &*found {
                 let value = row.map(|(r, row)| latest.runs[r].block.field(row, f));
                 let value = value.map(|value| value.expect("the fields needed are read"));

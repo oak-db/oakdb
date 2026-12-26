@@ -26,10 +26,10 @@
 
 use super::expr::{self, Emit, Emitted, Errors, RowAccess, RowContext};
 use super::ir::Ir;
-use super::layout::{self, Field, Layout};
+use super::layout::{self, Field, Layout, RowFields};
 use super::query::MERGE_SYMBOL;
 use crate::functions::{AggregateFunction, emit_cast, quantile_q};
-use crate::jit::{Expr, Query, Slot};
+use crate::jit::{Expr, Slot, Source};
 use crate::row::{DataType, Value};
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::core::{
@@ -51,11 +51,11 @@ impl Accumulator {
     }
 }
 
-/// The accumulators of `slots`, over columns of `column_types`.
-pub(super) fn accumulators(slots: &[Slot], column_types: &[DataType]) -> Vec<Accumulator> {
+/// The accumulators of `slots`, over rows of `columns`.
+pub(super) fn accumulators(slots: &[Slot], columns: &RowFields) -> Vec<Accumulator> {
     let sets = sets(slots);
     let of = slots.iter().enumerate().map(|(k, slot)| Accumulator {
-        kind: Kind::of(slot, column_types),
+        kind: Kind::of(slot, columns),
         field: sets.len() + k,
         seen: sets.iter().position(|set| set.slots.contains(&k)).expect("each slot is in a set"),
     });
@@ -94,8 +94,8 @@ enum Kind {
 }
 
 impl Kind {
-    /// How `slot` accumulates over columns of `column_types`.
-    fn of(slot: &Slot, column_types: &[DataType]) -> Self {
+    /// How `slot` accumulates over rows of `columns`.
+    fn of(slot: &Slot, columns: &RowFields) -> Self {
         let aggregate = &slot.aggregate;
         if let Some(kept) = &slot.kept {
             let empty = kept.empty.as_ref().map(|empty| match empty {
@@ -104,7 +104,7 @@ impl Kind {
             });
             return Kind::Kept { data_type: aggregate.signature.result, empty };
         }
-        let number_type = expr::column_type(&aggregate.arguments[0], column_types);
+        let number_type = expr::value_type(&aggregate.arguments[0], columns);
         match AggregateFunction::of(aggregate) {
             AggregateFunction::Quantile => {
                 Kind::Quantile { number_type, q: quantile_q(&aggregate.arguments) }
@@ -113,14 +113,10 @@ impl Kind {
     }
 }
 
-/// The LLVM type of each field of `slots`' state, over columns of `column_types`: each set's
+/// The LLVM type of each field of `slots`' state, over rows of `columns`: each set's
 /// `seen` byte, then each slot's accumulator.
-pub(super) unsafe fn field_types(
-    ir: &Ir,
-    slots: &[Slot],
-    column_types: &[DataType],
-) -> Vec<LLVMTypeRef> {
-    let accumulators = slots.iter().map(|slot| match Kind::of(slot, column_types) {
+pub(super) unsafe fn field_types(ir: &Ir, slots: &[Slot], columns: &RowFields) -> Vec<LLVMTypeRef> {
+    let accumulators = slots.iter().map(|slot| match Kind::of(slot, columns) {
         Kind::Kept { data_type, .. } => unsafe { layout::field_type(ir, Field::of(data_type)) },
         Kind::Quantile { .. } => ir.pointer,
     });
@@ -128,8 +124,8 @@ pub(super) unsafe fn field_types(
 }
 
 /// The struct of `slots`' state (see `field_types`).
-pub(super) unsafe fn state_type(ir: &Ir, slots: &[Slot], column_types: &[DataType]) -> LLVMTypeRef {
-    unsafe { ir.struct_type(&field_types(ir, slots, column_types)) }
+pub(super) unsafe fn state_type(ir: &Ir, slots: &[Slot], columns: &RowFields) -> LLVMTypeRef {
+    unsafe { ir.struct_type(&field_types(ir, slots, columns)) }
 }
 
 /// Emits the update of `slots` with the current row, `row`. `fields` are where the state's fields
@@ -205,7 +201,7 @@ unsafe fn emit_set_update(
         // kept: each native slot updates, on every row.
         LLVMPositionBuilderAtEnd(ir.builder, kept);
         for (slot, (field, ty)) in in_set() {
-            let kind = Kind::of(slot, row.column_types);
+            let kind = Kind::of(slot, row.fields);
             if !matches!(kind, Kind::Kept { .. }) {
                 let updated = emit_native(row, slot, &kind, ir.load(ty, field));
                 ir.store(updated, field);
@@ -268,7 +264,7 @@ unsafe fn emit_native(
 /// ```
 pub(super) unsafe fn emit_merge(
     ir: &Ir,
-    query: &Query,
+    source: &Source,
     slots: &[Slot],
     state_type: LLVMTypeRef,
 ) -> bool {
@@ -285,8 +281,8 @@ pub(super) unsafe fn emit_merge(
 
         // A `MERGE` reads no row.
         let access = RowAccess::Columns { bases: Vec::new(), i: ir.const_i64(0) };
-        let context = RowContext::of(ir, query, access, &errors, LLVMGetParam(function, 2));
-        let types = field_types(ir, slots, query.types);
+        let context = RowContext::of(ir, source, access, &errors, LLVMGetParam(function, 2));
+        let types = field_types(ir, slots, source.fields);
         let fields = |state| -> Vec<(LLVMValueRef, LLVMTypeRef)> {
             let fields = types.iter().enumerate();
             fields.map(|(f, &ty)| (ir.struct_field(state_type, state, f), ty)).collect()

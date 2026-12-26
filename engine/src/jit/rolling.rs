@@ -22,7 +22,7 @@ use super::ir::Ir;
 use super::layout::{self, Field};
 use super::orc::Jit;
 use super::query::{MERGE_SYMBOL, MergeFn, emit_pointer_at};
-use super::{Query, Rolled, Slot};
+use super::{Output, Query, Rolled, Slot, Source};
 use crate::error::EvaluationError;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::core::{
@@ -93,9 +93,14 @@ pub struct Split<'a> {
 }
 
 impl RollingQuery {
-    /// Loads `query`, whose output is `Output::Rolling`.
-    pub(super) fn new(query: &Query) -> Result<Self, String> {
-        let (jit, layouts) = Jit::load(query)?;
+    /// Compiles `values`, of `slots`, over the rows of `source` up to each one. They're columns, and
+    /// all kept: it has no filter. Each slot has a `MERGE`.
+    ///
+    /// # Errors
+    /// If LLVM fails.
+    pub fn compile(source: Source, slots: &[Slot], values: &[Rolled]) -> Result<Self, String> {
+        let output = Output::Rolling { slots, values };
+        let (jit, layouts) = Jit::load(&Query { source, output })?;
         // SAFETY: `emit` made each symbol a function of its type, and they live as long as the JIT.
         unsafe {
             Ok(RollingQuery {
@@ -228,7 +233,7 @@ type Fields = Vec<(LLVMValueRef, LLVMTypeRef)>;
 /// A function that goes over rows, as it's emitted.
 struct Rows<'a> {
     ir: &'a Ir,
-    query: &'a Query<'a>,
+    source: &'a Source<'a>,
     slots: &'a [Slot],
     state_type: LLVMTypeRef,
     function: LLVMValueRef,
@@ -271,21 +276,21 @@ struct Rows<'a> {
 /// ```
 pub(super) unsafe fn emit(
     ir: &Ir,
-    query: &Query,
+    source: &Source,
     slots: &[Slot],
     values: &[Rolled],
     state_type: LLVMTypeRef,
 ) {
     unsafe {
-        emit_add(ir, query, slots, state_type);
-        emit_suffixes(ir, query, slots, state_type);
-        emit_roll(ir, query, slots, values, state_type);
+        emit_add(ir, source, slots, state_type);
+        emit_suffixes(ir, source, slots, state_type);
+        emit_roll(ir, source, slots, values, state_type);
     }
 }
 
-unsafe fn emit_add(ir: &Ir, query: &Query, slots: &[Slot], state_type: LLVMTypeRef) {
+unsafe fn emit_add(ir: &Ir, source: &Source, slots: &[Slot], state_type: LLVMTypeRef) {
     unsafe {
-        let rows = Rows::start(ir, query, slots, state_type, ADD_SYMBOL, &[ir.pointer]);
+        let rows = Rows::start(ir, source, slots, state_type, ADD_SYMBOL, &[ir.pointer]);
         let (from, to, state) = (rows.parameter(1), rows.parameter(2), rows.parameter(3));
         let locals = rows.locals();
         rows.load(state, &locals);
@@ -302,10 +307,10 @@ unsafe fn emit_add(ir: &Ir, query: &Query, slots: &[Slot], state_type: LLVMTypeR
     }
 }
 
-unsafe fn emit_suffixes(ir: &Ir, query: &Query, slots: &[Slot], state_type: LLVMTypeRef) {
+unsafe fn emit_suffixes(ir: &Ir, source: &Source, slots: &[Slot], state_type: LLVMTypeRef) {
     unsafe {
         let parameters = [ir.pointer, ir.pointer];
-        let rows = Rows::start(ir, query, slots, state_type, SUFFIXES_SYMBOL, &parameters);
+        let rows = Rows::start(ir, source, slots, state_type, SUFFIXES_SYMBOL, &parameters);
         let (from, to) = (rows.parameter(1), rows.parameter(2));
         let (later, suffixes) = (rows.parameter(3), rows.parameter(4));
         // The address of the state after row `i`'s.
@@ -339,14 +344,14 @@ unsafe fn emit_suffixes(ir: &Ir, query: &Query, slots: &[Slot], state_type: LLVM
 
 unsafe fn emit_roll(
     ir: &Ir,
-    query: &Query,
+    source: &Source,
     slots: &[Slot],
     values: &[Rolled],
     state_type: LLVMTypeRef,
 ) {
     unsafe {
         let parameters = [ir.pointer, ir.i64, ir.pointer, ir.pointer, ir.pointer];
-        let rows = Rows::start(ir, query, slots, state_type, ROLL_SYMBOL, &parameters);
+        let rows = Rows::start(ir, source, slots, state_type, ROLL_SYMBOL, &parameters);
         let (from, to) = (rows.parameter(1), rows.parameter(2));
         let (starts, split) = (rows.parameter(3), rows.parameter(4));
         let (suffixes_end, state, out) = (rows.parameter(5), rows.parameter(6), rows.parameter(7));
@@ -418,7 +423,7 @@ impl<'a> Rows<'a> {
     /// of the types `parameters`, and the arena.
     unsafe fn start(
         ir: &'a Ir,
-        query: &'a Query<'a>,
+        source: &'a Source<'a>,
         slots: &'a [Slot],
         state_type: LLVMTypeRef,
         symbol: &CStr,
@@ -439,13 +444,13 @@ impl<'a> Rows<'a> {
             let arena = u32::try_from(types.len() - 1).expect("a function has few parameters");
             Rows {
                 ir,
-                query,
+                source,
                 slots,
                 state_type,
                 function,
                 exit,
                 at: ir.alloca(ir.i64, c"at"),
-                bases: (0..query.fields.len()).map(base).collect(),
+                bases: (0..source.fields.all.len()).map(base).collect(),
                 errors: Errors::new(ir),
                 arena: LLVMGetParam(function, arena),
             }
@@ -493,12 +498,12 @@ impl<'a> Rows<'a> {
     /// Row `i` of the columns.
     fn row(&self, i: LLVMValueRef) -> RowContext<'_> {
         let access = RowAccess::Columns { bases: self.bases.clone(), i };
-        RowContext::of(self.ir, self.query, access, &self.errors, self.arena)
+        RowContext::of(self.ir, self.source, access, &self.errors, self.arena)
     }
 
     /// The fields of the state at `address`.
     unsafe fn fields(&self, address: LLVMValueRef) -> Fields {
-        let types = unsafe { aggregate::field_types(self.ir, self.slots, self.query.types) };
+        let types = unsafe { aggregate::field_types(self.ir, self.slots, self.source.fields) };
         let fields = types.into_iter().enumerate();
         fields
             .map(|(f, ty)| (unsafe { self.ir.struct_field(self.state_type, address, f) }, ty))
@@ -507,7 +512,7 @@ impl<'a> Rows<'a> {
 
     /// Emits a local for each field of a state, which LLVM keeps in registers. For the entry block.
     unsafe fn locals(&self) -> Fields {
-        let types = unsafe { aggregate::field_types(self.ir, self.slots, self.query.types) };
+        let types = unsafe { aggregate::field_types(self.ir, self.slots, self.source.fields) };
         types.into_iter().map(|ty| (unsafe { self.ir.alloca(ty, c"") }, ty)).collect()
     }
 

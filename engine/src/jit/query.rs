@@ -1,4 +1,52 @@
-//! The loop a query compiles to.
+//! The loop a query compiles to. It goes over pointers to `struct row`, whose fields are the source's,
+//! so a batch can pick rows from wherever they sit, in any order. For rows, `out` is an array of
+//! `struct out`, one field per output value, then a flag for each that can be `NULL`:
+//!
+//! ```text
+//! u64 query(const struct row *const *rows, u64 len, struct out *restrict out, arena) {
+//!     u64 k = 0;
+//!     for (u64 i = 0; i < len; i++) {
+//!         if (!filter(rows[i]))
+//!             continue;
+//!         for each output value v, as output field j:
+//!             out[k].j = v(rows[i]);
+//!         k++;
+//!     }
+//!     return k;
+//! }
+//! ```
+//!
+//! If a value fails, it returns the errors instead (see `expr::passed`).
+//!
+//! For aggregates of all the rows, `out` is one struct of accumulators, which the loop works on in
+//! locals and stores back once:
+//!
+//! ```text
+//!     struct state acc = *out;
+//!     ... for each row that passes: update each field of acc ...
+//!     *out = acc;
+//! ```
+//!
+//! For groups, `out` is the groups, and the accumulators are those of the row's group, updated where
+//! they are:
+//!
+//! ```text
+//!     struct key key = { v(rows[i]) for each key value v, then a flag for each that can be NULL };
+//!     struct state *acc = group(out, &key);
+//!     ... update each field of *acc ...
+//! ```
+//!
+//! If the source's `input` is `None`, it's the same loop over a run of rows held as columns, where
+//! field `f` of row `i` is `f[i]`:
+//!
+//! ```text
+//! u64 query(const void *const *columns, u64 len, struct out *restrict out, arena) {
+//!     const u8 *deleted = columns[0];
+//!     const f_type *f = columns[1 + f's index];
+//!     ...
+//!         if (deleted[i] || !filter(row i))
+//!             continue;
+//! ```
 
 use super::aggregate;
 use super::arena::Arena;
@@ -6,12 +54,11 @@ use super::expr::{Emit, emit_store, value_types};
 use super::expr::{Emitted, Errors, RowAccess, RowContext};
 use super::groups;
 use super::ir::Ir;
-use super::layout::{self, Field, Layout};
+use super::layout::{self, Field, Layout, RowFields};
 use super::machine::TargetMachine;
 use super::machine::take_message;
 use super::rolling;
-use super::{Output, Query};
-use crate::jit::{Expr, Slot};
+use super::{Expr, Output, Query, Slot, Source};
 use crate::row::DataType;
 use llvm_sys::LLVMIntPredicate;
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
@@ -49,66 +96,13 @@ pub(super) struct Layouts {
     pub merges: bool,
 }
 
-/// Emits `query` into `module` as the function `QUERY_SYMBOL`, over pointers to `struct row`, whose
-/// fields are `query.fields`. Taking pointers lets a batch pick rows from wherever they sit, in any order.
-/// For rows, `out` is an array of `struct out`, one field per output value, then a flag for each that
-/// can be `NULL`:
-///
-/// ```text
-/// u64 query(const struct row *const *rows, u64 len, struct out *restrict out) {
-///     u64 k = 0;
-///     for (u64 i = 0; i < len; i++) {
-///         if (!filter(rows[i]))
-///             continue;
-///         for each output value v, as output field j:
-///             out[k].j = v(rows[i]);
-///         k++;
-///     }
-///     return k;
-/// }
-/// ```
-///
-/// If a value fails, it returns the errors instead (see `expr::passed`).
-///
-/// For aggregates, `out` is one struct of accumulators, which the loop works on in locals and
-/// stores back once:
-///
-/// ```text
-///     struct state acc = *out;
-///     ... for each row that passes: update each field of acc ...
-///     *out = acc;
-/// ```
-///
-/// For groups, `out` is the groups, and the accumulators are those of the row's group, updated
-/// where they are:
-///
-/// ```text
-///     struct key key = { v(rows[i]) for each key value v, then a flag for each that can be NULL };
-///     struct state *acc = group(out, &key);
-///     ... update each field of *acc ...
-/// ```
-///
-/// If `query.input` is `None`, it's instead the same loop over a run of rows held as columns, where
-/// field `f` of row `i` is `f[i]`:
-///
-/// ```text
-/// u64 query(const void *const *columns, u64 len, struct out *restrict out) {
-///     const u8 *deleted = columns[0];
-///     const f_type *f = columns[1 + f's index];
-///     ...
-///         if (deleted[i] || !filter(row i))
-///             continue;
-/// ```
-///
-/// For aggregates and groups, it also emits `MERGE_SYMBOL`, if each has a `MERGE`. For
-/// `Output::Rolling`, it emits that and the functions of `rolling` instead of the loop.
-///
-/// Gives `module` `machine`'s triple and data layout first, and optimises it for `machine` after.
-/// Returns where `module`'s data layout put what the loop writes.
+/// Emits `query` into `module`, optimised for `machine`: the loop as `QUERY_SYMBOL`, or for
+/// `Output::Rolling` the functions of `rolling`, and `MERGE_SYMBOL` if each aggregate has a `MERGE`.
+/// Returns where they put what they write.
 ///
 /// # Errors
-/// If `module` lays out `struct row` unlike `query.input`, the generator built invalid IR, or LLVM
-/// fails to optimise it.
+/// If `module` lays out `struct row` unlike `query.source.input`, the generator built invalid IR, or
+/// LLVM fails to optimise it.
 pub(super) unsafe fn build(
     machine: &TargetMachine,
     context: LLVMContextRef,
@@ -118,53 +112,66 @@ pub(super) unsafe fn build(
     unsafe {
         machine.configure(module);
         let ir = Ir::new(context, module);
-        let row = layout::struct_type(&ir, query.fields.iter().copied());
-        // The loop reads rows where `query.input` says they are.
-        if query.input.is_some_and(|input| Layout::of(module, row) != *input) {
+        let source = &query.source;
+        let row_type = layout::struct_type(&ir, source.fields.all.iter().copied());
+        // The loop reads rows where `source.input` says they are.
+        if source.input.is_some_and(|input| Layout::of(module, row_type) != *input) {
             return Err("the rows are laid out unlike the compiled query reads them".to_string());
         }
-        let (out, key) = match query.output {
-            Output::Rows(exprs) => (values_type(&ir, query, exprs), None),
-            Output::OneGroup(slots) | Output::Rolling { slots, .. } => {
-                (aggregate::state_type(&ir, slots, query.types), None)
+        let layouts = match query.output {
+            Output::Rows(values) => {
+                let out_type = values_type(&ir, source, values);
+                emit_loop(&ir, source, row_type, &Target::Rows { values, out_type });
+                Layouts { output: Layout::of(module, out_type), key: None, merges: false }
             }
-            Output::Groups { keys, slots } => (
-                aggregate::state_type(&ir, slots, query.types),
-                Some(values_type(&ir, query, keys)),
-            ),
-        };
-        match query.output {
-            Output::Rolling { slots, values } => rolling::emit(&ir, query, slots, values, out),
-            _ => emit_loop(&ir, query, row, out, key),
-        }
-        let merges = match query.output {
-            Output::Rows(_) => false,
-            Output::OneGroup(slots)
-            | Output::Groups { slots, .. }
-            | Output::Rolling { slots, .. } => aggregate::emit_merge(&ir, query, slots, out),
+            Output::Aggregates { keys, slots } => {
+                let state_type = aggregate::state_type(&ir, slots, source.fields);
+                let key_type = (!keys.is_empty()).then(|| values_type(&ir, source, keys));
+                let target = match key_type {
+                    None => Target::OneGroup { slots, state_type },
+                    Some(key_type) => Target::Groups { keys, key_type, slots, state_type },
+                };
+                emit_loop(&ir, source, row_type, &target);
+                Layouts {
+                    output: Layout::of(module, state_type),
+                    key: key_type.map(|key_type| Layout::of(module, key_type)),
+                    merges: aggregate::emit_merge(&ir, source, slots, state_type),
+                }
+            }
+            Output::Rolling { slots, values } => {
+                let state_type = aggregate::state_type(&ir, slots, source.fields);
+                rolling::emit(&ir, source, slots, values, state_type);
+                Layouts {
+                    output: Layout::of(module, state_type),
+                    key: None,
+                    merges: aggregate::emit_merge(&ir, source, slots, state_type),
+                }
+            }
         };
         verify(module)?;
         machine.optimise(module)?;
-        let (output, key) = (Layout::of(module, out), key.map(|key| Layout::of(module, key)));
-        Ok(Layouts { output, key, merges })
+        Ok(layouts)
     }
 }
 
-/// Emits `query`'s loop, as the function `QUERY_SYMBOL`, over rows of `row`, writing `out`s; for
-/// groups, it hands `group` a `key`.
-unsafe fn emit_loop(
-    ir: &Ir,
-    query: &Query,
-    row_type: LLVMTypeRef,
-    out_type: LLVMTypeRef,
-    key_type: Option<LLVMTypeRef>,
-) {
+/// What the loop does with the rows that pass, and the structs it writes.
+enum Target<'a> {
+    /// Writes `values` out, as a row each.
+    Rows { values: &'a [Expr], out_type: LLVMTypeRef },
+    /// Updates the one state there is.
+    OneGroup { slots: &'a [Slot], state_type: LLVMTypeRef },
+    /// Updates the state of the row's group, which `group` finds by its key.
+    Groups { keys: &'a [Expr], key_type: LLVMTypeRef, slots: &'a [Slot], state_type: LLVMTypeRef },
+}
+
+/// Emits the loop over `source`'s rows, of `row_type`, as the function `QUERY_SYMBOL`.
+unsafe fn emit_loop(ir: &Ir, source: &Source, row_type: LLVMTypeRef, target: &Target) {
     unsafe {
         let function_type = ir.function_type(ir.i64, &[ir.pointer, ir.i64, ir.pointer, ir.pointer]);
         let function = LLVMAddFunction(ir.module, QUERY_SYMBOL.as_ptr(), function_type);
         // `out` never overlaps the input, so mark it `noalias`: LLVM then doesn't load values again
         // after a store to it. Not for groups, whose accumulators come from `group`.
-        if !matches!(query.output, Output::Groups { .. }) {
+        if !matches!(target, Target::Groups { .. }) {
             ir.add_attribute(function, 3, c"noalias");
         }
         ir.add_attribute(function, 4, c"noalias");
@@ -180,16 +187,19 @@ unsafe fn emit_loop(
         // entry: copy the accumulators into locals, which LLVM keeps in registers, and find the
         // columns; then skip the loop for an empty batch.
         LLVMPositionBuilderAtEnd(ir.builder, entry);
-        let locals = match query.output {
-            Output::OneGroup(slots) => emit_locals(ir, slots, query.types, out_type, out),
-            _ => Vec::new(),
-        };
-        let key = key_type.map(|key_type| ir.alloca(key_type, c"key"));
+        let (mut locals, mut key) = (Vec::new(), None);
+        match target {
+            Target::Rows { .. } => {}
+            Target::OneGroup { slots, state_type } => {
+                locals = emit_locals(ir, slots, source.fields, *state_type, out);
+            }
+            Target::Groups { key_type, .. } => key = Some(ir.alloca(*key_type, c"key")),
+        }
         // The filter also runs on deleted rows, whose errors don't count, so it has its own.
         let (errors, filter_errors) = (Errors::new(ir), Errors::new(ir));
-        let columns = query.input.is_none().then(|| {
+        let columns = source.input.is_none().then(|| {
             let pointer = |n: usize| emit_pointer_at(ir, pointers, ir.const_i64(n as u64));
-            (pointer(0), (0..query.fields.len()).map(|f| pointer(1 + f)).collect::<Vec<_>>())
+            (pointer(0), (0..source.fields.all.len()).map(|f| pointer(1 + f)).collect::<Vec<_>>())
         });
         let is_empty = ir.icmp(LLVMIntPredicate::LLVMIntEQ, len, ir.const_i64(0));
         LLVMBuildCondBr(ir.builder, is_empty, exit, body);
@@ -199,8 +209,8 @@ unsafe fn emit_loop(
         let i = LLVMBuildPhi(ir.builder, ir.i64, c"i".as_ptr());
         let k = LLVMBuildPhi(ir.builder, ir.i64, c"k".as_ptr());
         let (access, is_deleted) = emit_row(ir, row_type, pointers, columns, i);
-        let row = RowContext::of(ir, query, access, &errors, arena);
-        let selected = match query.filter {
+        let row = RowContext::of(ir, source, access, &errors, arena);
+        let selected = match source.filter {
             None => ir.const_int(ir.i1, 1),
             // Only a row it's true of, not `NULL`.
             Some(filter) => {
@@ -225,19 +235,18 @@ unsafe fn emit_loop(
         // pass: copy the projected fields to `out[k]`, or update the accumulators: the locals, or
         // those of the row's group.
         LLVMPositionBuilderAtEnd(ir.builder, pass);
-        match query.output {
-            Output::Rows(exprs) => {
-                let flags = query.output_flags(exprs);
-                emit_store(&row, exprs, &flags, |f| ir.field(out_type, out, k, f));
+        match target {
+            Target::Rows { values, out_type } => {
+                let flags = source.output_flags(values);
+                emit_store(&row, values, &flags, |f| ir.field(*out_type, out, k, f));
             }
-            Output::OneGroup(slots) => aggregate::emit_update(&row, slots, &locals),
-            Output::Groups { keys, slots } => {
-                let (key_type, key) = (key_type.expect("a key type"), key.expect("a key"));
-                let flags = query.output_flags(keys);
-                emit_store(&row, keys, &flags, |f| ir.struct_field(key_type, key, f));
-                groups::emit_update(&row, out, key, out_type, slots);
+            Target::OneGroup { slots, .. } => aggregate::emit_update(&row, slots, &locals),
+            Target::Groups { keys, key_type, slots, state_type } => {
+                let key = key.expect("the entry block has one for groups");
+                let flags = source.output_flags(keys);
+                emit_store(&row, keys, &flags, |f| ir.struct_field(*key_type, key, f));
+                groups::emit_update(&row, out, key, *state_type, slots);
             }
-            Output::Rolling { .. } => unreachable!("it has functions of its own"),
         }
         // Updating aggregates branches, so the row may pass from a later block than `pass`.
         let passed_from = LLVMGetInsertBlock(ir.builder);
@@ -258,23 +267,25 @@ unsafe fn emit_loop(
         LLVMPositionBuilderAtEnd(ir.builder, exit);
         let passed = LLVMBuildPhi(ir.builder, ir.i64, c"".as_ptr());
         add_incoming(passed, [(ir.const_i64(0), entry), (k_next, next)]);
-        for (j, &(local, ty)) in locals.iter().enumerate() {
-            ir.store(ir.load_local(ty, local), ir.struct_field(out_type, out, j));
+        if let Target::OneGroup { state_type, .. } = target {
+            for (j, &(local, ty)) in locals.iter().enumerate() {
+                ir.store(ir.load_local(ty, local), ir.struct_field(*state_type, out, j));
+            }
         }
         LLVMBuildRet(ir.builder, errors.result(ir, passed));
     }
 }
 
-/// Emits a local for each field of `slots`' state, over columns of `column_types`, holding its
+/// Emits a local for each field of `slots`' state, over rows of `columns`, holding its
 /// field of the struct of `state_type` at `out`, and its type. For the entry block.
 unsafe fn emit_locals(
     ir: &Ir,
     slots: &[Slot],
-    column_types: &[DataType],
+    columns: &RowFields,
     state_type: LLVMTypeRef,
     out: LLVMValueRef,
 ) -> Vec<(LLVMValueRef, LLVMTypeRef)> {
-    let types = unsafe { aggregate::field_types(ir, slots, column_types) };
+    let types = unsafe { aggregate::field_types(ir, slots, columns) };
     let locals = types.into_iter().enumerate().map(|(j, ty)| unsafe {
         let local = ir.alloca(ty, c"");
         ir.store_local(ir.load(ty, ir.struct_field(state_type, out, j)), local);
@@ -335,10 +346,10 @@ unsafe fn add_incoming(phi: LLVMValueRef, incoming: [(LLVMValueRef, LLVMBasicBlo
     unsafe { LLVMAddIncoming(phi, values.as_mut_ptr(), blocks.as_mut_ptr(), 2) };
 }
 
-/// The struct `query` writes `exprs` in: a field for each value, then a flag for each that can be
-/// `NULL`.
-unsafe fn values_type(ir: &Ir, query: &Query, exprs: &[Expr]) -> LLVMTypeRef {
-    let flags = query.output_flags(exprs).into_iter().flatten().map(|_| DataType::Bool);
-    let types = value_types(exprs, query.types).into_iter().chain(flags);
+/// The struct `values`, of `source`'s rows, are written in: a field for each, then a flag for each
+/// that can be `NULL`.
+unsafe fn values_type(ir: &Ir, source: &Source, values: &[Expr]) -> LLVMTypeRef {
+    let flags = source.output_flags(values).into_iter().flatten().map(|_| DataType::Bool);
+    let types = value_types(values, source.fields).into_iter().chain(flags);
     unsafe { layout::struct_type(ir, types.map(Field::of)) }
 }

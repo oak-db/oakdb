@@ -119,7 +119,7 @@ impl Compiled {
         let compiled = Compiled {
             function,
             merge,
-            columnar: query.input.is_none(),
+            columnar: query.source.input.is_none(),
             output: layouts.output,
             _jit: jit,
         };

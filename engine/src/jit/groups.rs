@@ -14,11 +14,11 @@
 
 use super::aggregate::{self, Accumulator};
 use super::arena::Arena;
-use super::expr::RowContext;
+use super::expr::{RowContext, value_types};
 use super::layout::{self, Field, Layout};
 use super::orc::{Batch, Compiled};
 use crate::error::EvaluationError;
-use crate::jit::Slot;
+use crate::jit::{Expr, Output, Query, Slot, Source};
 use crate::row::{self, DataType, Value};
 use llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 use std::slice;
@@ -43,15 +43,21 @@ pub(super) struct Key {
 }
 
 impl AggregateQuery {
-    /// The query `compiled` groups rows by `key` and keeps `slots` for each group, over columns of `column_types`.
-    pub(super) fn new(
-        compiled: Compiled,
-        key: Option<Key>,
-        slots: &[Slot],
-        column_types: &[DataType],
-    ) -> Self {
-        let accumulators = aggregate::accumulators(slots, column_types);
-        AggregateQuery { compiled, accumulators, key }
+    /// Compiles the aggregation of `source`'s rows into `slots`: of each group of rows for which
+    /// `keys` come to the same, or of all of them if there are no keys.
+    ///
+    /// # Errors
+    /// If LLVM fails.
+    pub fn compile(source: Source, keys: &[Expr], slots: &[Slot]) -> Result<Self, String> {
+        let output = Output::Aggregates { keys, slots };
+        let (compiled, key_layout) = Compiled::new(&Query { source, output })?;
+        let key = key_layout.map(|layout| Key {
+            types: value_types(keys, source.fields),
+            null_flags: source.output_flags(keys),
+            layout,
+        });
+        let accumulators = aggregate::accumulators(slots, source.fields);
+        Ok(AggregateQuery { compiled, accumulators, key })
     }
 
     /// Whether what it aggregates can be merged: each of its aggregates has a `MERGE`.
@@ -375,7 +381,7 @@ pub(super) unsafe fn emit_update(
         let group = group as unsafe extern "C" fn(*mut Groups, *const u8) -> *mut u8;
         let state =
             ir.call_native(group as usize, ir.pointer, &[ir.pointer, ir.pointer], &[groups, key]);
-        let types = aggregate::field_types(ir, slots, row.column_types);
+        let types = aggregate::field_types(ir, slots, row.fields);
         let fields: Vec<(LLVMValueRef, LLVMTypeRef)> = types
             .into_iter()
             .enumerate()

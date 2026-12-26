@@ -2,10 +2,10 @@
 
 use super::arena::{self, Arena};
 use super::ir::Ir;
-use super::layout::{self, Field};
+use super::layout::{self, RowFields};
 use crate::error::EvaluationError;
 use crate::functions::{self, Bodies};
-use crate::jit::{Expr, Input, Query};
+use crate::jit::{Expr, Input, Source};
 use crate::row::{DataType, INLINE_LEN, Value};
 use language::functions::{Functions, Signature};
 use language::typed::call_can_be_null;
@@ -21,11 +21,7 @@ use std::ffi::CString;
 /// The row the loop is on, and what emitting its values needs.
 pub(crate) struct RowContext<'a> {
     pub ir: &'a Ir,
-    pub column_types: &'a [DataType],
-    /// How each of a row's fields holds its value (see `layout::fields`).
-    pub fields: &'a [Field],
-    /// Which field is each column's flag (see `layout::null_flags`).
-    pub null_flags: &'a [Option<usize>],
+    pub fields: &'a RowFields,
     pub access: RowAccess,
     /// Where computing the row's values raises its errors.
     pub errors: &'a Errors,
@@ -51,25 +47,23 @@ pub(crate) enum RowAccess {
 }
 
 impl<'a> RowContext<'a> {
-    /// The row at `access` of `query`'s, with no slots or parameters.
+    /// The row at `access` of `source`'s, with no slots or parameters.
     pub(super) fn of(
         ir: &'a Ir,
-        query: &'a Query<'a>,
+        source: &Source<'a>,
         access: RowAccess,
         errors: &'a Errors,
         arena: LLVMValueRef,
     ) -> Self {
         RowContext {
             ir,
-            column_types: query.types,
-            fields: query.fields,
-            null_flags: query.null_flags,
+            fields: source.fields,
             access,
             errors,
             slots: &[],
             parameters: &[],
-            bodies: query.bodies,
-            functions: query.functions,
+            bodies: source.bodies,
+            functions: source.functions,
             arena,
         }
     }
@@ -80,7 +74,7 @@ impl<'a> RowContext<'a> {
             match &self.access {
                 RowAccess::Struct { row_type, row } => self.ir.struct_field(*row_type, *row, f),
                 RowAccess::Columns { bases, i } => {
-                    self.ir.gep(layout::field_type(self.ir, self.fields[f]), bases[f], *i)
+                    self.ir.gep(layout::field_type(self.ir, self.fields.all[f]), bases[f], *i)
                 }
             }
         }
@@ -89,13 +83,16 @@ impl<'a> RowContext<'a> {
     /// Emits the load of field `f`. Not for an inline `TEXT` or `BLOB`, which is read in place
     /// through `address`.
     pub unsafe fn load(&self, f: usize) -> LLVMValueRef {
-        debug_assert!(!self.fields[f].is_inline_bytes(), "an inline TEXT or BLOB is read in place");
-        unsafe { self.ir.load(layout::field_type(self.ir, self.fields[f]), self.address(f)) }
+        debug_assert!(
+            !self.fields.all[f].is_inline_bytes(),
+            "an inline TEXT or BLOB is read in place"
+        );
+        unsafe { self.ir.load(layout::field_type(self.ir, self.fields.all[f]), self.address(f)) }
     }
 
     /// Emits whether column `c` is `NULL`, an `i1`; `None` if it isn't nullable.
     unsafe fn emit_null(&self, c: usize) -> Option<LLVMValueRef> {
-        let flag = self.null_flags[c]?;
+        let flag = self.fields.null_flags[c]?;
         Some(unsafe { self.ir.is_true(self.load(flag)) })
     }
 }
@@ -153,7 +150,7 @@ impl Emit for Expr {
         unsafe {
             Emitted::present(match self {
                 Expr::Input(Input::Column(c)) => {
-                    let value = if row.fields[*c].is_inline_bytes() {
+                    let value = if row.fields.all[*c].is_inline_bytes() {
                         // It starts with its length, a `u32` (see `row::INLINE_LEN`).
                         let len = ir.load(ir.i32, row.address(*c));
                         let at = ir.const_i64(INLINE_LEN as u64);
@@ -353,35 +350,34 @@ unsafe fn emit_call(
     }
 }
 
-/// The type of each of `exprs`.
-pub(super) fn value_types(exprs: &[Expr], column_types: &[DataType]) -> Vec<DataType> {
-    exprs.iter().map(|expr| column_type(expr, column_types)).collect()
+/// The type of each of `values`, of a row of `fields`.
+pub(super) fn value_types(values: &[Expr], fields: &RowFields) -> Vec<DataType> {
+    values.iter().map(|value| value_type(value, fields)).collect()
 }
 
-/// The type of `expr`, a row's value, of columns of `types`.
+/// The type of `value`, of a row of `fields`.
 #[must_use]
-pub fn column_type(expr: &Expr, types: &[DataType]) -> DataType {
-    match expr {
+pub fn value_type(value: &Expr, fields: &RowFields) -> DataType {
+    match value {
         Expr::Constant(value) => value.data_type(),
         Expr::Null(data_type) => *data_type,
         Expr::Call { signature, .. } => signature.result,
-        Expr::Input(Input::Column(c)) => types[*c],
+        Expr::Input(Input::Column(c)) => fields.data_type(*c),
         Expr::Input(_) => unreachable!("only a row's value is typed by its columns"),
     }
 }
 
-/// Marks in `read` the fields `expr` is computed from: its columns', and their flags, as
-/// `null_flags` says.
-pub(super) fn mark_fields(expr: &Expr, null_flags: &[Option<usize>], read: &mut [bool]) {
+/// Marks in `read` which of `fields` `expr` is computed from: its columns', and their flags.
+pub(super) fn mark_fields(expr: &Expr, fields: &RowFields, read: &mut [bool]) {
     match expr {
         Expr::Call { arguments, .. } => {
             for argument in arguments {
-                mark_fields(argument, null_flags, read);
+                mark_fields(argument, fields, read);
             }
         }
         Expr::Input(Input::Column(c)) => {
             read[*c] = true;
-            if let Some(flag) = null_flags[*c] {
+            if let Some(flag) = fields.null_flags[*c] {
                 read[flag] = true;
             }
         }

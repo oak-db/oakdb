@@ -210,7 +210,7 @@ unsafe fn emit_inline_order(
         Value::Blob(blob) => blob,
         _ => return None,
     };
-    let field = row.fields[*c];
+    let field = row.fields.all[*c];
     let Place::Inline(width) = field.place else { return None };
     if !field.is_inline_bytes() || constant.len() > width - INLINE_LEN {
         return None;
