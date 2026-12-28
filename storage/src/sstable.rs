@@ -1,7 +1,8 @@
 //! An sstable: a file with some of a table's rows, in key order.
 //!
-//! The file is split into sections. Each is encoded, compressed and checked apart from the others,
-//! so they can be written and read in parallel, and a query only reads the ones it needs:
+//! The file is its sections, one after the other. Each is encoded, compressed and checked apart
+//! from the others, so they can be written and read in parallel, and a query only reads the ones
+//! it needs:
 //!
 //! - A `TABULAR` table's file has a single section, with whole rows (see `rows`).
 //! - A `COLUMNAR` one's has a section for each column, one for the flags of each nullable column,
@@ -19,7 +20,7 @@ mod packers;
 mod rows;
 mod transforms;
 
-pub use columns::in_memory as columns_in_memory;
+pub use columns::{Columns, in_memory as columns_in_memory};
 pub use decoded::Decoded;
 pub use rows::{Rows, in_memory as rows_in_memory};
 
@@ -40,9 +41,9 @@ pub enum Format {
 }
 
 // The formats' numbers in the manifest. A new version of a format takes a new number, and none is
-// used again: 0 and 1 were the first versions.
+// used again: 0, 1 and 3 were earlier versions.
 const ROWS: u32 = 2;
-const COLUMNS: u32 = 3;
+const COLUMNS: u32 = 4;
 
 impl Format {
     /// The one for new sstables of a table with `storage`.
@@ -167,13 +168,18 @@ impl Section {
     }
 }
 
-/// The file of an sstable of `rows` rows, made of the bytes of its `sections`, in order.
+/// The file of an sstable, made of the bytes of its `sections`, in order.
 #[must_use]
-pub fn assemble(format: Format, rows: usize, sections: Vec<Vec<u8>>) -> Vec<u8> {
-    match format {
-        Format::Rows => rows::file(sections),
-        Format::Columns => columns::file(rows, &sections),
+pub fn assemble(sections: Vec<Vec<u8>>) -> Vec<u8> {
+    let len: usize = sections.iter().map(Vec::len).sum();
+    let mut sections = sections.into_iter();
+    // The others go after the first, so a file with a single section isn't copied.
+    let mut file = sections.next().unwrap_or_default();
+    file.reserve_exact(len - file.len());
+    for section in sections {
+        file.extend_from_slice(&section);
     }
+    file
 }
 
 /// A section to read from an sstable's file.
@@ -190,10 +196,7 @@ pub struct StoredSection {
 /// of a table of `schema`. They're returned in the file's order.
 #[must_use]
 pub fn locate(entry: &SSTableEntry, schema: &TableSchema, wanted: &[usize]) -> Vec<StoredSection> {
-    let mut start = match entry.format {
-        Format::Rows => 0,
-        Format::Columns => columns::header_len(entry.sections.len()) as u64,
-    };
+    let mut start = 0;
     let formats = entry.format.sections(schema, &entry.codecs);
     let mut located = Vec::with_capacity(wanted.len());
     for (i, (&section, format)) in entry.sections.iter().zip(formats).enumerate() {

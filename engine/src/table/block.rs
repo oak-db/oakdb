@@ -125,9 +125,9 @@ impl Block {
         let len = entries.len();
         let data = match schema.storage() {
             Storage::Columnar => {
-                let (sections, deleted) = sstable::columns_in_memory(&entries, schema);
-                let sections = sections.into_iter().map(|section| Some(Bytes::Own(section)));
-                Data::Columns { sections: sections.collect(), deleted: Bytes::Own(deleted) }
+                let columns = sstable::columns_in_memory(&entries, schema);
+                let sections = columns.fields.into_iter().map(|field| Some(Bytes::Own(field)));
+                Data::Columns { sections: sections.collect(), deleted: Bytes::Own(columns.deleted) }
             }
             Storage::Tabular => {
                 let bytes = sstable::rows_in_memory(&entries, layout, schema);

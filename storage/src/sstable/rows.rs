@@ -171,9 +171,3 @@ pub(super) fn decode(
     let deleted_at = HEADER_LEN + rows_len;
     Decoded::new(bytes, HEADER_LEN..deleted_at, layout, columns, deleted_at + rows)
 }
-
-/// The file of an sstable: its only section.
-pub(super) fn file(sections: Vec<Vec<u8>>) -> Vec<u8> {
-    let [file] = sections.try_into().expect("a row sstable has a single section");
-    file
-}
