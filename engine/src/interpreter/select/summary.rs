@@ -3,18 +3,16 @@
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
 use crate::interpreter::eval::{self, Inputs};
+use crate::interpreter::group::GroupValue;
 use crate::interpreter::order::Sorter;
 use crate::interpreter::output::Batches;
-use crate::jit;
 use language::value::Value;
 
 /// How to compute a result row from a group's keys and aggregates. Computed by `eval`, not
 /// compiled: there are few rows, and an aggregate of no rows is `NULL`.
 pub(super) struct Summary {
     /// The result's values, then what it's sorted by.
-    pub values: Vec<jit::Expr>,
-    /// For each of `values`, the conditions it's `NULL` unless each holds.
-    pub conditions: Vec<Vec<jit::Expr>>,
+    pub values: Vec<GroupValue>,
     /// How many of `values` the result shows.
     pub visible: usize,
     /// How many keys a group has, before its slots' values.
@@ -34,7 +32,7 @@ impl Summary {
         let (keys, slots) = group.split_at(self.keys);
         let inputs = Inputs { keys, slots, parameters: &[] };
         let mut row = Vec::with_capacity(self.values.len());
-        for (value, conditions) in self.values.iter().zip(&self.conditions) {
+        for GroupValue { value, conditions } in &self.values {
             let mut holds = true;
             for condition in conditions {
                 holds = eval::evaluate(condition, inputs, bodies)? == Some(Value::Bool(true));

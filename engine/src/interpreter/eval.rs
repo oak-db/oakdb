@@ -1,7 +1,7 @@
 //! Computes values outside compiled code: group rows, the constants of an `INSERT`, a `DELETE` or a
 //! `LIMIT`, and the constant parts of a query (see `fold`).
 
-use super::group;
+use super::row;
 use crate::error::EvaluationError;
 use crate::error::ExecuteError;
 use crate::functions::{self, Bodies};
@@ -63,12 +63,27 @@ pub(super) fn constant(
         .map_err(|e| ExecuteError::evaluation(e, format!("{written}: {e}")))
 }
 
+/// `expr`, written as `written`, ready to compile or evaluate: its constant parts are computed (see
+/// `fold`), so `price * (1 + 2)` is `price * 3`. Adds the bodies of the `functions` it calls.
+///
+/// # Errors
+/// If computing a constant part fails, naming `written`, or one of a body, naming its function.
+pub(super) fn prepare(
+    expr: &Expr,
+    written: &str,
+    functions: &Functions,
+    bodies: &mut Bodies,
+) -> Result<Expr, ExecuteError> {
+    add_bodies(expr, functions, bodies)?;
+    fold(expr, written, bodies)
+}
+
 /// Replaces each constant part of `expr`, written as `written`, with its value, computed once per
 /// statement. So `now()` is the same on every row, and compiled code never computes it.
 ///
 /// # Errors
 /// If computing one fails, naming `written`.
-pub(super) fn fold(expr: &Expr, written: &str, bodies: &Bodies) -> Result<Expr, ExecuteError> {
+fn fold(expr: &Expr, written: &str, bodies: &Bodies) -> Result<Expr, ExecuteError> {
     Ok(match expr {
         Expr::Constant(_) | Expr::Null(_) | Expr::Input(_) => expr.clone(),
         Expr::Call { signature, .. } if expr.is_constant() => {
@@ -108,11 +123,7 @@ pub(super) fn bodies<'e>(
 ///
 /// # Errors
 /// As `bodies`.
-pub(super) fn add_bodies(
-    expr: &Expr,
-    functions: &Functions,
-    bodies: &mut Bodies,
-) -> Result<(), ExecuteError> {
+fn add_bodies(expr: &Expr, functions: &Functions, bodies: &mut Bodies) -> Result<(), ExecuteError> {
     match expr {
         Expr::Constant(_) | Expr::Null(_) | Expr::Input(_) => {}
         Expr::Call { function, arguments, signature } => {
@@ -123,7 +134,7 @@ pub(super) fn add_bodies(
                 functions.version(function, signature)
                 && bodies.get(function, signature).is_none()
             {
-                let body = group::row(body);
+                let body = row::expr(body);
                 add_bodies(&body, functions, bodies)?;
                 let folded = fold(&body, function, bodies)?;
                 bodies.add(function, signature, folded);
@@ -131,15 +142,6 @@ pub(super) fn add_bodies(
         }
     }
     Ok(())
-}
-
-/// Each of `exprs`, folded (see `fold`).
-pub(super) fn fold_all(
-    exprs: &[Expr],
-    written: &str,
-    bodies: &Bodies,
-) -> Result<Vec<Expr>, ExecuteError> {
-    exprs.iter().map(|expr| fold(expr, written, bodies)).collect()
 }
 
 /// The number of rows `rows`, a `U64` constant, written as `written`, comes to. `what` it's of, for

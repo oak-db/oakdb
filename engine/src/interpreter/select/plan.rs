@@ -3,13 +3,14 @@
 use super::summary::Summary;
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
+use crate::interpreter::group::{Group, GroupBuilder};
 use crate::interpreter::tables::Tables;
 use crate::interpreter::window::{Gather, GatherBuilder};
-use crate::interpreter::{eval, group, output, parts, ranges};
+use crate::interpreter::{eval, output, parts, ranges, row};
 use crate::jit::{self, AggregateQuery, RowQuery, Slot};
 use crate::table::{ColumnRange, Ranges};
 use language::functions::Functions;
-use language::typed;
+use language::typed::{self, ValueInput};
 use language::types::DataType;
 use std::sync::Arc;
 use storage::row::{Layout, RowFields};
@@ -61,68 +62,41 @@ impl Plan {
         select: &typed::Select,
         functions: &Functions,
     ) -> Result<Self, ExecuteError> {
-        // The result's values, then what it's sorted by, each with what its name is in an error.
-        let written = select.items.iter().map(|item| (&item.value, item.name.as_str()));
-        let written = written.chain(select.order_by.iter().map(|order| (&order.value, "ORDER BY")));
-        let grouped = select.group_by.is_some();
         let fields = tables.fields();
-        // A call with an `OVER` can always be `NULL`.
-        let nullable = (0..fields.columns().len())
-            .map(|c| fields.is_nullable(c))
-            .chain(select.windows.iter().map(|_| true));
-        let mut slots = group::Slots::new(functions, nullable.collect());
-        let mut planned = Vec::with_capacity(select.items.len() + select.order_by.len());
-        for (value, name) in written {
-            let (value, conditions) =
-                if grouped { slots.place(value) } else { (group::row(value), Vec::new()) };
-            planned.push((value, conditions, name));
-        }
-        let keys: Vec<jit::Expr> = select.group_by.iter().flatten().map(group::row).collect();
-        let filter = select.filter.as_ref().map(group::row);
-        let count = |count: &typed::WrittenExpr| (group::row(&count.expr), count.written.clone());
-        let limit = select.limit.as_ref().map(count);
-
-        let slots = slots.all;
-        let read =
-            planned.iter().flat_map(|(value, conditions, _)| [value].into_iter().chain(conditions));
-        let read = read
-            .chain(&keys)
-            .chain(&filter)
-            .chain(slots.iter().flat_map(group::slot_values))
-            .chain(limit.iter().map(|(count, _)| count));
-        let bodies = eval::bodies(functions, read)?;
-
-        let mut values = Vec::with_capacity(planned.len());
-        let mut conditions = Vec::with_capacity(planned.len());
-        for (value, of, name) in &planned {
-            values.push(eval::fold(value, name, &bodies)?);
-            conditions.push(eval::fold_all(of, name, &bodies)?);
-        }
-        let columns: Vec<_> =
-            select.items.iter().map(|item| output::column(&item.name, item.column_type)).collect();
-
-        let filter =
-            filter.as_ref().map(|filter| eval::fold(filter, "WHERE", &bodies)).transpose()?;
+        let mut bodies = Bodies::default();
+        let filter = match &select.filter {
+            Some(filter) => {
+                Some(eval::prepare(&row::expr(filter), "WHERE", functions, &mut bodies)?)
+            }
+            None => None,
+        };
         let types: Vec<DataType> = fields.columns().iter().map(|field| field.data_type()).collect();
         let ranges = ranges::extract(filter.as_ref(), tables.key(), &types);
+
+        let visible = select.items.len();
         let mut descending: Vec<bool> =
             select.order_by.iter().map(|order| order.descending).collect();
-        if !grouped && in_key_order(&values[columns.len()..], &descending, tables.key(), &ranges) {
-            values.truncate(columns.len());
-            descending.clear();
-        }
-
-        let output = if grouped {
-            let slots = slots.iter().map(|slot| group::fold_slot(slot, &bodies));
-            let slots = slots.collect::<Result<_, _>>()?;
-            let keys = eval::fold_all(&keys, "GROUP BY", &bodies)?;
-            let summary = Summary { values, conditions, visible: columns.len(), keys: keys.len() };
-            Output::Aggregates { keys, slots, summary }
+        let output = if let Some(group_by) = &select.group_by {
+            // A call with an `OVER` can always be `NULL`.
+            let nullable = (0..fields.columns().len())
+                .map(|c| fields.is_nullable(c))
+                .chain(select.windows.iter().map(|_| true));
+            plan_groups(select, group_by, nullable.collect(), functions, &mut bodies)?
         } else {
+            let mut values = plan_rows(select, functions, &mut bodies)?;
+            if in_key_order(&values[visible..], &descending, tables.key(), &ranges) {
+                values.truncate(visible);
+                descending.clear();
+            }
             Output::Rows(values)
         };
-        let limit = match &limit {
-            Some((rows, written)) => eval::row_count(rows, written, "a LIMIT", &bodies)?,
+        let columns =
+            select.items.iter().map(|item| output::column(&item.name, item.column_type)).collect();
+        let limit = match &select.limit {
+            Some(typed::WrittenExpr { expr, written }) => {
+                let rows = eval::prepare(&row::expr(expr), written, functions, &mut bodies)?;
+                eval::row_count(&rows, written, "a LIMIT", &bodies)?
+            }
             None => usize::MAX,
         };
         // Clients ask for no rows to learn a table's columns, which shouldn't read any sstable.
@@ -200,6 +174,51 @@ impl Plan {
             }
         })
     }
+}
+
+/// The values `select`'s query computes: the result's, then what it's sorted by, each with its name
+/// in an error.
+fn written_values(
+    select: &typed::Select,
+) -> impl Iterator<Item = (&typed::Expr<ValueInput>, &str)> {
+    let items = select.items.iter().map(|item| (&item.value, item.name.as_str()));
+    items.chain(select.order_by.iter().map(|order| (&order.value, "ORDER BY")))
+}
+
+/// The values of each row of `select`, which doesn't group them. Adds the bodies they call.
+fn plan_rows(
+    select: &typed::Select,
+    functions: &Functions,
+    bodies: &mut Bodies,
+) -> Result<Vec<jit::Expr>, ExecuteError> {
+    let mut values = Vec::with_capacity(select.items.len() + select.order_by.len());
+    for (value, name) in written_values(select) {
+        values.push(eval::prepare(&row::expr(value), name, functions, bodies)?);
+    }
+    Ok(values)
+}
+
+/// What `select` outputs for each group of rows with the same `group_by`. Adds the bodies it calls.
+///
+/// - `nullable`: whether each column of a row can be `NULL`.
+fn plan_groups(
+    select: &typed::Select,
+    group_by: &[typed::Expr<ValueInput>],
+    nullable: Vec<bool>,
+    functions: &Functions,
+    bodies: &mut Bodies,
+) -> Result<Output, ExecuteError> {
+    let mut keys = Vec::with_capacity(group_by.len());
+    for key in group_by {
+        keys.push(eval::prepare(&row::expr(key), "GROUP BY", functions, bodies)?);
+    }
+    let mut group = GroupBuilder::new(functions, nullable, bodies);
+    for (value, name) in written_values(select) {
+        group.add(value, name)?;
+    }
+    let Group { slots, values } = group.finish()?;
+    let summary = Summary { values, visible: select.items.len(), keys: keys.len() };
+    Ok(Output::Aggregates { keys, slots, summary })
 }
 
 /// Whether rows in the order of their key columns, `key`, are already sorted by `values`, each
