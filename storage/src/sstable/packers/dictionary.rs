@@ -5,6 +5,8 @@
 //! [each item]                             -- in the order they first appear
 //! [each row's code: u8, u16 or u32]       -- the smallest that fits every code
 //! ```
+//!
+//! For example, the rows `PT, ES, PT, PT` have the items `PT, ES` and the codes `0, 1, 0, 0`.
 
 use super::{Packing, Unpacking, Values};
 use std::collections::HashMap;
