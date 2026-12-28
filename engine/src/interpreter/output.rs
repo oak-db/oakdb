@@ -106,9 +106,11 @@ impl Batch {
         self.rows == 0
     }
 
-    /// About the bytes it takes encoded.
-    pub fn size(&self) -> usize {
-        self.size
+    /// Whether it takes more than `max` bytes encoded.
+    pub fn is_larger_than(&self, max: usize) -> bool {
+        // The estimate may count a `NULL` as more than it takes, so past `max` the exact size, which
+        // is slower to work out, decides.
+        self.size > max && self.columns.iter().map(Message::encoded_len).sum::<usize>() > max
     }
 
     /// Adds a row: a value per column, of the column's type, or `None` for a `NULL`.
@@ -318,37 +320,22 @@ pub(super) fn rows(batch: &proto::Batch) -> usize {
     batch.columns.first().and_then(|c| c.values.as_ref()).map_or(0, values_len)
 }
 
-/// Rows split into batches of about `max_bytes` bytes each, so a result is sent in pieces a client
+/// Rows split into batches of about `MAX_BATCH_BYTES` each, so a result is sent in pieces a client
 /// can take.
 pub(super) struct Batches {
     full: Vec<Batch>,
     last: Batch,
-    max_bytes: usize,
 }
 
 impl Batches {
-    /// Batches sized for streaming.
-    pub fn streamed(columns: &[ResultColumn]) -> Self {
-        Batches::with_limit(columns, MAX_BATCH_BYTES)
-    }
-
-    /// One batch with no limit (see `into_single`).
-    pub fn unbounded(columns: &[ResultColumn]) -> Self {
-        Batches::with_limit(columns, usize::MAX)
-    }
-
-    fn with_limit(columns: &[ResultColumn], max_bytes: usize) -> Self {
-        Batches { full: Vec::new(), last: Batch::new(columns), max_bytes }
-    }
-
-    /// About the bytes they all take encoded.
-    pub fn size(&self) -> usize {
-        self.full.iter().chain([&self.last]).map(Batch::size).sum()
+    /// None yet, of `columns`.
+    pub fn new(columns: &[ResultColumn]) -> Self {
+        Batches { full: Vec::new(), last: Batch::new(columns) }
     }
 
     /// The batch to add a row to: a new one once the last is full.
     fn next(&mut self) -> &mut Batch {
-        if self.last.size >= self.max_bytes {
+        if self.last.size >= MAX_BATCH_BYTES {
             let next = self.last.like();
             self.full.push(std::mem::replace(&mut self.last, next));
         }
@@ -358,15 +345,6 @@ impl Batches {
     /// The full batches, in order, leaving the one being filled.
     pub fn take_full(&mut self) -> Vec<Batch> {
         std::mem::take(&mut self.full)
-    }
-
-    /// Adds the rows of `batch`.
-    pub fn append(&mut self, batch: Batch) {
-        if self.last.size.saturating_add(batch.size) <= self.max_bytes {
-            self.last.append(batch);
-        } else {
-            self.full.push(std::mem::replace(&mut self.last, batch));
-        }
     }
 
     /// The batches with rows so far, in order, leaving none.
@@ -387,12 +365,6 @@ impl Batches {
     /// As `Batch::push_row_of`.
     pub fn push_row_of(&mut self, other: &Batch, row: usize) {
         self.next().push_row_of(other, row);
-    }
-
-    /// The single batch of an `unbounded` `Batches`, possibly empty: a result always has one.
-    pub fn into_single(self) -> Batch {
-        debug_assert!(self.full.is_empty(), "unbounded batches never fill");
-        self.last
     }
 }
 
