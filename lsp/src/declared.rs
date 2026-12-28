@@ -1,7 +1,7 @@
 //! Where the server finds the functions a name can be: declared in the standard library, or in a
 //! file the editor has open.
 
-use crate::semantic::utf16_len;
+use crate::position::{offset, range};
 use language::functions::STD;
 use language::highlight::{Class, highlight};
 use language::syntax::{Source, Text};
@@ -101,35 +101,4 @@ fn file_uri(path: &Path) -> Option<Uri> {
         }
     }
     Uri::from_str(&uri).ok()
-}
-
-/// Where `text` is in its source, as LSP counts it.
-pub fn range(text: Text) -> Range {
-    let source = text.source().text();
-    Range { start: position_of(source, text.start()), end: position_of(source, text.end()) }
-}
-
-/// The byte of `text` at `position`, which counts its column in UTF-16 code units, as LSP does; the
-/// end of its line where it's past it, and `None` where the line is past the text.
-fn offset(text: &str, position: Position) -> Option<usize> {
-    let line = usize::try_from(position.line).ok()?;
-    let start = match line {
-        0 => 0,
-        _ => text.match_indices('\n').nth(line - 1)?.0 + 1,
-    };
-    let mut column = 0;
-    for (i, c) in text[start..].char_indices() {
-        if column >= position.character || c == '\n' {
-            return Some(start + i);
-        }
-        column += u32::try_from(c.len_utf16()).expect("1 or 2");
-    }
-    Some(text.len())
-}
-
-/// Where `byte` of `text` is, as LSP counts it: its line, and its column in UTF-16 code units.
-fn position_of(text: &str, byte: usize) -> Position {
-    let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
-    let line = u32::try_from(text[..start].matches('\n').count()).unwrap_or(u32::MAX);
-    Position { line, character: utf16_len(&text[start..byte]) }
 }

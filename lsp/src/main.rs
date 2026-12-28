@@ -10,6 +10,7 @@
 mod declared;
 mod definition;
 mod hover;
+mod position;
 mod semantic;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};

@@ -1,7 +1,8 @@
 //! What a name is, shown as the editor's pointer rests on it. For now, a function's: the signature
 //! and doc of each of its declarations, and the file it's in, if it isn't this one.
 
-use crate::declared::{declarations, name_at, range};
+use crate::declared::{declarations, name_at};
+use crate::position::range;
 use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
 use std::collections::HashMap;
 

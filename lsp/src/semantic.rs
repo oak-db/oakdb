@@ -5,8 +5,11 @@
 //! `unit` are the language's own, which an editor colors as the types they're declared a kind of
 //! (see the extension's `package.json`), unless its settings say otherwise.
 
+use crate::position::Cursor;
 use language::highlight::{Class, Highlight};
-use lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend};
+use lsp_types::{
+    Position, SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend,
+};
 
 /// Every class of highlight, in the order of the legend's types: a token's type is its class's
 /// place here.
@@ -60,66 +63,59 @@ fn token_type(class: Class) -> SemanticTokenType {
     }
 }
 
+/// The type's number of a token of `class`: its place in the legend.
+fn type_number(class: Class) -> u32 {
+    let number = CLASSES.iter().position(|&c| c == class).expect("every class is in CLASSES");
+    u32::try_from(number).expect("a dozen types")
+}
+
+/// The bits of `highlight`'s modifiers.
+fn modifiers(highlight: &Highlight) -> u32 {
+    let mut modifiers = 0;
+    if highlight.declaration {
+        modifiers |= DECLARATION;
+    }
+    if highlight.documentation {
+        modifiers |= DOCUMENTATION;
+    }
+    modifiers
+}
+
 /// The semantic tokens of `text`, a file's: one per line of each highlight, as an editor takes
 /// them, each placed relative to the one before.
+///
+/// ```text
+/// SELECT price               line   column   length   type
+/// FROM trades      SELECT    +0     0        6        keyword
+///                  price     +0     +7       5        column
+///                  FROM      +1     0        4        keyword
+///                  trades    +0     +5       6        table
+/// ```
 pub fn tokens(text: &str) -> Vec<SemanticToken> {
     let mut tokens = Vec::new();
-    let mut cursor = Cursor { text, byte: 0, line: 0, column: 0 };
-    let (mut line, mut column) = (0, 0);
+    let mut cursor = Cursor::new(text);
+    let mut previous = Position::default();
     for highlight in language::highlight::highlight(text) {
-        let Highlight { text: written, class, declaration, documentation } = highlight;
-        let token_type =
-            CLASSES.iter().position(|&c| c == class).expect("every class is in CLASSES");
-        let modifiers = if declaration { DECLARATION } else { 0 }
-            | if documentation { DOCUMENTATION } else { 0 };
-        let mut start = written.start();
-        for piece in written.as_str().split('\n') {
-            cursor.advance_to(start);
-            start += piece.len() + 1;
-            let length = utf16_len(piece.strip_suffix('\r').unwrap_or(piece));
-            if length == 0 {
+        let mut line_start = highlight.text.start();
+        for line in highlight.text.as_str().split('\n') {
+            let written = line.strip_suffix('\r').unwrap_or(line);
+            let start = cursor.advance_to(line_start);
+            let end = cursor.advance_to(line_start + written.len());
+            line_start += line.len() + 1;
+            if start == end {
                 continue;
             }
-            let delta_start =
-                if cursor.line == line { cursor.column - column } else { cursor.column };
+            let same_line = start.line == previous.line;
+            let from_column = if same_line { previous.character } else { 0 };
             tokens.push(SemanticToken {
-                delta_line: cursor.line - line,
-                delta_start,
-                length,
-                token_type: u32::try_from(token_type).expect("a dozen types"),
-                token_modifiers_bitset: modifiers,
+                delta_line: start.line - previous.line,
+                delta_start: start.character - from_column,
+                length: end.character - start.character,
+                token_type: type_number(highlight.class),
+                token_modifiers_bitset: modifiers(&highlight),
             });
-            (line, column) = (cursor.line, cursor.column);
+            previous = start;
         }
     }
     tokens
-}
-
-/// How many UTF-16 code units `text` is, as LSP counts a line's columns.
-pub(crate) fn utf16_len(text: &str) -> u32 {
-    u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)
-}
-
-/// A place in a text, by its byte and as LSP counts it: its line, and its column in UTF-16 code
-/// units.
-struct Cursor<'a> {
-    text: &'a str,
-    byte: usize,
-    line: u32,
-    column: u32,
-}
-
-impl Cursor<'_> {
-    /// Moves on to `byte`, which is at or after where it is, and on a character's boundary.
-    fn advance_to(&mut self, byte: usize) {
-        for c in self.text[self.byte..byte].chars() {
-            if c == '\n' {
-                self.line += 1;
-                self.column = 0;
-            } else {
-                self.column += u32::try_from(c.len_utf16()).expect("1 or 2");
-            }
-        }
-        self.byte = byte;
-    }
 }
