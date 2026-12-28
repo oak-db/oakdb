@@ -1,84 +1,82 @@
-//! Memory for the strings a compiled loop computes. It's reset before each batch, so a computed
-//! string lives until the next one, as a scan block does.
+//! Memory for the strings a compiled loop computes, such as `hex(id)`'s.
+//!
+//! The loop doesn't know how long a string is until it's written, so it takes two steps:
+//!
+//! ```text
+//! dest = arena_room(arena, 19)     -- room for the longest it could be
+//! ...writes "0x2a" at dest...
+//! arena_keep(arena, 4)             -- the next string goes right after these 4 bytes
+//! ```
 
 /// The most bytes one computed string may take.
 pub const MAX_VALUE: usize = 1 << 20;
 
-/// The most bytes one batch's computed strings may take, all together.
+/// The most bytes the strings of an arena may take, all together.
 pub const MAX_BATCH: usize = 32 << 20;
 
-/// The first chunk's size; each later one is twice the last.
+/// The first chunk's size; each later one is at least twice the last.
 const FIRST_CHUNK: usize = 64 << 10;
 
-/// Chunks of memory, handed out in order.
+/// The strings computed since the last `reset`, which stay where they were written until the next.
 #[derive(Default)]
 pub struct Arena {
-    /// Never resized once allocated, so the strings in them stay put until `reset`.
-    chunks: Vec<Box<[u8]>>,
-    /// The bytes handed out of the last chunk.
-    used: usize,
-    /// The bytes handed out since `reset`, for `MAX_BATCH`.
+    /// Where strings are written, one after the other. It never grows, as that would move them:
+    /// when one doesn't fit, a larger chunk takes its place.
+    chunk: Vec<u8>,
+    /// The chunks it took the place of.
+    full: Vec<Vec<u8>>,
+    /// The bytes of every string, for `MAX_BATCH`.
     total: usize,
-    /// The size of the last reservation, for `commit`.
-    reserved: usize,
 }
 
 impl Arena {
     /// Forgets every string. Keeps the largest chunk, so a steady query stops allocating.
-    pub fn reset(&mut self) {
-        if let Some(largest) = self.chunks.drain(..).max_by_key(|chunk| chunk.len()) {
-            self.chunks.push(largest);
-        }
-        self.used = 0;
+    pub(super) fn reset(&mut self) {
+        self.chunk.clear();
+        self.full.clear();
         self.total = 0;
-        self.reserved = 0;
     }
 
-    /// Room for up to `max` bytes, valid until `reset`; `None` past the limits.
-    fn reserve(&mut self, max: usize) -> Option<*mut u8> {
+    /// Where to write a string of up to `max` bytes; `None` past the limits. Until `keep`, the same
+    /// room is given again.
+    fn room(&mut self, max: usize) -> Option<*mut u8> {
         if max > MAX_VALUE || self.total + max > MAX_BATCH {
             return None;
         }
-        let fits = self.chunks.last().is_some_and(|chunk| chunk.len() - self.used >= max);
-        if !fits {
-            let last = self.chunks.last().map_or(FIRST_CHUNK / 2, |chunk| chunk.len());
-            self.chunks.push(vec![0; (2 * last).max(max)].into_boxed_slice());
-            self.used = 0;
+        if self.chunk.capacity() - self.chunk.len() < max {
+            let size = (2 * self.chunk.capacity()).max(FIRST_CHUNK).max(max);
+            let full = std::mem::replace(&mut self.chunk, Vec::with_capacity(size));
+            self.full.push(full);
         }
-        let chunk = self.chunks.last_mut()?;
-        // In bounds: the chunk has `max` bytes past `used`.
-        let start = chunk.get_mut(self.used..)?.as_mut_ptr();
-        self.used += max;
-        self.total += max;
-        self.reserved = max;
-        Some(start)
+        Some(self.chunk.spare_capacity_mut().as_mut_ptr().cast())
     }
 
-    /// Keeps the first `used` bytes of the last reservation and gives back the rest.
-    fn commit(&mut self, used: usize) {
-        let unused = self.reserved.saturating_sub(used);
-        self.used -= unused;
-        self.total -= unused;
-        self.reserved = 0;
+    /// Keeps the string written in the last `room`, of `len` bytes.
+    ///
+    /// # Safety
+    /// Those bytes must have been written, and be no more than the room had.
+    unsafe fn keep(&mut self, len: usize) {
+        // SAFETY: the caller vouches for the bytes.
+        unsafe { self.chunk.set_len(self.chunk.len() + len) };
+        self.total += len;
     }
 }
 
-/// `Arena::reserve` for the loop: null instead of `None`. Must never panic.
+/// `Arena::room` for the loop: null instead of `None`. Must never panic.
 ///
 /// # Safety
 /// `arena` must be the loop's own, used by nothing else meanwhile.
-pub(super) unsafe extern "C" fn arena_reserve(arena: *mut Arena, max: u64) -> *mut u8 {
+pub(super) unsafe extern "C" fn arena_room(arena: *mut Arena, max: usize) -> *mut u8 {
     // SAFETY: the caller vouches for it.
     let arena = unsafe { &mut *arena };
-    usize::try_from(max).ok().and_then(|max| arena.reserve(max)).unwrap_or(std::ptr::null_mut())
+    arena.room(max).unwrap_or(std::ptr::null_mut())
 }
 
-/// `Arena::commit` for the loop.
+/// `Arena::keep` for the loop.
 ///
 /// # Safety
-/// As `arena_reserve`.
-pub(super) unsafe extern "C" fn arena_commit(arena: *mut Arena, used: u64) {
-    // SAFETY: the caller vouches for it.
-    let arena = unsafe { &mut *arena };
-    arena.commit(usize::try_from(used).unwrap_or(usize::MAX));
+/// As `arena_room` and `Arena::keep`.
+pub(super) unsafe extern "C" fn arena_keep(arena: *mut Arena, len: usize) {
+    // SAFETY: the caller vouches for both.
+    unsafe { (*arena).keep(len) };
 }
