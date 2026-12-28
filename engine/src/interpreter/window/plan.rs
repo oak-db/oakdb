@@ -5,7 +5,8 @@ use super::rolling::{Frame, Rolling};
 use super::{Gathered, Lag, MAX_ROWS, Source, Window};
 use crate::error::ExecuteError;
 use crate::functions::Bodies;
-use crate::interpreter::{eval, group};
+use crate::interpreter::group::{Group, GroupBuilder, GroupValue};
+use crate::interpreter::{eval, row};
 use crate::jit::{self, Rolled, RollingQuery, RowQuery, Slot};
 use api::engine::v1::ErrorCode;
 use language::functions::Functions;
@@ -258,9 +259,7 @@ impl<'a> GatherBuilder<'a> {
         value: &typed::Expr<ValueInput>,
         name: &str,
     ) -> Result<jit::Expr, ExecuteError> {
-        let value = group::row(value);
-        eval::add_bodies(&value, self.functions, &mut self.bodies)?;
-        eval::fold(&value, name, &self.bodies)
+        eval::prepare(&row::expr(value), name, self.functions, &mut self.bodies)
     }
 
     /// The place of `value` among those gathered, adding it if it's new. `shared` is as `Gathered`'s.
@@ -366,28 +365,17 @@ impl<'a> GatherBuilder<'a> {
     /// What computes `calls`, once every value is gathered. Adds the bodies they call.
     fn plan_rolling(&mut self, calls: Calls) -> Result<PlannedRolling, ExecuteError> {
         let nullable = self.gathered.iter().map(|gathered| gathered.nullable).collect();
-        let mut slots = group::Slots::new(self.functions, nullable);
-        let mut placed = Vec::with_capacity(calls.aggregates.len());
+        let mut group = GroupBuilder::new(self.functions, nullable, &mut self.bodies);
         for aggregate in &calls.aggregates {
             let read = ValueInput::Aggregate(Box::new(aggregate.clone()));
-            placed.push(slots.place(&typed::Expr::Input(read)));
+            group.add(&typed::Expr::Input(read), &aggregate.function)?;
         }
-        let slots = slots.all;
-        let of_values = placed.iter().flat_map(|(value, of)| [value].into_iter().chain(of));
-        for expr in of_values.chain(slots.iter().flat_map(group::slot_values)) {
-            eval::add_bodies(expr, self.functions, &mut self.bodies)?;
-        }
-
-        let bodies = &self.bodies;
-        let slots = slots.iter().map(|slot| group::fold_slot(slot, bodies));
-        let slots = slots.collect::<Result<_, _>>()?;
-        let mut values = Vec::with_capacity(placed.len());
-        for ((value, conditions), aggregate) in placed.iter().zip(&calls.aggregates) {
-            values.push(Rolled {
-                value: eval::fold(value, &aggregate.function, bodies)?,
-                conditions: eval::fold_all(conditions, &aggregate.function, bodies)?,
-                data_type: aggregate.signature.result,
-            });
+        let Group { slots, values: of_group } = group.finish()?;
+        let mut values = Vec::with_capacity(of_group.len());
+        for (GroupValue { value, conditions }, aggregate) in
+            of_group.into_iter().zip(&calls.aggregates)
+        {
+            values.push(Rolled { value, conditions, data_type: aggregate.signature.result });
         }
         Ok(PlannedRolling { frame: calls.frame, partition: calls.partition, slots, values })
     }

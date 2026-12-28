@@ -6,6 +6,7 @@ mod output;
 mod parts;
 mod profile;
 mod ranges;
+mod row;
 mod select;
 mod show;
 mod state;
@@ -207,7 +208,7 @@ fn insert(
 ) -> Result<u64, ExecuteError> {
     let exprs: Vec<Vec<_>> = rows
         .iter()
-        .map(|values| values.iter().map(|value| group::row(&value.expr)).collect())
+        .map(|values| values.iter().map(|value| row::expr(&value.expr)).collect())
         .collect();
     let bodies = eval::bodies(functions, exprs.iter().flatten())?;
     let columns = table.schema().columns();

@@ -14,8 +14,15 @@ pub(crate) struct WindowCall<'t> {
     pub call: syntax::Expr<'t>,
     /// As `typed::WindowCall`'s.
     pub partition: usize,
-    /// The rows an aggregate is of; `None` for a `lag`.
-    pub frame: Option<Frame>,
+    pub function: WindowFunction<'t>,
+}
+
+/// What a call with an `OVER` computes. As `typed::WindowFunction`, not typed yet.
+pub(crate) enum WindowFunction<'t> {
+    /// `lag(argument, offset)`.
+    Lag { argument: syntax::Expr<'t>, offset: Option<syntax::Expr<'t>> },
+    /// `call`, an aggregate without its `OVER`, as `sum(x)`, of the rows of `frame`.
+    Aggregate { call: syntax::Expr<'t>, frame: Frame },
 }
 
 /// Each call with an `OVER` in `values`, once, of a query of `table` and `filter`.
@@ -67,15 +74,24 @@ pub(super) fn calls<'a, 't: 'a>(
             continue;
         }
         let Order { partition, ties } = order(spec, filter, table)?;
-        let frame = match &spec.frame {
-            Some(frame) if is_lag => {
+        let function = if is_lag {
+            if let Some(frame) = &spec.frame {
                 let message = format!("lag reads one row, so it can't have a {}", frame.text);
                 return Err(Error::new(ErrorKind::Invalid, frame.text, message));
             }
-            _ if is_lag => None,
-            _ => Some(frame(part, spec, table, ties)?),
+            // `lag` checked there's one argument, or two.
+            let (argument, offset) = (arguments[0].clone(), arguments.get(1).cloned());
+            WindowFunction::Lag { argument, offset }
+        } else {
+            let frame = frame(part, spec, table, ties)?;
+            let kind = ExprKind::Call {
+                function: function.clone(),
+                types: Vec::new(),
+                arguments: arguments.clone(),
+            };
+            WindowFunction::Aggregate { call: syntax::Expr { kind, text: part.text }, frame }
         };
-        calls.push(WindowCall { call: part.clone(), partition, frame });
+        calls.push(WindowCall { call: part.clone(), partition, function });
     }
     Ok(calls)
 }

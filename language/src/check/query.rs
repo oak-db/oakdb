@@ -11,7 +11,7 @@ use crate::functions::Functions;
 use crate::syntax::{self, ExprKind, Name, OrderItem, Projection, Query, SelectItem, WindowSpec};
 use crate::typed;
 
-/// A query's values, each column with its table (see `resolved`), and whether it's grouped.
+/// A query's values, each column with its table (see `resolved`).
 pub(crate) struct CheckedQuery<'t> {
     pub join: Option<typed::Join>,
     /// Each call with an `OVER` in its values, once.
@@ -19,10 +19,10 @@ pub(crate) struct CheckedQuery<'t> {
     /// With `*` as one item per column.
     pub items: Vec<SelectItem<'t>>,
     pub filter: Option<syntax::Expr<'t>>,
-    pub group_by: Vec<syntax::Expr<'t>>,
+    /// The `GROUP BY`'s values; none for a `SELECT sum(x)` without one, which makes one group of
+    /// every row. `None` if the rows aren't grouped.
+    pub group_by: Option<Vec<syntax::Expr<'t>>>,
     pub order_by: Vec<OrderItem<'t>>,
-    /// It has a `GROUP BY` or an aggregate.
-    pub grouped: bool,
 }
 
 /// Checks `query`, of `tables`: its own, then the one it joins, if any.
@@ -116,7 +116,8 @@ pub(crate) fn check<'t>(
     if let Some(limit) = &query.limit {
         constant(limit, functions)?;
     }
-    Ok(CheckedQuery { join, windows, items, filter, group_by, order_by, grouped })
+    let group_by = grouped.then_some(group_by);
+    Ok(CheckedQuery { join, windows, items, filter, group_by, order_by })
 }
 
 /// The items of `projection`, with `*` as one item per column of `tables`, but for those a `join`

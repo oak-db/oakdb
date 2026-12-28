@@ -90,7 +90,7 @@ impl Query {
             Query::Rows { query, columns, descending, limit } => {
                 let rows = Rows::new(Arc::clone(query));
                 if descending.is_empty() {
-                    Output::Rows { rows, batches: Batches::streamed(columns), remaining: *limit }
+                    Output::Rows { rows, batches: Batches::new(columns), remaining: *limit }
                 } else {
                     let sorter = Sorter::new(descending.clone(), *limit, columns);
                     Output::Sorted { rows, sorter }

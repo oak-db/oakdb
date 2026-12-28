@@ -234,11 +234,11 @@ pub(crate) unsafe fn emit_computed(
 ) -> LLVMValueRef {
     let ir = row.ir;
     unsafe {
-        let reserve = arena::arena_reserve as unsafe extern "C" fn(*mut Arena, u64) -> *mut u8;
+        let room = arena::arena_room as unsafe extern "C" fn(*mut Arena, usize) -> *mut u8;
         let params = [ir.pointer, ir.i64];
         let ignored = row.errors.ignored;
         let max = ignored.map_or(max, |null| ir.select(null, ir.const_i64(0), max));
-        let dest = ir.call_native(reserve as usize, ir.pointer, &params, &[row.arena, max]);
+        let dest = ir.call_native(room as usize, ir.pointer, &params, &[row.arena, max]);
         let over = ir.icmp(LLVMIntPredicate::LLVMIntEQ, dest, LLVMConstNull(ir.pointer));
         row.errors.raise(ir, EvaluationError::TooLarge, over);
         let empty = ignored.map_or(over, |null| ir.or(over, null));
@@ -251,8 +251,8 @@ pub(crate) unsafe fn emit_computed(
 
         LLVMPositionBuilderAtEnd(ir.builder, writing);
         let written = write(dest);
-        let commit = arena::arena_commit as unsafe extern "C" fn(*mut Arena, u64);
-        ir.call_native(commit as usize, ir.void, &params, &[row.arena, written]);
+        let keep = arena::arena_keep as unsafe extern "C" fn(*mut Arena, usize);
+        ir.call_native(keep as usize, ir.void, &params, &[row.arena, written]);
         // `write` may branch, so the bytes may be written by a later block than `writing`.
         let written_from = LLVMGetInsertBlock(ir.builder);
         LLVMBuildBr(ir.builder, computed);
@@ -265,7 +265,7 @@ pub(crate) unsafe fn emit_computed(
         let len = LLVMBuildPhi(ir.builder, ir.i64, c"".as_ptr());
         let mut lens = [ir.const_i64(0), written];
         LLVMAddIncoming(len, lens.as_mut_ptr(), from.as_mut_ptr(), 2);
-        // It fits, as `arena_reserve` gives less than that.
+        // It fits, as `arena_room` gives less than that.
         ir.string(pointer, ir.cast(LLVMOpcode::LLVMTrunc, len, ir.i32))
     }
 }

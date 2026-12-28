@@ -153,7 +153,7 @@ use crate::symbols::{NAME_KEYWORDS, NonTerminal, Token};
 
 pub(super) type Terminal = Token;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Symbol {
     Terminal(Terminal),
     NonTerminal(NonTerminal),

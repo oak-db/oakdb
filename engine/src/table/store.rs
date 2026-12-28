@@ -115,7 +115,7 @@ impl TableStore {
         // Freed before compressing, which takes memory of its own.
         drop(entries);
         let (stored, sections) = store_sections(laid_out).await?;
-        let bytes = sstable::assemble(format, entry_count, stored);
+        let bytes = sstable::assemble(stored);
 
         // Held until the manifest lists the sstable, so `destroy` can't miss it.
         let mut sstables = self.sstables.lock().await;

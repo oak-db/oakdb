@@ -3,8 +3,6 @@
 //! without the others.
 //!
 //! ```text
-//! [rows: u64][sections, without the deleted one: u64]
-//! [each section's length in the file: u64]
 //! [a section per column, compressed as the column is]
 //!     [values: rows * field size]     -- see `row` and `fields`
 //!     [text]                          -- the bytes of a referenced column's values
@@ -13,6 +11,8 @@
 //! [the deleted section, compressed as the table is]
 //!     [deleted: rows * u8]            -- 1 for a tombstone, which only has its key
 //! ```
+//!
+//! The manifest says how long each section is, and so where it starts.
 //!
 //! Before it's compressed, a column goes through its transforms (see `transforms`), and then
 //! through its packer, if it has one, which writes the whole section in another shape (see
@@ -29,16 +29,22 @@ use language::schema::{Codecs, TableSchema};
 use language::types::DataType;
 use language::value::Value;
 use std::io;
-use std::mem::{size_of, take};
 use std::slice;
 
-/// `entries`, of a table of `schema`, as the values of each field of `RowFields`, and the
-/// deleted flags. Referenced fields point into `entries`.
+/// Rows laid out as columns.
+pub struct Columns {
+    /// The values of each field of `RowFields`, one per row.
+    pub fields: Vec<Vec<u8>>,
+    /// Each row's deleted flag, 1 for a tombstone.
+    pub deleted: Vec<u8>,
+}
+
+/// `entries`, of a table of `schema`, as columns. Referenced fields point into `entries`.
 ///
 /// # Panics
 /// If a row has a `NULL` in a column that isn't nullable.
 #[must_use]
-pub fn in_memory(entries: &[Entry], schema: &TableSchema) -> (Vec<Vec<u8>>, Vec<u8>) {
+pub fn in_memory(entries: &[Entry], schema: &TableSchema) -> Columns {
     let fields = RowFields::of(schema).all;
     lay_out(entries, schema, |c, value, bytes| field::write(value.as_ref(), fields[c], bytes))
 }
@@ -49,26 +55,25 @@ fn lay_out(
     entries: &[Entry],
     schema: &TableSchema,
     mut write: impl FnMut(usize, &Value, &mut [u8]),
-) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let fields = RowFields::of(schema);
-    let sizes: Vec<usize> = fields.all.iter().map(|&field| field.size()).collect();
-    let mut sections: Vec<Vec<u8>> =
-        sizes.iter().map(|size| vec![0; entries.len() * size]).collect();
+) -> Columns {
+    let row_fields = RowFields::of(schema);
+    let sizes: Vec<usize> = row_fields.all.iter().map(|&field| field.size()).collect();
+    let mut fields: Vec<Vec<u8>> = sizes.iter().map(|size| vec![0; entries.len() * size]).collect();
     let mut deleted = vec![0; entries.len()];
     write_entries(entries, schema.key(), &mut deleted, |i, c, value| {
         let size = sizes[c];
         let at = i * size;
         if let Some(value) = value {
-            write(c, value, &mut sections[c][at..]);
+            write(c, value, &mut fields[c][at..]);
             return;
         }
-        let flag = fields.null_flags[c].expect("a NULL's column is nullable");
-        sections[flag][i] = 1;
+        let flag = row_fields.null_flags[c].expect("a NULL's column is nullable");
+        fields[flag][i] = 1;
         if i > 0 {
-            sections[c].copy_within(at - size..at, at);
+            fields[c].copy_within(at - size..at, at);
         }
     });
-    (sections, deleted)
+    Columns { fields, deleted }
 }
 
 /// The format of each section, in the file's order.
@@ -86,19 +91,22 @@ pub(super) fn section_formats(schema: &TableSchema, codecs: &[Codecs]) -> Vec<Se
 pub(super) fn sections(entries: &[Entry], schema: &TableSchema, codecs: &[Codecs]) -> Vec<Section> {
     let fields = RowFields::of(schema).all;
     let mut texts = vec![Vec::new(); fields.len()];
-    let (mut values, deleted) = lay_out(entries, schema, |c, value, bytes| {
+    let columns = lay_out(entries, schema, |c, value, bytes| {
         encode_field(value, fields[c], bytes, &mut texts[c]);
     });
-    values.push(deleted);
-    texts.push(Vec::new());
+    let mut contents = Vec::with_capacity(fields.len() + 1);
+    for (mut values, text) in columns.fields.into_iter().zip(texts) {
+        values.extend_from_slice(&text);
+        contents.push(values);
+    }
+    contents.push(columns.deleted);
 
-    let mut sections = Vec::with_capacity(values.len());
-    for (i, format) in section_formats(schema, codecs).into_iter().enumerate() {
+    let mut sections = Vec::with_capacity(contents.len());
+    let formats = section_formats(schema, codecs);
+    for (i, (bytes, format)) in contents.into_iter().zip(formats).enumerate() {
         // The flags, whose sections come after the columns', are compressed as the table is.
         let compression = schema.columns().get(i).and_then(|column| column.compression);
         let compression = compression.unwrap_or(schema.compression());
-        let mut bytes = take(&mut values[i]);
-        bytes.append(&mut texts[i]);
         sections.push(Section { row_count: entries.len(), bytes, format, compression });
     }
     sections
@@ -139,24 +147,4 @@ pub(super) fn decode(
     };
     let layout = Layout::of(&[column.field]);
     Decoded::new(bytes, 0..values_len, &layout, slice::from_ref(column), values_len)
-}
-
-/// The file of an sstable of `rows` rows, made of its `sections`.
-pub(super) fn file(rows: usize, sections: &[Vec<u8>]) -> Vec<u8> {
-    let len = header_len(sections.len()) + sections.iter().map(Vec::len).sum::<usize>();
-    let mut file = Vec::with_capacity(len);
-    file.extend_from_slice(&(rows as u64).to_le_bytes());
-    file.extend_from_slice(&(sections.len() as u64 - 1).to_le_bytes()); // without the deleted one
-    for section in sections {
-        file.extend_from_slice(&(section.len() as u64).to_le_bytes());
-    }
-    for section in sections {
-        file.extend_from_slice(section);
-    }
-    file
-}
-
-/// How many bytes come before the first section of a file with `sections` of them.
-pub(super) fn header_len(sections: usize) -> usize {
-    (2 + sections) * size_of::<u64>()
 }
