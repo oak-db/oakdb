@@ -20,9 +20,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(env::var("OUT_DIR")?);
 
     // The parse table, each value written with `{:?}`, as Rust writes it.
-    let table = table::LR1Table::generate(grammar::productions())
+    let grammar = grammar::productions();
+    let table = table::ParseTable::build(&grammar)
         .map_err(|conflicts| format!("the grammar isn't LR(1); conflicts: {conflicts:#?}"))?;
-    let productions: Vec<_> = table.productions.iter().map(|p| (p.lhs, p.rhs.len())).collect();
+    let productions: Vec<_> = grammar.iter().map(|p| (p.lhs, p.rhs.len())).collect();
     let (actions, gotos) = (&table.actions, &table.gotos);
     let (states, terminals, nonterminals) = (actions.len(), actions[0].len(), gotos[0].len());
     let parse_table = format!(
