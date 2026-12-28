@@ -5,7 +5,7 @@
 
 mod asof;
 
-pub use asof::{AsofJoin, JoinedScan};
+pub use asof::{AsofJoin, Compared, JoinedScan};
 
 use super::block::{Block, KeyRef};
 use super::cache::Reservation;
@@ -417,19 +417,17 @@ impl Part {
         }
     }
 
-    /// Takes out the rows whose keys come before `prefix`, a key's first columns, as a part of
-    /// their own. `None` if there are none.
-    fn split_before(&mut self, prefix: &[Value]) -> Option<Part> {
-        let mut before = Vec::new();
+    /// Takes out the first rows, those whose keys are `before`, as a part of their own. `None` if
+    /// there are none. `before` is as `first_not`'s.
+    fn split_before(&mut self, before: impl Fn(KeyRef) -> bool) -> Option<Part> {
+        let mut runs = Vec::new();
         for run in &mut self.runs {
-            let end = first_not(&run.block, run.next_row, run.end, |key| {
-                key.cmp_prefix(prefix) == Ordering::Less
-            });
-            before.extend(run.take_until(end));
+            let end = first_not(&run.block, run.next_row, run.end, &before);
+            runs.extend(run.take_until(end));
         }
         self.runs.retain(|run| run.len() > 0);
-        let split = !before.is_empty();
-        split.then(|| Part::new(before, Arc::clone(&self.needed), self.columnar))
+        let split = !runs.is_empty();
+        split.then(|| Part::new(runs, Arc::clone(&self.needed), self.columnar))
     }
 
     /// Merges the next batch, of at most `max` rows, and joins it in a joined scan, for `batch` to

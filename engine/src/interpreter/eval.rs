@@ -144,6 +144,21 @@ fn add_bodies(expr: &Expr, functions: &Functions, bodies: &mut Bodies) -> Result
     Ok(())
 }
 
+/// Computes `expr`, as `constant`, where it can't be `NULL`. `what` it is, for an error.
+///
+/// # Errors
+/// If computing it fails, or it's `NULL`.
+pub(super) fn not_null(
+    expr: &Expr,
+    written: &str,
+    what: &str,
+    bodies: &Bodies,
+) -> Result<Value, ExecuteError> {
+    constant(expr, written, bodies)?.ok_or_else(|| {
+        ExecuteError::new(ErrorCode::Invalid, format!("{written}: {what} can't be NULL"))
+    })
+}
+
 /// The number of rows `rows`, a `U64` constant, written as `written`, comes to. `what` it's of, for
 /// an error.
 ///
@@ -155,11 +170,8 @@ pub(super) fn row_count(
     what: &str,
     bodies: &Bodies,
 ) -> Result<usize, ExecuteError> {
-    match constant(rows, written, bodies)? {
-        Some(Value::U64(rows)) => Ok(usize::try_from(rows).unwrap_or(usize::MAX)),
-        Some(_) => unreachable!("it's typed as a U64"),
-        None => {
-            Err(ExecuteError::new(ErrorCode::Invalid, format!("{written}: {what} can't be NULL")))
-        }
+    match not_null(rows, written, what, bodies)? {
+        Value::U64(rows) => Ok(usize::try_from(rows).unwrap_or(usize::MAX)),
+        _ => unreachable!("it's typed as a U64"),
     }
 }

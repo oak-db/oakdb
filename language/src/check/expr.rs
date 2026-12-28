@@ -62,6 +62,11 @@ pub(crate) fn constant<'t>(
     Ok(())
 }
 
+/// Whether `expr` reads no column, so it's the same for every row.
+pub(super) fn is_constant(expr: &syntax::Expr) -> bool {
+    !expr.walk().any(|part| matches!(part.kind, ExprKind::Column(_)))
+}
+
 /// Checks `expr` has no qualified name, as `t.price` or `LEFT.avg`: only a `SELECT` or a `DELETE`
 /// has tables to name, and only a `MERGE` has sides. Nor an `OVER`: only a `SELECT` has rows in an
 /// order.
@@ -113,6 +118,11 @@ impl Table<'_, '_> {
         self.schema.columns().iter().position(|column| column.name == *name)
     }
 
+    /// Its column `c`, as `t.price`.
+    pub(super) fn named(self, c: usize) -> String {
+        format!("{}.{}", self.reference.called(), self.schema.columns()[c].name)
+    }
+
     /// Its key, as a `CREATE TABLE` writes it.
     pub(super) fn key(self) -> String {
         let columns = self.schema.columns();
@@ -120,6 +130,24 @@ impl Table<'_, '_> {
             self.schema.key().iter().map(|&c| columns[c].name.as_str()).collect();
         format!("({})", names.join(", "))
     }
+}
+
+/// The columns of `table` that `filter` fixes to one value, as `symbol = 'A' AND ...` does.
+pub(super) fn fixed(filter: &syntax::Expr, table: Table) -> Vec<usize> {
+    let mut fixed = Vec::new();
+    let mut parts = vec![filter];
+    while let Some(part) = parts.pop() {
+        let ExprKind::Call { function, arguments, .. } = &part.kind else { continue };
+        match (function.as_str(), &arguments[..]) {
+            ("logical_and", arguments) => parts.extend(arguments),
+            ("equal", [a, b]) => {
+                fixed.extend(table.column(a).filter(|_| is_constant(b)));
+                fixed.extend(table.column(b).filter(|_| is_constant(a)));
+            }
+            _ => {}
+        }
+    }
+    fixed
 }
 
 /// `spec`, of a query of `tables`, with each column as `t.price`, and what it takes of one of

@@ -18,7 +18,7 @@ pub use cache::Cache;
 pub use catalog::CatalogStore;
 pub use object_store::ObjectStore;
 pub use ranges::{ColumnRange, KeyRange, Ranges};
-pub use scan::{AsofJoin, JoinedScan, MergedScan, Next, Part, Reads, Scan};
+pub use scan::{AsofJoin, Compared, JoinedScan, MergedScan, Next, Part, Reads, Scan};
 pub use skiplist::SkipList;
 pub use store::TableStore;
 

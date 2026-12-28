@@ -1,6 +1,17 @@
 //! Scanning an `ASOF JOIN`: each row of the left table, in key order, with the latest row of the
 //! right one before it.
 //!
+//! What a left row looks for is a value per column of the right's key, up to the one that says which
+//! rows are before: a column of its own, or a constant. With both tables' keys `(symbol, ts)`:
+//!
+//! ```text
+//! ON a.symbol = b.symbol AND a.ts >= b.ts    the row ('AAPL', 10:02) looks for ('AAPL', 10:02)
+//! ON b.symbol = 'MSFT' AND a.ts >= b.ts      the row ('AAPL', 10:02) looks for ('MSFT', 10:02)
+//! ```
+//!
+//! These ascend from one left row to the next, as `check::join` in `language` makes sure, so both
+//! tables are read once, forwards.
+//!
 //! The left table is cut into parts as any other. Each part takes with it the right table's rows
 //! that its rows may match, still to be merged: from the last one before the part, which the scan
 //! finds as it cuts it, to the last one before the part's end. So parts run at once, and what no
@@ -13,7 +24,7 @@
 use super::{MergedScan, Next, PART_ROWS, Part, Pointers, Reading, Reads, Run, first_not};
 use crate::jit::Batch;
 use crate::table::TableStore;
-use crate::table::block::KeyRef;
+use crate::table::block::{KeyRef, cmp_prefix};
 use language::schema::Storage;
 use language::types::DataType;
 use language::value::{Value, ValueRef};
@@ -35,22 +46,29 @@ pub struct AsofJoin {
     /// The flag, in a `LEFT` one, of the right's columns that aren't nullable: whether no row
     /// matches. Without it, a row with no match is left out.
     unmatched: Option<usize>,
-    /// The left table's columns that are compared: those that must be equal, then the one that
-    /// says which rows are before.
-    compared: Vec<usize>,
+    /// What the first columns of the right table's key are compared with: those that must be
+    /// equal, then the one that says which rows are before.
+    compared: Vec<Compared>,
     strict: bool,
     /// How the left table's rows are laid out, if it isn't columnar.
     left_layout: Option<Layout>,
 }
 
+/// What a column of the right table's key is compared with.
+pub enum Compared {
+    /// The left table's column, one of its key's.
+    Column(usize),
+    Constant(Value),
+}
+
 impl AsofJoin {
-    /// The join of `left` and `right` on their keys' first `equal` columns, and the next one (see
-    /// `typed::Join`).
+    /// The join of `left` and `right`, whose key's first columns are `compared` with these: the last
+    /// says which rows are before, and the others must be equal (see `typed::Join`).
     #[must_use]
     pub fn new(
         left: &TableStore,
         right: &TableStore,
-        equal: usize,
+        compared: Vec<Compared>,
         strict: bool,
         keeps_unmatched: bool,
     ) -> Self {
@@ -71,7 +89,7 @@ impl AsofJoin {
             right: (0..r.all.len()).map(of_right).collect(),
             fields: RowFields { all: fields, null_flags: l_flags.chain(r_flags).collect() },
             unmatched,
-            compared: left.schema().key()[..=equal].to_vec(),
+            compared,
             strict,
             left_layout: match left.schema().storage() {
                 Storage::Tabular => Some(left.layout().clone()),
@@ -86,6 +104,30 @@ impl AsofJoin {
     pub fn needed(&self, needed: &[bool]) -> (Vec<bool>, Vec<bool>) {
         let of = |table: &[usize]| table.iter().map(|&f| needed[f]).collect();
         (of(&self.left), of(&self.right))
+    }
+
+    /// What the first columns of the right table's key are compared with, as `new` was given.
+    #[must_use]
+    pub fn compared(&self) -> &[Compared] {
+        &self.compared
+    }
+
+    /// What a left row looks for in the right table's key. `column` gives the row's own.
+    fn looks_for<'a>(
+        &'a self,
+        column: impl Fn(usize) -> ValueRef<'a> + Clone,
+    ) -> impl Iterator<Item = ValueRef<'a>> + Clone {
+        self.compared.iter().map(move |compared| match compared {
+            Compared::Column(c) => column(*c),
+            Compared::Constant(value) => value.as_ref(),
+        })
+    }
+
+    /// What the last row of `part`, of the left table, looks for: no other's comes after it.
+    fn last_of(&self, part: &Part) -> Vec<Value> {
+        let last = part.runs.iter().map(|run| run.block.key(run.end - 1)).max();
+        let last = last.expect("a part has rows");
+        self.looks_for(|c| last.column(c)).map(Value::from).collect()
     }
 }
 
@@ -126,8 +168,8 @@ impl JoinedScan {
             }
         }
         let part = self.next.as_mut().expect("it was just set");
-        let compared = self.join.compared.len();
-        let last = last_key(part, compared);
+        let join = &self.join;
+        let last = join.last_of(part);
 
         let right = &mut self.right;
         right.read_ahead();
@@ -135,8 +177,11 @@ impl JoinedScan {
             && source.first_key.compare(last.iter().map(Value::as_ref)) != Ordering::Greater
         {
             if right.open.iter().map(Run::len).sum::<usize>() > PART_ROWS {
-                let unread = source.first_key.prefix(compared);
-                if let Some(before) = part.split_before(unread) {
+                let unread = source.first_key.prefix(join.compared.len());
+                let before = part.split_before(|key| {
+                    cmp_prefix(join.looks_for(|c| key.column(c)), unread) == Ordering::Less
+                });
+                if let Some(before) = before {
                     return Ok(Next::Part(self.joined(before)));
                 }
                 // Every row left is after these, and can only match the last.
@@ -153,7 +198,7 @@ impl JoinedScan {
 
     /// `part`, of the left table, with the right's rows it may match, which are all open.
     fn joined(&mut self, mut part: Part) -> Part {
-        let last = last_key(&part, self.join.compared.len());
+        let last = self.join.last_of(&part);
         part.matches = Some(Box::new(Matches {
             latest: Latest::up_to(&last, self.join.strict, &mut self.right.open),
             join: Arc::clone(&self.join),
@@ -167,16 +212,10 @@ impl JoinedScan {
     }
 }
 
-/// The first `n` columns of the last key in `part`.
-fn last_key(part: &Part, n: usize) -> Vec<Value> {
-    let last = part.runs.iter().map(|run| run.block.key(run.end - 1)).max();
-    last.expect("a part has rows").values().take(n).map(Value::from).collect()
-}
-
 /// A row of the right table: which of the runs it's in, and where in its block.
 type Found = (usize, usize);
 
-/// Finds the right table's latest row before each of the left's, whose keys ascend.
+/// Finds the right table's latest row before each of the left's, in the left's order.
 struct Latest {
     /// Each run's `next_row` is after the last one before the left's last row.
     runs: Vec<Run>,
@@ -194,8 +233,8 @@ impl Latest {
         Latest { runs, found: None, from: vec![0; n], back: vec![0; n] }
     }
 
-    /// Takes from `open` the rows that a part of the left table may match, whose last key starts
-    /// with `last`, and leaves in it those that later parts may.
+    /// Takes from `open` the rows that a part of the left table may match, whose last row looks for
+    /// `last`, and leaves in it those that later parts may.
     fn up_to(last: &[Value], strict: bool, open: &mut Vec<Run>) -> Self {
         let starts: Vec<usize> = open.iter().map(|run| run.next_row).collect();
         let mut all = Latest::new(std::mem::take(open));
@@ -219,9 +258,8 @@ impl Latest {
         taken
     }
 
-    /// The latest live row before `key`, a left row's columns that are compared, or at it unless
-    /// `strict`; `None` if there's none that's equal in all but the last. Keys must ascend from one
-    /// call to the next.
+    /// The latest live row before `key`, what a left row looks for, or at it unless `strict`; `None`
+    /// if there's none that's equal in all but the last. Keys must ascend from one call to the next.
     fn find<'k>(
         &mut self,
         key: impl Iterator<Item = ValueRef<'k>> + Clone,
@@ -309,11 +347,8 @@ impl Matches {
                 None
             } else {
                 // SAFETY: the left's block checked its fields, which it keeps until the part drops.
-                let key = join
-                    .compared
-                    .iter()
-                    .map(|&c| unsafe { field::read_ref(join.fields.all[c], field(c, i)) });
-                latest.find(key, join.strict)
+                let column = |c| unsafe { field::read_ref(join.fields.all[c], field(c, i)) };
+                latest.find(join.looks_for(column), join.strict)
             };
             let left_out = is_deleted || row.is_none() && join.unmatched.is_none();
             deleted.push(u8::from(left_out));

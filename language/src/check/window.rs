@@ -1,6 +1,6 @@
 //! Checks the calls with an `OVER`, as `lag(price) OVER (PARTITION BY symbol ORDER BY ts)`.
 
-use super::expr::{Table, is_aggregate, no_window};
+use super::expr::{Table, fixed, is_aggregate, is_constant, no_window};
 use crate::duration;
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
@@ -109,7 +109,7 @@ fn lag<'t>(call: &syntax::Expr<'t>, arguments: &[syntax::Expr<'t>]) -> Result<()
             return Err(Error::new(ErrorKind::Invalid, call.text, message.to_string()));
         }
     };
-    if offset.walk().any(|part| matches!(part.kind, ExprKind::Column(_))) {
+    if !is_constant(offset) {
         let message = format!("{offset}: how many rows before must be the same for every row");
         return Err(Error::new(ErrorKind::Invalid, offset.text, message));
     }
@@ -251,25 +251,4 @@ fn order<'t>(
         table.reference.called(),
         table.key()
     ))
-}
-
-/// The columns of `table` that `filter` fixes to one value, as `symbol = 'A' AND ...` does.
-fn fixed(filter: &syntax::Expr, table: Table) -> Vec<usize> {
-    let mut fixed = Vec::new();
-    let mut parts = vec![filter];
-    while let Some(part) = parts.pop() {
-        let ExprKind::Call { function, arguments, .. } = &part.kind else { continue };
-        match (function.as_str(), &arguments[..]) {
-            ("logical_and", arguments) => parts.extend(arguments),
-            ("equal", [a, b]) => {
-                let is_constant = |expr: &syntax::Expr| {
-                    !expr.walk().any(|part| matches!(part.kind, ExprKind::Column(_)))
-                };
-                fixed.extend(table.column(a).filter(|_| is_constant(b)));
-                fixed.extend(table.column(b).filter(|_| is_constant(a)));
-            }
-            _ => {}
-        }
-    }
-    fixed
 }
