@@ -274,14 +274,27 @@ impl<'a> KeyRef<'a> {
         self.block.key.iter().map(move |&c| self.block.value(self.row, c))
     }
 
+    /// The value of the table's column `c`, one of the key's.
+    pub(super) fn column(self, c: usize) -> ValueRef<'a> {
+        self.block.value(self.row, c)
+    }
+
     /// How it compares with `prefix`, a key's first columns, in those columns only.
     pub(super) fn cmp_prefix(self, prefix: &[Value]) -> Ordering {
-        self.values()
-            .zip(prefix)
-            .map(|(a, b)| a.cmp(&b.as_ref()))
-            .find(|o| o.is_ne())
-            .unwrap_or(Ordering::Equal)
+        cmp_prefix(self.values(), prefix)
     }
+}
+
+/// How `values` compare with `prefix`, in as many as `prefix` has.
+pub(super) fn cmp_prefix<'a>(
+    values: impl Iterator<Item = ValueRef<'a>>,
+    prefix: &[Value],
+) -> Ordering {
+    values
+        .zip(prefix)
+        .map(|(a, b)| a.cmp(&b.as_ref()))
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
 }
 
 impl PartialEq for KeyRef<'_> {

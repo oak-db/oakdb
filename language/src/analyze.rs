@@ -120,6 +120,12 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
         tables.push(check::Table { reference, schema: check::table(context, &reference.name)? });
     }
     let checked = check::query(query, &tables, functions)?;
+    let join = match (&query.join, &checked.join, &tables[..]) {
+        (Some(written), Some(checked), [_, right]) => {
+            Some(join(written, checked, right.schema, functions)?)
+        }
+        _ => None,
+    };
 
     // A row's value reads its columns, which `check` left with their table's name: the first
     // table's, then the joined one's.
@@ -188,15 +194,36 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
 
     let table = query.table.name.name.clone();
     let group_by = grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
-    Ok(typed::Select {
-        table,
-        join: checked.join,
-        windows,
-        filter,
-        group_by,
-        items,
-        order_by,
-        limit,
+    Ok(typed::Select { table, join, windows, filter, group_by, items, order_by, limit })
+}
+
+/// Types `checked`, what `check` made of `written`, which joins a table of schema `right`.
+///
+/// # Errors
+/// If a constant isn't of the type of the column it's compared with.
+fn join<'t>(
+    written: &syntax::Join<'t>,
+    checked: &check::Join<'t>,
+    right: &TableSchema,
+    functions: &Functions,
+) -> Result<typed::Join, Error<'t>> {
+    let mut matched = Vec::with_capacity(checked.matched.len());
+    for (&c, of_column) in right.key().iter().zip(&checked.matched) {
+        matched.push(match of_column {
+            check::Matched::Column(c) => typed::Matched::Column(*c),
+            check::Matched::Constant(value) => {
+                let data_type = right.columns()[c].data_type();
+                let expr = typing::value_of(value, data_type, functions, &|_| Ok(None))?;
+                typed::Matched::Constant(WrittenExpr { expr, written: value.to_string() })
+            }
+        });
+    }
+    Ok(typed::Join {
+        table: written.table.name.name.clone(),
+        matched,
+        before: checked.before,
+        strict: checked.strict,
+        left: written.left,
     })
 }
 

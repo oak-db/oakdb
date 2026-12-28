@@ -10,7 +10,7 @@
 //! - a `GROUP BY` or `ORDER BY` value reads a column;
 //! - a call with an `OVER` is a `lag` or an aggregate, not in the `WHERE`, over rows in the order
 //!   of the table's key (see `window`);
-//! - an `ASOF JOIN` compares the first columns of both tables' keys (see `join`).
+//! - an `ASOF JOIN` compares rows in the order of both tables' keys (see `join`).
 //!
 //! And a function's declaration (see `declaration` and `body`):
 //! - its type variables and parameters have distinct names, and each type variable is declared
@@ -29,6 +29,7 @@ mod window;
 pub(crate) use declaration::{body, declaration};
 pub(crate) use expr::Table;
 pub(crate) use insert::check as insert;
+pub(crate) use join::{Join, Matched};
 pub(crate) use query::check as query;
 pub(crate) use window::WindowFunction;
 

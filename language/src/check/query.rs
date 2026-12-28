@@ -4,16 +4,15 @@ use super::expr::{
     Table, constant, has_aggregate, no_aggregate, no_nested_aggregate, no_window, reads_rows,
     resolved, resolved_window, uncovered,
 };
-use super::join;
+use super::join::{self, Join, Matched};
 use super::window::{self, WindowCall};
 use crate::error::{Error, ErrorKind};
 use crate::functions::Functions;
 use crate::syntax::{self, ExprKind, Name, OrderItem, Projection, Query, SelectItem, WindowSpec};
-use crate::typed;
 
 /// A query's values, each column with its table (see `resolved`).
 pub(crate) struct CheckedQuery<'t> {
-    pub join: Option<typed::Join>,
+    pub join: Option<Join<'t>>,
     /// Each call with an `OVER` in its values, once.
     pub windows: Vec<WindowCall<'t>>,
     /// With `*` as one item per column.
@@ -44,8 +43,11 @@ pub(crate) fn check<'t>(
         named.push((name.clone(), spec));
     }
     let resolved = |expr: &syntax::Expr<'t>| resolved(expr, tables, &named);
+    let filter = query.filter.as_ref().map(resolved).transpose()?;
     let join = match (&query.join, tables) {
-        (Some(join), [left, right]) => Some(join::check(join, *left, *right)?),
+        (Some(join), [left, right]) => {
+            Some(join::check(join, *left, *right, filter.as_ref(), functions)?)
+        }
         _ => None,
     };
 
@@ -80,7 +82,6 @@ pub(crate) fn check<'t>(
         no_aggregate(key, functions)?;
         reads_rows(key, "GROUP BY", functions)?;
     }
-    let filter = query.filter.as_ref().map(resolved).transpose()?;
     if let Some(filter) = &filter {
         no_aggregate(filter, functions)?;
         no_window(filter, "as the WHERE chooses the rows it reads")?;
@@ -121,12 +122,12 @@ pub(crate) fn check<'t>(
 }
 
 /// The items of `projection`, with `*` as one item per column of `tables`, but for those a `join`
-/// makes the same as the first table's. One with a name the first table has too is named with its
+/// makes equal to one of the first table's. One with a name the first table has too is named with its
 /// table's, as `q.ts`. Each points at the `*`, for errors.
 fn items<'t>(
     projection: &Projection<'t>,
     tables: &[Table<'_, 't>],
-    join: Option<&typed::Join>,
+    join: Option<&Join<'t>>,
 ) -> Vec<SelectItem<'t>> {
     let star = match projection {
         Projection::All(star) => *star,
@@ -134,9 +135,13 @@ fn items<'t>(
     };
     let mut items: Vec<SelectItem> = Vec::new();
     for (i, table) in tables.iter().enumerate() {
-        let same = if i == 0 { 0 } else { join.map_or(0, |join| join.equal) };
+        let matched = join.filter(|_| i > 0).map_or(&[][..], |join| &join.matched);
+        let is_same = |c: usize| {
+            let mut key = table.schema.key().iter().zip(matched);
+            key.any(|(&k, matched)| k == c && matches!(matched, Matched::Column(_)))
+        };
         for (c, column) in table.schema.columns().iter().enumerate() {
-            if table.schema.key()[..same].contains(&c) {
+            if is_same(c) {
                 continue;
             }
             let qualifier = table.reference.called().to_string();

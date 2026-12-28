@@ -1,7 +1,9 @@
 //! The engine's live tables and functions.
 
 use crate::error::ExecuteError;
-use crate::table::{AsofJoin, CatalogStore, Memtable, MergedScan, Ranges, SkipList, TableStore};
+use crate::table::{
+    AsofJoin, CatalogStore, Compared, Memtable, MergedScan, Ranges, SkipList, TableStore,
+};
 use api::engine::v1::ErrorCode;
 use futures_util::future::join_all;
 use language::functions::{Functions, Overloads};
@@ -170,9 +172,15 @@ impl TableState {
         self.store.layout()
     }
 
-    /// How its rows match those of `right` in `join`.
-    pub(super) fn asof_join(&self, right: &TableState, join: &typed::Join) -> AsofJoin {
-        AsofJoin::new(&self.store, &right.store, join.equal, join.strict, join.left)
+    /// How its rows match those of `right` in `join`, whose key's first columns are `compared` with
+    /// these (see `AsofJoin::new`).
+    pub(super) fn asof_join(
+        &self,
+        right: &TableState,
+        compared: Vec<Compared>,
+        join: &typed::Join,
+    ) -> AsofJoin {
+        AsofJoin::new(&self.store, &right.store, compared, join.strict, join.left)
     }
 
     /// Adds `rows`, each a value per column, `None` for a `NULL`, all to the same memtable.

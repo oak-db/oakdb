@@ -80,13 +80,24 @@ pub struct Select {
 #[derive(Debug)]
 pub struct Join {
     pub table: String,
-    /// How many of both keys' first columns must be equal. The next column of each, of the same
-    /// type too, says which rows are before.
-    pub equal: usize,
-    /// Whether a row where that column is equal too isn't before.
+    /// What each of the first columns of `table`'s key must be equal to. The next one says which
+    /// rows are before.
+    pub matched: Vec<Matched>,
+    /// The `SELECT`'s table's column it's compared with to say so, of the same type.
+    pub before: usize,
+    /// Whether a row where those two are equal isn't before.
     pub strict: bool,
     /// Whether a row with none before it stays, with `NULL`s.
     pub left: bool,
+}
+
+/// What a column of the joined table's key must be equal to.
+#[derive(Debug)]
+pub enum Matched {
+    /// This column of the `SELECT`'s table, as in `a.symbol = b.symbol`.
+    Column(usize),
+    /// A constant, as in `b.symbol = 'MSFT'`.
+    Constant(WrittenExpr),
 }
 
 /// A call with an `OVER`: a value for each row, of those of its partition that the `WHERE` lets
@@ -135,7 +146,7 @@ pub struct OrderItem {
     pub descending: bool,
 }
 
-/// A value that's the same for every row, as an `INSERT`'s, a `DELETE`'s or a `LIMIT`'s, and how
+/// A value that's the same for every row, as an `INSERT`'s, a `LIMIT`'s or one in an `ON`, and how
 /// it was written: to name it where computing it fails.
 #[derive(Debug, Clone)]
 pub struct WrittenExpr {

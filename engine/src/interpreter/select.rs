@@ -67,7 +67,7 @@ pub(super) fn explain(
     context: &StatementContext,
     select: &typed::Select,
 ) -> Result<String, ExecuteError> {
-    let tables = Tables::of(select, context);
+    let tables = Tables::of(select, context)?;
     let plan = Plan::new(&tables, select, &context.functions)?;
     // As in `RowScan::start`, off the async worker.
     let assembly = tokio::task::block_in_place(|| {
@@ -138,7 +138,7 @@ impl RowScan {
         select: &typed::Select,
     ) -> Result<Self, ExecuteError> {
         let mut profile = Profile::default();
-        let tables = Tables::of(select, context);
+        let tables = Tables::of(select, context)?;
         let plan = Plan::new(&tables, select, &context.functions)?;
         let (functions, input) = (&context.functions, tables.layout());
 
