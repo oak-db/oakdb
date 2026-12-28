@@ -136,7 +136,7 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
     let mut windows = Vec::with_capacity(checked.windows.len());
     let mut window_types = Vec::with_capacity(checked.windows.len());
     for call in &checked.windows {
-        let (function, data_type) = window_function(call, functions, &row)?;
+        let (function, data_type) = window_function(&call.function, functions, &row)?;
         windows.push(typed::WindowCall { function, partition: call.partition });
         window_types.push(data_type);
     }
@@ -148,15 +148,15 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
             None => row(expr),
         }
     };
-    let keys = if checked.grouped {
-        let keys = checked.group_by.iter().map(|key| typing::value(key, functions, &row));
-        keys.collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
+    let grouped = checked.group_by.is_some();
+    let group_by = checked.group_by.unwrap_or_default();
+    let mut keys = Vec::with_capacity(group_by.len());
+    for key in &group_by {
+        keys.push(typing::value(key, functions, &row)?);
+    }
     // A group's value reads its keys, written as in the `GROUP BY`, and aggregates over it.
     let group = |expr: &syntax::Expr<'t>| -> LeafLookup<'t, ValueInput> {
-        if let Some(i) = checked.group_by.iter().position(|key| key == expr) {
+        if let Some(i) = group_by.iter().position(|key| key == expr) {
             return Ok(Some((Expr::Input(ValueInput::Key(i)), keys[i].1)));
         }
         let aggregate = typing::aggregate(expr, functions, &row)?;
@@ -164,7 +164,7 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
             .map(|(aggregate, t)| (Expr::Input(ValueInput::Aggregate(Box::new(aggregate))), t)))
     };
     let of_result: &dyn Fn(&syntax::Expr<'t>) -> LeafLookup<'t, ValueInput> =
-        if checked.grouped { &group } else { &row };
+        if grouped { &group } else { &row };
 
     let mut items = Vec::with_capacity(checked.items.len());
     for item in &checked.items {
@@ -187,7 +187,7 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
     let limit = query.limit.as_ref().map(|limit| row_count(limit, functions)).transpose()?;
 
     let table = query.table.name.name.clone();
-    let group_by = checked.grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
+    let group_by = grouped.then(|| keys.into_iter().map(|(key, _)| key).collect());
     Ok(typed::Select {
         table,
         join: checked.join,
@@ -200,42 +200,35 @@ fn select<'t, C: Context>(query: &Query<'t>, context: &C) -> Result<typed::Selec
     })
 }
 
-/// Types `window`'s call, whose arguments' leaves `row` types.
+/// Types `function`, whose arguments' leaves `row` types.
 ///
 /// # Errors
 /// As `typing::value`, or if it's an aggregate without a `MERGE`.
 fn window_function<'t>(
-    window: &check::WindowCall<'t>,
+    function: &check::WindowFunction<'t>,
     functions: &Functions,
     row: &dyn Fn(&syntax::Expr<'t>) -> LeafLookup<'t, ValueInput>,
 ) -> Result<(typed::WindowFunction, DataType), Error<'t>> {
-    let call = &window.call;
-    let ExprKind::Over(over) = &call.kind else {
-        unreachable!("it's a call with an OVER");
-    };
-    let Some(frame) = window.frame else {
-        let (argument, data_type) = typing::value(&over.arguments[0], functions, row)?;
-        let offset =
-            over.arguments.get(1).map(|offset| row_count(offset, functions)).transpose()?;
-        return Ok((typed::WindowFunction::Lag { argument, offset }, data_type));
-    };
-    let kind = ExprKind::Call {
-        function: over.function.clone(),
-        types: Vec::new(),
-        arguments: over.arguments.clone(),
-    };
-    let aggregate = syntax::Expr { kind, text: call.text };
-    let (aggregate, data_type) = typing::aggregate(&aggregate, functions, row)?
-        .expect("check passed only a lag or an aggregate");
-    if !functions.merges(&aggregate) {
-        let message = format!(
-            "{} can't have an OVER: only an aggregate with a MERGE can, as can those it's computed \
-             from",
-            over.function
-        );
-        return Err(Error::new(ErrorKind::Invalid, call.text, message));
+    match function {
+        check::WindowFunction::Lag { argument, offset } => {
+            let (argument, data_type) = typing::value(argument, functions, row)?;
+            let offset = offset.as_ref().map(|offset| row_count(offset, functions)).transpose()?;
+            Ok((typed::WindowFunction::Lag { argument, offset }, data_type))
+        }
+        check::WindowFunction::Aggregate { call, frame } => {
+            let (aggregate, data_type) = typing::aggregate(call, functions, row)?
+                .expect("check passed only a lag or an aggregate");
+            if !functions.merges(&aggregate) {
+                let message = format!(
+                    "{} can't have an OVER: only an aggregate with a MERGE can, as can those it's \
+                     computed from",
+                    aggregate.function
+                );
+                return Err(Error::new(ErrorKind::Invalid, call.text, message));
+            }
+            Ok((typed::WindowFunction::Aggregate { aggregate, frame: *frame }, data_type))
+        }
     }
-    Ok((typed::WindowFunction::Aggregate { aggregate, frame }, data_type))
 }
 
 /// Types `expr`, a constant number of rows.
